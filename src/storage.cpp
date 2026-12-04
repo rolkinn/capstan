@@ -375,7 +375,13 @@ struct DiskSongV3 {
   uint16_t tunerRefTenthsEnc; // 0 = DEFAULT_TUNER_REF_TENTHS (440.0 Hz), else 4000..4800
   AudioTrackFxParams inputFx; // 7 bytes: Line/USB Audio Input FX
   uint8_t inputVol;           // 0..100 (80 = unity)
-  uint8_t reservedHdr[8];     // Zeroed for future non-breaking fields
+  int8_t masterEqLowHalfDb;   // -48..+24 (-24.0..+12.0 dB, 0 = flat)
+  uint8_t masterEqLowFreqEnc; // 0 = default (100 Hz), 1..231 = idx 0..230 (20..250 Hz)
+  int8_t masterEqMidHalfDb;   // -48..+24 (-24.0..+12.0 dB, 0 = flat)
+  uint8_t masterEqMidFreqEnc; // 0 = default (1.00 kHz), 1..136 = idx 0..135 (250..4000 Hz)
+  int8_t masterEqHighHalfDb;  // -48..+24 (-24.0..+12.0 dB, 0 = flat)
+  uint8_t masterEqHighFreqEnc;// 0 = default (8.00 kHz), 1..221 = idx 0..220 (4000..20000 Hz)
+  uint8_t reservedHdr[2];     // Zeroed for future non-breaking fields
   DiskAudioTrackV3 audio[NUM_AUDIO_TRACKS]; // 8 * 20 = 160 bytes
 };
 
@@ -986,6 +992,7 @@ FLASHMEM static void resetSongToDefaults() {
   ps.usbMonitor = MonitorMode::On;
   ps.midiTransportIn = MidiTransportIn::Auto;
   ps.lineInGainTenths = DEFAULT_LINE_IN_GAIN_TENTHS;
+  setMasterEqParams(MasterEqParams{}, true);
   applySongSettings();
   resetMasterFxState();
 
@@ -1380,6 +1387,13 @@ FLASHMEM bool saveSongAs(const char *newName) {
   sp.tunerRefTenthsEnc = tunerRefTenths();
   sp.inputFx = audioInputFxParams();
   sp.inputVol = (uint8_t)constrain((int)getAudioInputVolume(), 0, VOLUME_MAX);
+  const MasterEqParams &eq = masterEqParams();
+  sp.masterEqLowHalfDb   = eq.lowHalfDb;
+  sp.masterEqLowFreqEnc  = (uint8_t)(constrain((int)eq.lowFreqIdx, 0, (int)MASTER_EQ_LOW_FREQ_MAX_IDX) + 1);
+  sp.masterEqMidHalfDb   = eq.midHalfDb;
+  sp.masterEqMidFreqEnc  = (uint8_t)(constrain((int)eq.midFreqIdx, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX) + 1);
+  sp.masterEqHighHalfDb  = eq.highHalfDb;
+  sp.masterEqHighFreqEnc = (uint8_t)(constrain((int)eq.highFreqIdx, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX) + 1);
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     const Track &tr = tracks[t];
     DiskAudioTrackV3 &dst = sp.audio[t];
@@ -1535,6 +1549,21 @@ FLASHMEM bool loadSongByName(const char *name) {
     inFx.comp          = (uint8_t)constrain((int)sp.inputFx.comp, 0, 100);
     int inVol = constrain((int)sp.inputVol, 0, VOLUME_MAX);
     setAllAudioInputFx(inFx, inVol);
+
+    MasterEqParams eq;
+    eq.lowHalfDb   = (int8_t)constrain((int)sp.masterEqLowHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+    eq.lowFreqIdx  = (sp.masterEqLowFreqEnc == 0)
+                         ? MASTER_EQ_LOW_FREQ_DEF_IDX
+                         : (uint8_t)constrain((int)sp.masterEqLowFreqEnc - 1, 0, (int)MASTER_EQ_LOW_FREQ_MAX_IDX);
+    eq.midHalfDb   = (int8_t)constrain((int)sp.masterEqMidHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+    eq.midFreqIdx  = (sp.masterEqMidFreqEnc == 0)
+                         ? MASTER_EQ_MID_FREQ_DEF_IDX
+                         : (uint8_t)constrain((int)sp.masterEqMidFreqEnc - 1, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX);
+    eq.highHalfDb  = (int8_t)constrain((int)sp.masterEqHighHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+    eq.highFreqIdx = (sp.masterEqHighFreqEnc == 0)
+                         ? MASTER_EQ_HIGH_FREQ_DEF_IDX
+                         : (uint8_t)constrain((int)sp.masterEqHighFreqEnc - 1, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
+    setMasterEqParams(eq, true);
   }
 
   ps.bpm = constrain(ps.bpm, MIN_BPM, MAX_BPM);
@@ -2227,6 +2256,116 @@ FLASHMEM bool storageDeleteAudioRegion(int t, uint32_t startFrame, uint32_t endF
   prefillTrackStreams(transport.tapeFrame);
   songDirty = true;
   return true;
+}
+
+FLASHMEM bool storageCropAudioRegion(int t, uint32_t startFrame, uint32_t endFrame) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+
+  Track &tr = tracks[t];
+  if (tr.recordedFrames == 0) {
+    return true;
+  }
+  if (startFrame >= tr.recordedFrames) {
+    clearAudioTrack(t);
+    return true;
+  }
+
+  const uint32_t newEnd = min(endFrame, tr.recordedFrames);
+  bool ok = true;
+
+  if (startFrame > 0 && tr.file.isOpen()) {
+    const uint32_t bpf = audioTrackBytesPerFrame(t);
+    const uint32_t batchCap = (uint32_t)(sizeof(chunk) / bpf);
+    uint32_t curFrame = 0;
+    memset(chunk, 0, sizeof(chunk));
+    while (curFrame < startFrame) {
+      uint32_t n = min(batchCap, startFrame - curFrame);
+      uint64_t bytePos = trackWavByteOffset(t, curFrame);
+      size_t wrBytes = (size_t)n * bpf;
+      if (!tr.file.seekSet(bytePos) || tr.file.write(chunk, wrBytes) != wrBytes) {
+        ok = false;
+        break;
+      }
+      curFrame += n;
+    }
+  }
+
+  tr.recordedFrames = newEnd;
+  if (tr.file.isOpen()) {
+    finalizeTrackWavFile(tr.file, tr.recordedFrames, t);
+  }
+
+  rebuildTrackOverviewFromFile(t);
+  prefillTrackStreams(transport.tapeFrame);
+  songDirty = true;
+  return ok;
+}
+
+FLASHMEM bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFrame) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+
+  Track &tr = tracks[t];
+  if (tr.recordedFrames == 0 || startFrame >= tr.recordedFrames) {
+    return true;
+  }
+
+  if (startFrame == 0 && endFrame >= tr.recordedFrames) {
+    clearAudioTrack(t);
+    return true;
+  }
+
+  bool ok = true;
+  if (endFrame >= tr.recordedFrames) {
+    tr.recordedFrames = startFrame;
+    if (tr.file.isOpen()) {
+      finalizeTrackWavFile(tr.file, tr.recordedFrames, t);
+    }
+  } else {
+    const uint32_t tailFrames = tr.recordedFrames - endFrame;
+    if (tr.file.isOpen()) {
+      const uint32_t bpf = audioTrackBytesPerFrame(t);
+      const uint32_t batchCap = (uint32_t)(sizeof(chunk) / bpf);
+      const uint64_t dstStartBytePos = trackWavByteOffset(t, startFrame);
+      if (tr.file.fileSize() < dstStartBytePos) {
+        ok = padTrackFileToBytePos(tr.file, dstStartBytePos, false, t);
+      }
+      uint32_t copied = 0;
+      while (ok && copied < tailFrames) {
+        uint32_t n = min(batchCap, tailFrames - copied);
+        uint64_t rdPos = trackWavByteOffset(t, endFrame + copied);
+        uint32_t gotFrames = 0;
+        if (tr.file.seekSet(rdPos)) {
+          int rd = tr.file.read(chunk, (size_t)n * bpf);
+          gotFrames = (rd > 0) ? ((uint32_t)rd / bpf) : 0u;
+        }
+        if (gotFrames < n) {
+          memset((uint8_t *)chunk + (size_t)gotFrames * bpf, 0, (size_t)(n - gotFrames) * bpf);
+        }
+        uint64_t wrPos = trackWavByteOffset(t, startFrame + copied);
+        size_t wrBytes = (size_t)n * bpf;
+        if (!tr.file.seekSet(wrPos) || tr.file.write(chunk, wrBytes) != wrBytes) {
+          ok = false;
+          break;
+        }
+        copied += n;
+      }
+      tr.recordedFrames = startFrame + tailFrames;
+      finalizeTrackWavFile(tr.file, tr.recordedFrames, t);
+    } else {
+      tr.recordedFrames = startFrame + tailFrames;
+    }
+  }
+
+  rebuildTrackOverviewFromFile(t);
+  prefillTrackStreams(transport.tapeFrame);
+  songDirty = true;
+  return ok;
 }
 
 // Apply a 16-sample linear edge ramp to `chunk` to prevent clicks between scrub grains

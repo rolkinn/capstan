@@ -1,4 +1,4 @@
-// page_master.cpp — Master Page (8 Audio/MIDI Track Strips + 6 Master FX + Master VOL + Transport) UI & Input
+// page_master.cpp — Master Page (8 Audio/MIDI Track Strips + 6 Master FX / 3-Band EQ + Master VOL + Transport) UI & Input
 #include "page_master.h"
 #include <Arduino.h>
 #include <stdio.h>
@@ -356,21 +356,34 @@ FLASHMEM static void masterDrawPage(bool full) {
   }
   keepStreaming();
 
-  // Bottom Section (5 Hz tier in steady-state): 7 Boxes ([ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ])
+  // Bottom Section (5 Hz tier in steady-state): 7 Boxes
+  //   FX view: [ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ]
+  //   EQ view: [ LOW  ] [ L.FR ] [ MID  ] [ M.FR ] [ HIGH ] [ H.FR ] [ VOL ]
   if (full || prevMasterVolKey == 0 || uiTierDue(6)) {
     const int fxW = SX(43);
     const int fxH = SY(37);
     const int fxPitch = SX(45);
     const int fxX0 = (SCREEN_W - ((MASTER_FX_ROW_COLS - 1) * fxPitch + fxW)) / 2;
     const int fxY = SY(153);
+    const bool eqMode = isMasterBottomEqMode();
 
     for (int c = 0; c < MASTER_FX_COUNT; c++) {
-      uint8_t pct = getMasterFxPct(ps, c);
       char valStr[10];
-      snprintf(valStr, sizeof(valStr), "%u%%", (unsigned)pct);
+      const char *lbl = nullptr;
+      bool active = false;
+      if (!eqMode) {
+        uint8_t pct = getMasterFxPct(ps, c);
+        snprintf(valStr, sizeof(valStr), "%u%%", (unsigned)pct);
+        lbl = masterFxLabel(c);
+        active = (pct > 0);
+      } else {
+        formatMasterEqValue(c, valStr, sizeof(valStr));
+        lbl = masterEqLabel(c);
+        active = isMasterEqColActive(c);
+      }
       bool sel = (masterRow == MASTER_ROW_FX && masterCell == c);
       drawTwoLineParamBox(fxX0 + c * fxPitch, fxY, fxW, fxH,
-                          masterFxLabel(c), valStr, sel, pct > 0, ACCENT,
+                          lbl, valStr, sel, active, ACCENT,
                           SY(6), SY(20), prevMasterFxKey[c], full);
     }
 
@@ -593,14 +606,21 @@ FLASHMEM static void masterOnOptAdjust(int dx, int dy, int delta) {
   if (masterRow == MASTER_ROW_FX) {
     SongSettings &ps = songSettings();
     int col = constrain(masterCell, 0, MASTER_FX_ROW_COLS - 1);
-    int step = (dx != 0) ? dx : (dy * 5);
     if (col == MASTER_COL_VOL) {
+      int step = (dx != 0) ? dx : (dy * 5);
       uint8_t nextVol = (uint8_t)constrain((int)ps.masterVolume + step, 0, MASTER_VOLUME_MAX);
       if (ps.masterVolume != nextVol) {
         appSetMasterVolume(nextVol);
         saveSessionWhenIdle();
       }
+    } else if (isMasterBottomEqMode()) {
+      MasterEqParams before = masterEqParams();
+      stepMasterEqCol(col, dx, dy);
+      if (memcmp(&before, &masterEqParams(), sizeof(MasterEqParams)) != 0) {
+        saveSessionWhenIdle();
+      }
     } else {
+      int step = (dx != 0) ? dx : (dy * 5);
       int cur = (int)getMasterFxPct(ps, col);
       setMasterFxPct(ps, col, cur + step);
     }
@@ -763,13 +783,29 @@ FLASHMEM static void masterOnEditPress(bool shiftHeld) {
     return;
   }
 
-  // MASTER_ROW_FX (cols 0..5 = FX, col 6 = VOL)
+  // MASTER_ROW_FX (cols 0..5 = FX or 3-Band EQ, col 6 = VOL)
   SongSettings &ps = songSettings();
   int col = constrain(masterCell, 0, MASTER_FX_ROW_COLS - 1);
   if (col == MASTER_COL_VOL) {
     uint8_t nextVol = (ps.masterVolume > 0) ? 0 : appDefaultMasterVolume();
     appSetMasterVolume(nextVol);
     saveSessionWhenIdle();
+    uiForceRedraw();
+    return;
+  }
+  if (isMasterBottomEqMode()) {
+    if (shiftHeld) {
+      bypassMasterEqGains();
+      saveSessionWhenIdle();
+      uiShowToast("MASTER EQ BYPASSED");
+      uiForceRedraw();
+      return;
+    }
+    MasterEqParams before = masterEqParams();
+    cycleMasterEqCol(col);
+    if (memcmp(&before, &masterEqParams(), sizeof(MasterEqParams)) != 0) {
+      saveSessionWhenIdle();
+    }
     uiForceRedraw();
     return;
   }
@@ -869,6 +905,12 @@ FLASHMEM static void masterOnResetParam() {
       const uint8_t defVol = appDefaultMasterVolume();
       if (ps.masterVolume != defVol) {
         appSetMasterVolume(defVol);
+        saveSessionWhenIdle();
+      }
+    } else if (isMasterBottomEqMode()) {
+      MasterEqParams before = masterEqParams();
+      resetMasterEqCol(col);
+      if (memcmp(&before, &masterEqParams(), sizeof(MasterEqParams)) != 0) {
         saveSessionWhenIdle();
       }
     } else {

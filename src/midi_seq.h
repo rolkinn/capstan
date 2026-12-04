@@ -101,6 +101,8 @@ bool midiSeqCopyRegionToClip(int srcTrack, uint32_t startFrame, uint32_t endFram
 bool midiSeqPasteClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t regionFrames, float bpm);
 bool midiSeqDeleteRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm,
                          MidiClearMode mode = MidiClearMode::All);
+bool midiSeqCropRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
+bool midiSeqTrimRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
 bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm);
 
 // Note-level sequence editing (Piano Roll MIDI Note Editor)
@@ -108,6 +110,7 @@ bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,
                        uint32_t &outStartTick, uint32_t &outEndTick, uint8_t &outVelocity);
 bool midiSeqInsertNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, uint8_t velocity, float bpm);
 bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float bpm);
+bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, float bpm);
 
 // Standard MIDI File (.mid) export & import (/Capstan/SONGS/<SongName>/MIDI/)
 bool midiSeqExportAllTracksMid(float bpm);

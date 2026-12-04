@@ -52,6 +52,7 @@ FLASHMEM void syncMidiScroll() {
 FLASHMEM void cycleTimelineZoom() {
   timelineZoom = (uint8_t)((timelineZoom + 1) % TIMELINE_ZOOM_COUNT);
   PROGMEM static const char *const ZOOM_NAMES[TIMELINE_ZOOM_COUNT] = {
+    "ZOOM: 1 BEAT",
     "ZOOM: 4 BARS",
     "ZOOM: 16 BARS",
     "ZOOM: 32 BARS",
@@ -155,6 +156,7 @@ FLASHMEM void clampInfoCellSelection() {
 }
 int masterRow = 0, masterCell = 0;
 static bool masterMidiMode = false;
+static bool masterBottomEqMode = false;
 static int lastArmedAudioTrack = 0;
 static int lastArmedMidiTrack = 0;
 static bool lastArmedIsMidi = false;
@@ -166,6 +168,19 @@ bool isMasterMidiMode() {
 FLASHMEM void toggleMasterTrackMode() {
   masterMidiMode = !masterMidiMode;
   lastArmedIsMidi = masterMidiMode;
+  uiForceRedraw();
+}
+
+bool isMasterBottomEqMode() {
+  return masterBottomEqMode;
+}
+
+FLASHMEM void setMasterBottomEqMode(bool eqMode) {
+  masterBottomEqMode = eqMode;
+}
+
+FLASHMEM void toggleMasterBottomEqMode() {
+  masterBottomEqMode = !masterBottomEqMode;
   uiForceRedraw();
 }
 int songSetRow = 0;
@@ -1430,9 +1445,9 @@ FLASHMEM static uint32_t frameForBar32nd(int64_t idx32, float curBpm) {
   return (uint32_t)min(f, (uint64_t)MAX_REC_FRAMES);
 }
 
-FLASHMEM void appStepTapeBar32nd(int dir) {
+FLASHMEM void appStepTapeBar32nd(int dir, int64_t fromFrame) {
   if (dir == 0) return;
-  uint32_t curFrame = transport.tapeFrame;
+  uint32_t curFrame = (fromFrame >= 0) ? (uint32_t)fromFrame : transport.tapeFrame;
   double totalBeats = framesToBeats(curFrame, bpm);
   int64_t curIdx32 = max((int64_t)0, (int64_t)(totalBeats * 8.0 + 1e-6));
   uint32_t gridFrame = frameForBar32nd(curIdx32, bpm);

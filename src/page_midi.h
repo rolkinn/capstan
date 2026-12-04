@@ -17,4 +17,8 @@ void midiNoteEditorDir(uint8_t dir, bool shiftHeld);
 void midiNoteEditorEditPress(bool shiftHeld);
 void midiNoteEditorResetPress();
 void midiNoteEditorCommitIfPlacing();
+bool midiNoteEditorHasSelection();
+void midiNoteEditorClearSelection();
+void midiNoteEditorFlushSelectionForPlay();
+void midiNoteEditorMoveSelected(uint8_t dir);
 void serviceMidiPendingWaveMute(uint8_t currentKeys, bool editUsedAsMod);

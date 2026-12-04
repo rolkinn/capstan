@@ -1,7 +1,8 @@
-// master_fx.cpp — Modular Master Effects Bus (Chorus -> Delay -> Reverb -> Tape -> Comp)
+// master_fx.cpp — Modular Master Effects Bus (Chorus -> Delay -> Reverb -> Tape -> Comp -> 3-Band EQ)
 #include "master_fx.h"
 #include "engine.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace looper {
@@ -1556,6 +1557,469 @@ static void processCompSample(float &xL, float &xR) {
 }
 
 // ============================================================================
+// 6. Post-Comp 3-Band Parametric Master EQ (Cytomic TPT SVF: Low Shelf + Bell + High Shelf)
+// ============================================================================
+
+struct MasterEqBandState {
+  float tgtG    = 0.0f;
+  float tgtK    = 1.41421356f;
+  float tgtM0   = 1.0f;
+  float tgtM1   = 0.0f;
+  float tgtM2   = 0.0f;
+  bool  tgtFlat = true;
+
+  float curG   = 0.0f;
+  float curK   = 1.41421356f;
+  float curM0  = 1.0f;
+  float curM1  = 0.0f;
+  float curM2  = 0.0f;
+  float a1     = 1.0f;
+  float a2     = 0.0f;
+  float a3     = 0.0f;
+  bool  bandOn = false;
+
+  float s1[2]  = {0.0f, 0.0f};
+  float s2[2]  = {0.0f, 0.0f};
+};
+
+struct MasterEqUnit {
+  MasterEqParams cfg{};
+  MasterEqBandState band[3]{};
+  uint8_t subPhase = 0;
+  bool smoothing = false;
+  bool active = false;
+};
+
+static MasterEqUnit masterEq;
+
+PROGMEM static const char *const MASTER_EQ_LABELS[MASTER_EQ_COUNT] = {
+  "LOW", "L.FR", "MID", "M.FR", "HIGH", "H.FR"
+};
+
+FLASHMEM const char *masterEqLabel(int col) {
+  int idx = constrain(col, 0, MASTER_EQ_COUNT - 1);
+  return MASTER_EQ_LABELS[idx];
+}
+
+FLASHMEM uint16_t masterEqColFreqHz(int col, uint8_t idx) {
+  if (col == MASTER_EQ_LFRQ) {
+    uint8_t c = (uint8_t)constrain((int)idx, 0, (int)MASTER_EQ_LOW_FREQ_MAX_IDX);
+    return (uint16_t)(20u + (uint16_t)c);
+  }
+  if (col == MASTER_EQ_MFRQ) {
+    uint8_t c = (uint8_t)constrain((int)idx, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX);
+    if (c <= 75u) {
+      return (uint16_t)(250u + (uint16_t)c * 10u);
+    }
+    return (uint16_t)(1000u + (uint16_t)(c - 75u) * 50u);
+  }
+  uint8_t c = (uint8_t)constrain((int)idx, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
+  if (c <= 120u) {
+    return (uint16_t)(4000u + (uint16_t)c * 50u);
+  }
+  return (uint16_t)(10000u + (uint16_t)(c - 120u) * 100u);
+}
+
+FLASHMEM const MasterEqParams &masterEqParams() {
+  return masterEq.cfg;
+}
+
+FLASHMEM bool isMasterEqColActive(int col) {
+  const MasterEqParams &p = masterEq.cfg;
+  switch (col) {
+    case MASTER_EQ_LOW:
+    case MASTER_EQ_LFRQ:
+      return p.lowHalfDb != 0;
+    case MASTER_EQ_MID:
+    case MASTER_EQ_MFRQ:
+      return p.midHalfDb != 0;
+    case MASTER_EQ_HIGH:
+    case MASTER_EQ_HFRQ:
+      return p.highHalfDb != 0;
+    default:
+      return false;
+  }
+}
+
+FLASHMEM void formatMasterEqValue(int col, char *out, size_t outSz) {
+  if (!out || outSz == 0) return;
+  const MasterEqParams &p = masterEq.cfg;
+  if (col == MASTER_EQ_LOW || col == MASTER_EQ_MID || col == MASTER_EQ_HIGH) {
+    int hdb = (col == MASTER_EQ_LOW) ? (int)p.lowHalfDb
+            : (col == MASTER_EQ_MID) ? (int)p.midHalfDb
+                                     : (int)p.highHalfDb;
+    if (hdb == 0) {
+      snprintf(out, outSz, "0.0");
+    } else {
+      int absH = abs(hdb);
+      snprintf(out, outSz, "%s%d.%d", (hdb > 0) ? "+" : "-", absH / 2, (absH & 1) * 5);
+    }
+    return;
+  }
+  uint8_t idx = (col == MASTER_EQ_LFRQ) ? p.lowFreqIdx
+              : (col == MASTER_EQ_MFRQ) ? p.midFreqIdx
+                                        : p.highFreqIdx;
+  uint16_t hz = masterEqColFreqHz(col, idx);
+  if (hz < 1000u) {
+    snprintf(out, outSz, "%u", (unsigned)hz);
+  } else if (hz >= 10000u) {
+    snprintf(out, outSz, "%u.%uk", (unsigned)(hz / 1000u), (unsigned)((hz % 1000u) / 100u));
+  } else {
+    snprintf(out, outSz, "%u.%02uk", (unsigned)(hz / 1000u), (unsigned)((hz % 1000u) / 10u));
+  }
+}
+
+FLASHMEM static MasterEqParams sanitizeMasterEqParams(const MasterEqParams &in) {
+  MasterEqParams out;
+  out.lowHalfDb   = (int8_t)constrain((int)in.lowHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+  out.lowFreqIdx  = (uint8_t)constrain((int)in.lowFreqIdx, 0, (int)MASTER_EQ_LOW_FREQ_MAX_IDX);
+  out.midHalfDb   = (int8_t)constrain((int)in.midHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+  out.midFreqIdx  = (uint8_t)constrain((int)in.midFreqIdx, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX);
+  out.highHalfDb  = (int8_t)constrain((int)in.highHalfDb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+  out.highFreqIdx = (uint8_t)constrain((int)in.highFreqIdx, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
+  return out;
+}
+
+// [5/4] Pade approximant to tan(w) across all w in [0, pi/2) using tan(pi/2 - u) = 1 / tan(u)
+// above pi/4 (24-bit float accuracy up to Nyquist; avoids pulling ~3.3 KB of newlib tanf into RAM1 ITCM).
+FLASHMEM static float eqPrewarpTan(float w) {
+  constexpr float kHalfPi    = 1.57079632679f;
+  constexpr float kQuarterPi = 0.78539816339f;
+  if (w <= 0.0f) return 0.0f;
+  if (w > kHalfPi - 1e-4f) w = kHalfPi - 1e-4f;
+  const bool invert = (w > kQuarterPi);
+  const float u  = invert ? (kHalfPi - w) : w;
+  const float u2 = u * u;
+  const float u4 = u2 * u2;
+  const float t  = (u * (945.0f - 105.0f * u2 + u4)) / (945.0f - 420.0f * u2 + 15.0f * u4);
+  return invert ? (1.0f / t) : t;
+}
+
+FLASHMEM static void computeMasterEqBandTarget(int bIdx, const MasterEqParams &p,
+                                               float &outG, float &outK,
+                                               float &outM0, float &outM1, float &outM2,
+                                               bool &outFlat) {
+  constexpr float PI_OVER_FS = 3.14159265359f / (float)SAMPLE_RATE_HZ;
+  constexpr float INV_Q_SHELF = 1.41421356237f; // 1 / Q for Butterworth S=1 (Q = 0.7071)
+  constexpr float INV_Q_BELL  = 1.41421356237f; // Q = 0.7071 musical mastering bell
+
+  if (bIdx == 0) {
+    const float hz = (float)masterEqColFreqHz(MASTER_EQ_LFRQ, p.lowFreqIdx);
+    if (p.lowHalfDb == 0 || hz <= 0.0f) {
+      outG = (hz > 0.0f) ? eqPrewarpTan(PI_OVER_FS * hz) : 0.0f;
+      outK = INV_Q_SHELF;
+      outM0 = 1.0f;
+      outM1 = 0.0f;
+      outM2 = 0.0f;
+      outFlat = true;
+      return;
+    }
+    const float db = 0.5f * (float)p.lowHalfDb;
+    const float A = powf(10.0f, db * 0.025f);
+    outG = eqPrewarpTan(PI_OVER_FS * hz) / sqrtf(A);
+    outK = INV_Q_SHELF;
+    outM0 = 1.0f;
+    outM1 = outK * (A - 1.0f);
+    outM2 = A * A - 1.0f;
+    outFlat = false;
+    return;
+  }
+
+  if (bIdx == 1) {
+    const float hz = (float)masterEqColFreqHz(MASTER_EQ_MFRQ, p.midFreqIdx);
+    const float g = eqPrewarpTan(PI_OVER_FS * hz);
+    if (p.midHalfDb == 0) {
+      outG = g;
+      outK = INV_Q_BELL;
+      outM0 = 1.0f;
+      outM1 = 0.0f;
+      outM2 = 0.0f;
+      outFlat = true;
+      return;
+    }
+    const float db = 0.5f * (float)p.midHalfDb;
+    const float A = powf(10.0f, db * 0.025f);
+    outG = g;
+    outK = INV_Q_BELL / A;
+    outM0 = 1.0f;
+    outM1 = outK * (A * A - 1.0f);
+    outM2 = 0.0f;
+    outFlat = false;
+    return;
+  }
+
+  const float hz = (float)masterEqColFreqHz(MASTER_EQ_HFRQ, p.highFreqIdx);
+  if (p.highHalfDb == 0) {
+    outG = eqPrewarpTan(PI_OVER_FS * hz);
+    outK = INV_Q_SHELF;
+    outM0 = 1.0f;
+    outM1 = 0.0f;
+    outM2 = 0.0f;
+    outFlat = true;
+    return;
+  }
+  const float db = 0.5f * (float)p.highHalfDb;
+  const float A = powf(10.0f, db * 0.025f);
+  const float A2 = A * A;
+  outG = eqPrewarpTan(PI_OVER_FS * hz) * sqrtf(A);
+  outK = INV_Q_SHELF;
+  outM0 = A2;
+  outM1 = outK * (1.0f - A) * A;
+  outM2 = 1.0f - A2;
+  outFlat = false;
+}
+
+FLASHMEM static void snapMasterEqBandCoeffs(MasterEqBandState &b) {
+  b.curG = b.tgtG;
+  b.curK = b.tgtK;
+  b.curM0 = b.tgtM0;
+  b.curM1 = b.tgtM1;
+  b.curM2 = b.tgtM2;
+  b.a1 = 1.0f / (1.0f + b.curG * (b.curG + b.curK));
+  b.a2 = b.curG * b.a1;
+  b.a3 = b.curG * b.a2;
+  b.bandOn = !b.tgtFlat;
+  if (!b.bandOn) {
+    b.s1[0] = b.s1[1] = 0.0f;
+    b.s2[0] = b.s2[1] = 0.0f;
+  }
+}
+
+FLASHMEM void setMasterEqParams(const MasterEqParams &eq, bool snap) {
+  MasterEqParams clean = sanitizeMasterEqParams(eq);
+  float g[3], k[3], m0[3], m1[3], m2[3];
+  bool flat[3];
+  for (int b = 0; b < 3; b++) {
+    computeMasterEqBandTarget(b, clean, g[b], k[b], m0[b], m1[b], m2[b], flat[b]);
+  }
+  const bool anyNonFlat = (!flat[0] || !flat[1] || !flat[2]);
+
+  uint32_t irq = saveIrq();
+  masterEq.cfg = clean;
+  const bool wasActive = masterEq.active;
+  for (int b = 0; b < 3; b++) {
+    MasterEqBandState &bs = masterEq.band[b];
+    bs.tgtG    = g[b];
+    bs.tgtK    = k[b];
+    bs.tgtM0   = m0[b];
+    bs.tgtM1   = m1[b];
+    bs.tgtM2   = m2[b];
+    bs.tgtFlat = flat[b];
+    if (snap) {
+      snapMasterEqBandCoeffs(bs);
+      bs.s1[0] = bs.s1[1] = 0.0f;
+      bs.s2[0] = bs.s2[1] = 0.0f;
+    } else if (!wasActive) {
+      // Wake smoothly from exact unity pass-through with pre-aligned cutoff g/k
+      bs.curG  = g[b];
+      bs.curK  = k[b];
+      bs.curM0 = 1.0f;
+      bs.curM1 = 0.0f;
+      bs.curM2 = 0.0f;
+      bs.a1 = 1.0f / (1.0f + bs.curG * (bs.curG + bs.curK));
+      bs.a2 = bs.curG * bs.a1;
+      bs.a3 = bs.curG * bs.a2;
+      bs.s1[0] = bs.s1[1] = 0.0f;
+      bs.s2[0] = bs.s2[1] = 0.0f;
+      bs.bandOn = !flat[b];
+    } else if (!flat[b] && !bs.bandOn) {
+      bs.curG  = g[b];
+      bs.curK  = k[b];
+      bs.curM0 = 1.0f;
+      bs.curM1 = 0.0f;
+      bs.curM2 = 0.0f;
+      bs.a1 = 1.0f / (1.0f + bs.curG * (bs.curG + bs.curK));
+      bs.a2 = bs.curG * bs.a1;
+      bs.a3 = bs.curG * bs.a2;
+      bs.s1[0] = bs.s1[1] = 0.0f;
+      bs.s2[0] = bs.s2[1] = 0.0f;
+      bs.bandOn = true;
+    }
+  }
+  if (snap) {
+    masterEq.smoothing = false;
+    masterEq.active = anyNonFlat;
+  } else {
+    masterEq.smoothing = (wasActive || anyNonFlat);
+    masterEq.active = (wasActive || anyNonFlat);
+  }
+  restoreIrq(irq);
+}
+
+FLASHMEM void stepMasterEqCol(int col, int dx, int dy) {
+  MasterEqParams p = masterEq.cfg;
+  if (col == MASTER_EQ_LOW || col == MASTER_EQ_MID || col == MASTER_EQ_HIGH) {
+    int step = (dx != 0) ? dx : (dy * 4);
+    int8_t &tgt = (col == MASTER_EQ_LOW) ? p.lowHalfDb
+                : (col == MASTER_EQ_MID) ? p.midHalfDb
+                                         : p.highHalfDb;
+    int next = constrain((int)tgt + step, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+    if (next == (int)tgt) return;
+    tgt = (int8_t)next;
+  } else if (col == MASTER_EQ_LFRQ) {
+    int step = (dx != 0) ? dx : (dy * 10);
+    int next = constrain((int)p.lowFreqIdx + step, 0, (int)MASTER_EQ_LOW_FREQ_MAX_IDX);
+    if (next == (int)p.lowFreqIdx) return;
+    p.lowFreqIdx = (uint8_t)next;
+  } else if (col == MASTER_EQ_MFRQ) {
+    int step = (dx != 0) ? dx : (dy * 10);
+    int next = constrain((int)p.midFreqIdx + step, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX);
+    if (next == (int)p.midFreqIdx) return;
+    p.midFreqIdx = (uint8_t)next;
+  } else if (col == MASTER_EQ_HFRQ) {
+    int step = (dx != 0) ? dx : (dy * 10);
+    int next = constrain((int)p.highFreqIdx + step, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
+    if (next == (int)p.highFreqIdx) return;
+    p.highFreqIdx = (uint8_t)next;
+  } else {
+    return;
+  }
+  setMasterEqParams(p, false);
+}
+
+FLASHMEM void cycleMasterEqCol(int col) {
+  MasterEqParams p = masterEq.cfg;
+  if (col == MASTER_EQ_LOW || col == MASTER_EQ_MID || col == MASTER_EQ_HIGH) {
+    int8_t &tgt = (col == MASTER_EQ_LOW) ? p.lowHalfDb
+                : (col == MASTER_EQ_MID) ? p.midHalfDb
+                                         : p.highHalfDb;
+    int cur = (int)tgt;
+    int next = 0;
+    if (cur < 0) {
+      next = (cur < -24) ? -24 : (cur < -12) ? -12 : (cur < -6) ? -6 : 0;
+    } else {
+      next = (cur < 6) ? 6 : (cur < 12) ? 12 : (cur < 24) ? 24 : (int)MASTER_EQ_MIN_HALF_DB;
+    }
+    tgt = (int8_t)next;
+  } else if (col == MASTER_EQ_LFRQ) {
+    uint8_t cur = p.lowFreqIdx;
+    p.lowFreqIdx = (cur < 40u) ? 40u : (cur < 80u) ? 80u : (cur < 140u) ? 140u : (cur < 230u) ? 230u : 0u;
+  } else if (col == MASTER_EQ_MFRQ) {
+    uint8_t cur = p.midFreqIdx;
+    p.midFreqIdx = (cur < 25u) ? 25u : (cur < 75u) ? 75u : (cur < 95u) ? 95u : (cur < 135u) ? 135u : 0u;
+  } else if (col == MASTER_EQ_HFRQ) {
+    uint8_t cur = p.highFreqIdx;
+    p.highFreqIdx = (cur < 80u) ? 80u : (cur < 140u) ? 140u : (cur < 180u) ? 180u : (cur < 220u) ? 220u : 0u;
+  } else {
+    return;
+  }
+  setMasterEqParams(p, false);
+}
+
+FLASHMEM void resetMasterEqCol(int col) {
+  MasterEqParams p = masterEq.cfg;
+  switch (col) {
+    case MASTER_EQ_LOW:  p.lowHalfDb   = 0; break;
+    case MASTER_EQ_LFRQ: p.lowFreqIdx  = MASTER_EQ_LOW_FREQ_DEF_IDX; break;
+    case MASTER_EQ_MID:  p.midHalfDb   = 0; break;
+    case MASTER_EQ_MFRQ: p.midFreqIdx  = MASTER_EQ_MID_FREQ_DEF_IDX; break;
+    case MASTER_EQ_HIGH: p.highHalfDb  = 0; break;
+    case MASTER_EQ_HFRQ: p.highFreqIdx = MASTER_EQ_HIGH_FREQ_DEF_IDX; break;
+    default: return;
+  }
+  setMasterEqParams(p, false);
+}
+
+FLASHMEM void bypassMasterEqGains() {
+  MasterEqParams p = masterEq.cfg;
+  p.lowHalfDb = 0;
+  p.midHalfDb = 0;
+  p.highHalfDb = 0;
+  setMasterEqParams(p, false);
+}
+
+FLASHMEM static void resetMasterEqState() {
+  uint32_t irq = saveIrq();
+  bool anyOn = false;
+  for (int b = 0; b < 3; b++) {
+    MasterEqBandState &bs = masterEq.band[b];
+    snapMasterEqBandCoeffs(bs);
+    bs.s1[0] = bs.s1[1] = 0.0f;
+    bs.s2[0] = bs.s2[1] = 0.0f;
+    if (bs.bandOn) anyOn = true;
+  }
+  masterEq.subPhase = 0;
+  masterEq.smoothing = false;
+  masterEq.active = anyOn;
+  restoreIrq(irq);
+}
+
+FLASHMEM __attribute__((noinline)) static void stepMasterEqSmoothingSlow() {
+  constexpr float EQ_GLIDE = 0.14f; // ~1.2 ms time constant at 5.5 kHz sub-rate
+  bool stillSmoothing = false;
+  bool anyBandOn = false;
+
+  for (int b = 0; b < 3; b++) {
+    MasterEqBandState &bs = masterEq.band[b];
+    if (!bs.bandOn && bs.tgtFlat) continue;
+
+    float dg  = bs.tgtG  - bs.curG;
+    float dk  = bs.tgtK  - bs.curK;
+    float dm0 = bs.tgtM0 - bs.curM0;
+    float dm1 = bs.tgtM1 - bs.curM1;
+    float dm2 = bs.tgtM2 - bs.curM2;
+
+    if (fabsf(dg) < 1e-5f && fabsf(dk) < 1e-5f &&
+        fabsf(dm0) < 1e-4f && fabsf(dm1) < 1e-4f && fabsf(dm2) < 1e-4f) {
+      snapMasterEqBandCoeffs(bs);
+    } else {
+      bs.curG  += dg  * EQ_GLIDE;
+      bs.curK  += dk  * EQ_GLIDE;
+      bs.curM0 += dm0 * EQ_GLIDE;
+      bs.curM1 += dm1 * EQ_GLIDE;
+      bs.curM2 += dm2 * EQ_GLIDE;
+      bs.a1 = 1.0f / (1.0f + bs.curG * (bs.curG + bs.curK));
+      bs.a2 = bs.curG * bs.a1;
+      bs.a3 = bs.curG * bs.a2;
+      bs.bandOn = true;
+      stillSmoothing = true;
+    }
+    if (bs.bandOn) anyBandOn = true;
+  }
+
+  masterEq.smoothing = stillSmoothing;
+  masterEq.active = anyBandOn;
+}
+
+static void processMasterEqSample(float &xL, float &xR) {
+  if (masterEq.smoothing && ((masterEq.subPhase++ & 7u) == 0u)) {
+    stepMasterEqSmoothingSlow();
+    if (!masterEq.active) return;
+  }
+
+#pragma GCC unroll 0
+  for (int b = 0; b < 3; b++) {
+    MasterEqBandState &bs = masterEq.band[b];
+    if (!bs.bandOn) continue;
+
+    const float a1 = bs.a1;
+    const float a2 = bs.a2;
+    const float a3 = bs.a3;
+    const float m0 = bs.curM0;
+    const float m1 = bs.curM1;
+    const float m2 = bs.curM2;
+
+    float s1L = bs.s1[0];
+    float s2L = bs.s2[0];
+    float v3L = xL - s2L;
+    float v1L = a1 * s1L + a2 * v3L;
+    float v2L = s2L + a2 * s1L + a3 * v3L;
+    bs.s1[0] = v1L + v1L - s1L;
+    bs.s2[0] = v2L + v2L - s2L;
+    xL = m0 * xL + m1 * v1L + m2 * v2L;
+
+    float s1R = bs.s1[1];
+    float s2R = bs.s2[1];
+    float v3R = xR - s2R;
+    float v1R = a1 * s1R + a2 * v3R;
+    float v2R = s2R + a2 * s1R + a3 * v3R;
+    bs.s1[1] = v1R + v1R - s1R;
+    bs.s2[1] = v2R + v2R - s2R;
+    xR = m0 * xR + m1 * v1R + m2 * v2R;
+  }
+}
+
+// ============================================================================
 // Modular Master FX Registry & Dispatch (Chorus -> Delay -> Reverb -> Tape -> Comp)
 // ============================================================================
 
@@ -1590,6 +2054,7 @@ FLASHMEM void resetMasterFxState() {
   if (instVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0) resetReverbState();
   resetTapeState();
   resetCompState();
+  resetMasterEqState();
   uint32_t irq = saveIrq();
   masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
   masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
@@ -2665,7 +3130,8 @@ void processMasterFx(float &mixL, float &mixR) {
   const bool doVerb = isMasterReverbBusActive();
   const bool doTape = masterTape.enabled;
   const bool doComp = masterComp.enabled;
-  if (!doChor && !doDlay && !doVerb && !doTape && !doComp) {
+  const bool doEq   = masterEq.active;
+  if (!doChor && !doDlay && !doVerb && !doTape && !doComp && !doEq) {
     masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
     masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
     masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
@@ -2676,12 +3142,13 @@ void processMasterFx(float &mixL, float &mixR) {
   float xL = mixL * (1.0f / 32768.0f);
   float xR = mixR * (1.0f / 32768.0f);
 
-  // Signal chain: Chorus -> Delay -> Reverb -> Tape -> Comp
+  // Signal chain: Chorus -> Delay -> Reverb -> Tape -> Comp -> 3-Band EQ
   if (doChor) processMasterChorusSample(xL, xR);
   if (doDlay) processMasterDelaySample(xL, xR);
   if (doVerb) processMasterReverbSample(xL, xR);
   if (doTape) processTapeSample(xL, xR);
   if (doComp) processCompSample(xL, xR);
+  if (doEq)   processMasterEqSample(xL, xR);
 
   masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
   masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;

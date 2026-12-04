@@ -81,12 +81,14 @@ FLASHMEM void computeTimelineFrameCtx(TimelineFrameCtx &ctx, int innerW, int pla
   ctx.bpmKey = (uint32_t)(bpm * 10.0f + 0.5f);
   ctx.winFrames = timelineWindowFrames(ctx.zoom, bpm);
   ctx.halfWinFrames = ctx.winFrames / 2u;
-  ctx.scrollStep = (uint32_t)(((uint64_t)transport.tapeFrame * (uint64_t)innerW) / max(1u, ctx.winFrames));
-#if defined(ARDUINO_TEENSY_MICROMOD)
   if (transport.mode == looper::TransportMode::Running) {
+    ctx.scrollStep = (uint32_t)(((uint64_t)transport.tapeFrame * (uint64_t)innerW) / max(1u, ctx.winFrames));
+#if defined(ARDUINO_TEENSY_MICROMOD)
     ctx.scrollStep >>= 1;
-  }
 #endif
+  } else {
+    ctx.scrollStep = (uint32_t)ctx.curFrame;
+  }
   ctx.curTick = framesToMidiTicks((uint32_t)ctx.curFrame, bpm);
   ctx.windowTicks = max((int64_t)1, (int64_t)framesToMidiTicks(ctx.winFrames, bpm));
   int64_t winStartF = max((int64_t)0, ctx.curFrame - (int64_t)ctx.halfWinFrames);
@@ -646,26 +648,34 @@ FLASHMEM static void drawLoopArrowIcon(Surface &s, int cx, int cy, uint16_t colo
   }
 }
 
+PROGMEM static const char *const ZOOM_BTN_LABELS[TIMELINE_ZOOM_COUNT] = {
+  "1b", "4B", "16B", "32B", "FUL"
+};
+
 FLASHMEM static void getTransportBtnLayout(int btnX[TR_CELL_COUNT], int btnW[TR_CELL_COUNT]) {
   constexpr int gap = SX(2);
   constexpr int btnH = SY(26);
   constexpr int recLoopW = btnH + SX(2);
-  constexpr int rtzX = 3 * gap + 2 * recLoopW;
+  constexpr int zoomW = SX(34);
+  constexpr int zoomX = 3 * gap + 2 * recLoopW;
+  constexpr int rtzX = zoomX + zoomW + gap;
   constexpr int remW = (SCREEN_W - gap) - rtzX - 3 * gap;
-  constexpr int navW = (remW - SX(22)) / 4;
+  constexpr int navW = (remW - SX(34)) / 4;
   constexpr int playW = remW - 3 * navW;
-  btnX[0] = gap;
-  btnX[1] = 2 * gap + recLoopW;
-  btnX[2] = rtzX;
-  btnX[3] = rtzX + navW + gap;
-  btnX[4] = rtzX + 2 * (navW + gap);
-  btnX[5] = rtzX + 2 * (navW + gap) + playW + gap;
-  btnW[0] = recLoopW;
-  btnW[1] = recLoopW;
-  btnW[2] = navW;
-  btnW[3] = navW;
-  btnW[4] = playW;
-  btnW[5] = navW;
+  btnX[TR_CELL_REC]  = gap;
+  btnX[TR_CELL_LOOP] = 2 * gap + recLoopW;
+  btnX[TR_CELL_ZOOM] = zoomX;
+  btnX[TR_CELL_RTZ]  = rtzX;
+  btnX[TR_CELL_REW]  = rtzX + navW + gap;
+  btnX[TR_CELL_PLAY] = rtzX + 2 * (navW + gap);
+  btnX[TR_CELL_FF]   = rtzX + 2 * (navW + gap) + playW + gap;
+  btnW[TR_CELL_REC]  = recLoopW;
+  btnW[TR_CELL_LOOP] = recLoopW;
+  btnW[TR_CELL_ZOOM] = zoomW;
+  btnW[TR_CELL_RTZ]  = navW;
+  btnW[TR_CELL_REW]  = navW;
+  btnW[TR_CELL_PLAY] = playW;
+  btnW[TR_CELL_FF]   = navW;
 }
 
 // Shared Bottom Transport & Locator Bar for Page::Audio, Page::Midi, and Page::Master
@@ -987,6 +997,9 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
     uint16_t fg = LIGHT, bg = PANEL, border = sel ? pageAccent : MID;
 
     switch (c) {
+      case TR_CELL_ZOOM:
+        label = ZOOM_BTN_LABELS[constrain((int)timelineZoom, 0, (int)TIMELINE_ZOOM_COUNT - 1)];
+        break;
       case TR_CELL_RTZ:
         label = "|<";
         break;
@@ -1800,6 +1813,12 @@ FLASHMEM void drawTimelineTicksInWindow(Surface &s, int innerX, int innerY, int 
   uint32_t largeBeatMult   = looper::BEATS_PER_BAR;
 
   switch (zoom) {
+    case looper::ZOOM_1_BEAT:
+      smallTimeFrames = looper::SAMPLE_RATE_HZ / 100; // 10 ms (441 frames)
+      largeTimeMult   = 5;                            // 50 ms
+      smallBeatTicks  = looper::MIDI_PPQN / 8;        // 1/32nd note
+      largeBeatMult   = 4;                            // 1/8th note
+      break;
     case looper::ZOOM_4_BARS:
       smallTimeFrames = looper::SAMPLE_RATE_HZ / 10;
       largeTimeMult   = 10;

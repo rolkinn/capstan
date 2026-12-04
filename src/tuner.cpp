@@ -78,7 +78,7 @@ static inline uint16_t absSample16(int16_t s) {
   return (uint16_t)(v > 32767 ? 32767 : v);
 }
 
-void tunerPushStereo16(const int16_t *inL, const int16_t *inR, int numFrames) {
+FLASHMEM void tunerPushStereo16(const int16_t *inL, const int16_t *inR, int numFrames) {
   uint32_t w = tunerWriteHead;
   int16_t prev = tunerPrevM1;
   uint16_t pk = tunerBlockPeak;
@@ -101,7 +101,7 @@ void tunerPushStereo16(const int16_t *inL, const int16_t *inR, int numFrames) {
   tunerBlockPeak = pk;
 }
 
-void tunerPushPackedStereo16(const uint32_t *packedLR, int numFrames) {
+FLASHMEM void tunerPushPackedStereo16(const uint32_t *packedLR, int numFrames) {
   uint32_t w = tunerWriteHead;
   int16_t prev = tunerPrevM1;
   uint16_t pk = tunerBlockPeak;
@@ -126,7 +126,7 @@ void tunerPushPackedStereo16(const uint32_t *packedLR, int numFrames) {
   tunerBlockPeak = pk;
 }
 
-void tunerPushStereo32(const int32_t *inL, const int32_t *inR, int numFrames) {
+FLASHMEM void tunerPushStereo32(const int32_t *inL, const int32_t *inR, int numFrames) {
   uint32_t w = tunerWriteHead;
   int16_t prev = tunerPrevM1;
   uint16_t pk = tunerBlockPeak;
@@ -149,7 +149,7 @@ void tunerPushStereo32(const int32_t *inL, const int32_t *inR, int numFrames) {
   tunerBlockPeak = pk;
 }
 
-void tunerPushMono16(const int16_t *mono, int numFrames) {
+FLASHMEM void tunerPushMono16(const int16_t *mono, int numFrames) {
   uint32_t w = tunerWriteHead;
   int16_t prev = tunerPrevM1;
   uint16_t pk = tunerBlockPeak;
@@ -172,7 +172,7 @@ void tunerPushMono16(const int16_t *mono, int numFrames) {
   tunerBlockPeak = pk;
 }
 
-void tunerPushSilenceBlock(int numFrames) {
+FLASHMEM void tunerPushSilenceBlock(int numFrames) {
   uint32_t w = tunerWriteHead;
   int16_t prev = tunerPrevM1;
   const int pairs = numFrames >> 1;

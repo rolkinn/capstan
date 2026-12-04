@@ -20,12 +20,14 @@ enum TrackEditOpId : uint8_t {
   TE_OP_PASTE       = 4,
   TE_OP_DUPL        = 5,
   TE_OP_DEL         = 6,
-  TE_OP_CLR_NOTES   = 7,
-  TE_OP_CLR_CC_PB   = 8,
-  TE_OP_CLR_ALL     = 9,
-  TE_OP_EXPORT_CLIP = 10,
-  TE_OP_LOAD_CLIP   = 11,
-  TE_OP_COUNT       = 12
+  TE_OP_CROP        = 7,
+  TE_OP_TRIM        = 8,
+  TE_OP_CLR_NOTES   = 9,
+  TE_OP_CLR_CC_PB   = 10,
+  TE_OP_CLR_ALL     = 11,
+  TE_OP_EXPORT_CLIP = 12,
+  TE_OP_LOAD_CLIP   = 13,
+  TE_OP_COUNT       = 14
 };
 
 struct TrackEditContext {

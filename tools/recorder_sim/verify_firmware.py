@@ -523,10 +523,10 @@ def verify_dma_and_storage_source_invariants():
     app_h = (SRC_DIR / "app.h").read_text(encoding="utf-8")
     app_cpp = (SRC_DIR / "app.cpp").read_text(encoding="utf-8")
     check(
-        all(z in config_h for z in ("ZOOM_4_BARS", "ZOOM_16_BARS", "ZOOM_32_BARS", "ZOOM_FULL", "WAVE_PEAK_FPS = 8"))
+        all(z in config_h for z in ("ZOOM_1_BEAT", "ZOOM_4_BARS", "ZOOM_16_BARS", "ZOOM_32_BARS", "ZOOM_FULL", "WAVE_PEAK_FPS = 8"))
         and "cycleTimelineZoom()" in app_cpp
         and "drawTimelineTicksInWindow(" in pages_h,
-        "4-level timeline zoom (4/16/32/Full bars), 8 fps peak bins, and timeline ticks are configured",
+        "5-level timeline zoom (1 beat, 4/16/32/Full bars), 8 fps peak bins, and timeline ticks are configured",
     )
     check(
         "HEADER_ROW = -1" in app_h
@@ -537,6 +537,8 @@ def verify_dma_and_storage_source_invariants():
         and "appStepTapeMs(" in app_cpp
         and "appStepTapeBar32nd(" in app_cpp
         and "appStepTapeBy32nds(" in app_cpp
+        and "timelineScrubHoldSpeed(" in input_cpp
+        and "HDR_CELL_32ND" in input_cpp
         and '"RETURN TO ZERO"' not in input_cpp
         and '"RETURN TO ZERO"' not in all_pages_cpp,
         "Millisecond (MM:SS.mmm) & bar/beat/8/16/32 locator editing and Rewind/FF step helpers are present",
@@ -544,7 +546,9 @@ def verify_dma_and_storage_source_invariants():
     check(
         "TR_CELL_REC   = 0" in app_h
         and "TR_CELL_LOOP  = 1" in app_h
-        and "TR_CELL_COUNT = 6" in app_h
+        and "TR_CELL_ZOOM  = 2" in app_h
+        and "TR_CELL_COUNT = 7" in app_h
+        and all(zl in ui_cpp for zl in ('"1b"', '"4B"', '"16B"', '"32B"', '"FUL"'))
         and "toggleLastArmedTrack()" in app_cpp
         and "if (armedRec || armedDub)" in app_cpp[app_cpp.find("void toggleLastArmedTrack()") :]
         and "isPunchOrLoopWindowActive()" in app_cpp
@@ -591,23 +595,40 @@ def verify_dma_and_storage_source_invariants():
             '"PASTE"',
             '"DUPL"',
             '"CLR"',
+            '"CROP"',
+            '"TRIM"',
             '"LOAD AUDIO CLIP"',
         ))
         and "QUANT_REVEAL_MS = 1500" in track_edit_cpp
         and "twoBarsAfterFrame(" in track_edit_cpp
         and "twoBarsBeforeFrame(" in track_edit_cpp
+        and "maxStartOneMsBeforeEnd(" in track_edit_cpp
+        and "minEndOneMsAfterStart(" in track_edit_cpp
         and "storageCopyAudioRegionToClip(" in storage_cpp
         and "storagePasteAudioClipToTrack(" in storage_cpp
         and "storageLoadWavFileToTrack(" in storage_cpp
         and "storageDeleteAudioRegion(" in storage_cpp
+        and "storageCropAudioRegion(" in storage_cpp
+        and "storageTrimAudioRegion(" in storage_cpp
         and "midiSeqCopyRegionToClip(" in midi_seq_cpp
         and "midiSeqPasteClipToTrack(" in midi_seq_cpp
         and "midiSeqDeleteRegion(" in midi_seq_cpp
+        and "midiSeqCropRegion(" in midi_seq_cpp
+        and "midiSeqTrimRegion(" in midi_seq_cpp
         and "midiSeqQuantizeRegion(" in midi_seq_cpp
         and "drawTrackEditOverlay(" in ui_cpp
         and "trackEditEnter(" in input_cpp
         and "trackEditToggleEndpoint(" in input_cpp,
         "Modular Track Edit Mode (SET PUNCH REGION, MIDI QUANTIZE 4th/8th/16th/32nd, COPY, CUT, PASTE, DUPL, DEL) with +/-2 bar auto-adjust and SD temp clipboard is configured",
+    )
+
+    page_midi_cpp = (SRC_DIR / "page_midi.cpp").read_text(encoding="utf-8")
+    check(
+        "midiSeqDeleteExactNote(" in midi_seq_cpp
+        and "midiNoteEditorMoveSelected(" in page_midi_cpp
+        and "midiNoteEditorClearSelection(" in page_midi_cpp
+        and "midiNoteEditorHasSelection()" in input_cpp,
+        "Piano Roll multi-note selection (SHIFT+EDIT toggle, EDIT+Dir move, OPT clear, OPT+EDIT delete) is configured",
     )
 
     # 1m. Per-Track Audio Recording Source ("SRC" split above "TRG": SRC, LIN, USB, M01-M08, A01-A08, PRE, PST + auto-mute) invariants
@@ -647,6 +668,16 @@ def verify_dma_and_storage_source_invariants():
         and "MASTER_ROW_FX" in app_h
         and "toggleMasterTrackMode(" in app_cpp
         and "toggleMasterTrackMode()" in input_cpp
+        and "toggleMasterBottomEqMode(" in app_cpp
+        and "toggleMasterBottomEqMode()" in input_cpp
+        and "processMasterEqSample(" in master_fx_cpp
+        and master_fx_cpp.index("processCompSample(xL, xR);") < master_fx_cpp.index("processMasterEqSample(xL, xR);")
+        and all(lbl in master_fx_cpp for lbl in ('"LOW"', '"L.FR"', '"MID"', '"M.FR"', '"HIGH"', '"H.FR"'))
+        and "MASTER_EQ_MIN_HALF_DB       = -48" in (SRC_DIR / "master_fx.h").read_text(encoding="utf-8")
+        and "MASTER_EQ_MAX_HALF_DB       = 24" in (SRC_DIR / "master_fx.h").read_text(encoding="utf-8")
+        and "MASTER_EQ_LOW_FREQ_MAX_IDX  = 230" in (SRC_DIR / "master_fx.h").read_text(encoding="utf-8")
+        and "MASTER_EQ_MID_FREQ_MAX_IDX  = 135" in (SRC_DIR / "master_fx.h").read_text(encoding="utf-8")
+        and "MASTER_EQ_HIGH_FREQ_MAX_IDX = 220" in (SRC_DIR / "master_fx.h").read_text(encoding="utf-8")
         and "drawMasterTrackBlock(" in page_master_cpp
         and "handleAudioTrackSoloPress(" in page_master_cpp
         and "handleMidiTrackSoloPress(" in page_master_cpp
@@ -654,7 +685,7 @@ def verify_dma_and_storage_source_invariants():
         and "anyMidiSolo" in midi_seq_cpp
         and "solo" in engine_h
         and "solo" in midi_seq_h,
-        "Master page renders 8 Audio/MIDI track blocks (01..08, V/BAL/PAN or IN/OUT, M/S with Solo/Multi-Solo) above FX & VOL",
+        "Master page renders 8 Audio/MIDI track blocks (01..08, V/BAL/PAN or IN/OUT, M/S with Solo/Multi-Solo) above FX / post-COMP 3-Band Parametric EQ & VOL",
     )
 
     # 1o. Transport Play button speed (-5.00x..+5.00x in 0.25x steps) & reverse playback
@@ -753,11 +784,16 @@ def verify_dma_and_storage_source_invariants():
         and "MIDI_TGT_NAV_SHIFT" in midi_map_h
         and "MIDI_TGT_SET_LOOP_START" in midi_map_h
         and "MIDI_TGT_SET_LOOP_END" in midi_map_h
+        and "MIDI_TGT_ZOOM" in midi_map_h
+        and "MIDI_TGT_MASTER_EQ_BASE" in midi_map_h
         and '"CAT: NAVIGATION"' in midi_map_cpp
         and '"OPT"' in midi_map_cpp
         and '"SHIFT"' in midi_map_cpp
         and '"SET LOOP START"' in midi_map_cpp
         and '"SET LOOP END"' in midi_map_cpp
+        and '"ZOOM LEVEL"' in midi_map_cpp
+        and '"MASTER EQ LOW"' in midi_map_cpp
+        and '"MASTER EQ H.FR"' in midi_map_cpp
         and "midiMapCategoryRowTarget(" in page_sys_cpp
         and "inputSetMidiModifierHeld(" in midi_map_cpp
         and "inputTriggerNav(" in midi_map_cpp
@@ -1055,7 +1091,9 @@ def verify_dma_and_storage_source_invariants():
         and "sizeof(DiskSongV3) == 232" in storage_cpp
         and "ver == 2 || ver == DISK_SONG_VERSION" in storage_cpp
         and "DiskSongV3 *sp = readDiskSongFromFolder(" in storage_cpp
-        and "DiskSongV3 *spPtr = readDiskSongFromFolder(" in storage_cpp,
+        and "DiskSongV3 *spPtr = readDiskSongFromFolder(" in storage_cpp
+        and "masterEqLowHalfDb" in storage_cpp
+        and "masterEqHighFreqEnc" in storage_cpp,
         "storage.cpp implements SONG.DAT v3 (232-byte single-sector schema with typed track/input FX and recSrc) while preserving full v2 read compatibility",
     )
 

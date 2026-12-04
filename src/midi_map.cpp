@@ -154,7 +154,7 @@ PROGMEM static const char *const TRANSPORT_TARGET_NAMES[11] = {
   "PLAYBACK SPEED"
 };
 
-static constexpr int TRANSPORT_CAT_ROW_COUNT = 13;
+static constexpr int TRANSPORT_CAT_ROW_COUNT = 14;
 PROGMEM static const uint8_t TRANSPORT_ROW_TARGETS[TRANSPORT_CAT_ROW_COUNT] = {
   MIDI_TGT_PLAY_TOGGLE,
   MIDI_TGT_PLAY,
@@ -168,7 +168,8 @@ PROGMEM static const uint8_t TRANSPORT_ROW_TARGETS[TRANSPORT_CAT_ROW_COUNT] = {
   MIDI_TGT_RTZ,
   MIDI_TGT_REW,
   MIDI_TGT_FF,
-  MIDI_TGT_PLAY_SPEED
+  MIDI_TGT_PLAY_SPEED,
+  MIDI_TGT_ZOOM
 };
 
 PROGMEM static const char *const AUD_OFFSET_NAMES[MIDI_TGT_AUD_PER_TRK] = {
@@ -207,6 +208,34 @@ PROGMEM static const char *const MASTER_TARGET_NAMES[9] = {
   "MASTER COMP",
   "SONG TEMPO BPM",
   "METRONOME MODE"
+};
+
+PROGMEM static const char *const MASTER_EQ_TARGET_NAMES[MIDI_TGT_MASTER_EQ_COUNT] = {
+  "MASTER EQ LOW",
+  "MASTER EQ L.FR",
+  "MASTER EQ MID",
+  "MASTER EQ M.FR",
+  "MASTER EQ HIGH",
+  "MASTER EQ H.FR"
+};
+
+static constexpr int MASTER_CAT_ROW_COUNT = 9 + MIDI_TGT_MASTER_EQ_COUNT; // 15
+PROGMEM static const uint8_t MASTER_ROW_TARGETS[MASTER_CAT_ROW_COUNT] = {
+  MIDI_TGT_MASTER_VOL,
+  MIDI_TGT_MASTER_CHOR,
+  MIDI_TGT_MASTER_DLAY,
+  MIDI_TGT_MASTER_DFB,
+  MIDI_TGT_MASTER_RVRB,
+  MIDI_TGT_MASTER_TAPE,
+  MIDI_TGT_MASTER_COMP,
+  MIDI_TGT_MASTER_EQ_LOW,
+  MIDI_TGT_MASTER_EQ_LFRQ,
+  MIDI_TGT_MASTER_EQ_MID,
+  MIDI_TGT_MASTER_EQ_MFRQ,
+  MIDI_TGT_MASTER_EQ_HIGH,
+  MIDI_TGT_MASTER_EQ_HFRQ,
+  MIDI_TGT_TEMPO_BPM,
+  MIDI_TGT_METRO_MODE
 };
 
 PROGMEM static const char *const NAV_TARGET_NAMES[7] = {
@@ -390,7 +419,7 @@ FLASHMEM void midiMapCategoryBounds(MidiMapCategory cat, int &outFirstTarget, in
       break;
     case MIDI_CAT_MASTER:
       outFirstTarget = MIDI_TGT_MASTER_BASE;
-      outCount = MIDI_TGT_NAV_BASE - MIDI_TGT_MASTER_BASE; // 9
+      outCount = MASTER_CAT_ROW_COUNT; // 15
       break;
     case MIDI_CAT_NAVIGATION:
     default:
@@ -407,6 +436,9 @@ FLASHMEM int midiMapCategoryRowTarget(MidiMapCategory cat, int rowIdx) {
   int idx = constrain(rowIdx, 0, catCount - 1);
   if (cat == MIDI_CAT_TRANSPORT) {
     return TRANSPORT_ROW_TARGETS[idx];
+  }
+  if (cat == MIDI_CAT_MASTER) {
+    return MASTER_ROW_TARGETS[idx];
   }
   if (cat == MIDI_CAT_AUDIO) {
     if (idx < MIDI_TGT_IN_FX_COUNT) {
@@ -427,6 +459,15 @@ FLASHMEM void midiMapFormatTargetName(int targetId, char *out, int outSz) {
   if (!out || outSz <= 0) return;
   if (targetId < 0 || targetId >= MIDI_TARGET_COUNT) {
     out[0] = '\0';
+    return;
+  }
+  if (targetId >= MIDI_TGT_MASTER_EQ_BASE) {
+    int eqIdx = constrain(targetId - MIDI_TGT_MASTER_EQ_BASE, 0, MIDI_TGT_MASTER_EQ_COUNT - 1);
+    snprintf(out, (size_t)outSz, "%s", MASTER_EQ_TARGET_NAMES[eqIdx]);
+    return;
+  }
+  if (targetId == MIDI_TGT_ZOOM) {
+    snprintf(out, (size_t)outSz, "ZOOM LEVEL");
     return;
   }
   if (targetId >= MIDI_TGT_IN_FX_BASE) {
@@ -536,6 +577,63 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
   if (isSysPlaylistPlayLocked()) return;
   SongSettings &ps = songSettings();
 
+  if (targetId >= MIDI_TGT_MASTER_EQ_BASE) {
+    int eqIdx = constrain(targetId - MIDI_TGT_MASTER_EQ_BASE, 0, MIDI_TGT_MASTER_EQ_COUNT - 1);
+    MasterEqParams eq = masterEqParams();
+    bool eqChanged = false;
+    if (eqIdx == MASTER_EQ_LOW || eqIdx == MASTER_EQ_MID || eqIdx == MASTER_EQ_HIGH) {
+      int hdb = (val == 64) ? 0
+              : (val < 64)  ? -(((64 - (int)val) * -(int)MASTER_EQ_MIN_HALF_DB + 32) / 64)
+                            : (((int)val - 64) * (int)MASTER_EQ_MAX_HALF_DB + 31) / 63;
+      hdb = constrain(hdb, (int)MASTER_EQ_MIN_HALF_DB, (int)MASTER_EQ_MAX_HALF_DB);
+      int8_t &tgt = (eqIdx == MASTER_EQ_LOW) ? eq.lowHalfDb
+                  : (eqIdx == MASTER_EQ_MID) ? eq.midHalfDb
+                                             : eq.highHalfDb;
+      if (tgt != (int8_t)hdb) {
+        tgt = (int8_t)hdb;
+        eqChanged = true;
+      }
+    } else if (eqIdx == MASTER_EQ_LFRQ) {
+      uint8_t idx = (uint8_t)(((int)val * (int)MASTER_EQ_LOW_FREQ_MAX_IDX + 63) / 127);
+      if (eq.lowFreqIdx != idx) {
+        eq.lowFreqIdx = idx;
+        eqChanged = true;
+      }
+    } else if (eqIdx == MASTER_EQ_MFRQ) {
+      uint8_t idx = (uint8_t)(((int)val * (int)MASTER_EQ_MID_FREQ_MAX_IDX + 63) / 127);
+      if (eq.midFreqIdx != idx) {
+        eq.midFreqIdx = idx;
+        eqChanged = true;
+      }
+    } else if (eqIdx == MASTER_EQ_HFRQ) {
+      uint8_t idx = (uint8_t)(((int)val * (int)MASTER_EQ_HIGH_FREQ_MAX_IDX + 63) / 127);
+      if (eq.highFreqIdx != idx) {
+        eq.highFreqIdx = idx;
+        eqChanged = true;
+      }
+    }
+    if (eqChanged) {
+      setMasterEqParams(eq, false);
+      saveSessionWhenIdle();
+      requestContinuousCcUiRedraw();
+    }
+    return;
+  }
+
+  if (targetId == MIDI_TGT_ZOOM) {
+    // Evenly spaced 5-step CC range (0..25 = 1b, 26..51 = 4B, 52..76 = 16B centered at 64, 77..102 = 32B, 103..127 = FUL)
+    uint8_t nextZoom = (uint8_t)constrain(((int)val * TIMELINE_ZOOM_COUNT) / 128,
+                                          0, (int)TIMELINE_ZOOM_COUNT - 1);
+    if (timelineZoom != nextZoom) {
+      timelineZoom = nextZoom;
+      if (trackEditPhase() == TrackEditPhase::SelectRegion && nextZoom == ZOOM_1_BEAT) {
+        trackEditOnPlayheadAdjusted();
+      }
+      requestContinuousCcUiRedraw();
+    }
+    return;
+  }
+
   if (targetId >= MIDI_TGT_IN_FX_BASE) {
     int fxIdx = constrain(targetId - MIDI_TGT_IN_FX_BASE, 0, MIDI_TGT_IN_FX_COUNT - 1);
     if (fxIdx < MIDI_TGT_AUD_FX_PER_TRK) {
@@ -597,7 +695,8 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
         }
         if (inputConsumeShiftForPlay()) {
           appSeekTape(0);
-          appStartTransport(true);
+          trackEditOnPlayheadAdjusted();
+          uiForceRedraw();
         } else {
           appToggleTransport();
         }
@@ -608,7 +707,8 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
         }
         if (inputConsumeShiftForPlay()) {
           appSeekTape(0);
-          appStartTransport(true);
+          trackEditOnPlayheadAdjusted();
+          uiForceRedraw();
         } else if (transport.mode == TransportMode::Stopped) {
           appStartTransport(true);
         }
@@ -967,7 +1067,11 @@ FLASHMEM bool midiMapHandleCc(uint8_t inCh1To16, uint8_t cc, uint8_t val) {
               (uint32_t)(nowMs - lastRewFfTapMs) < MIDI_REW_FF_TAP_HOLD_MS) {
             lastRewFfTapDir = 0;
             midiScrubWasDoubleTap = true;
-            appStepTapeBeat(dir, lastRewFfTapFrame);
+            if (timelineZoom == ZOOM_1_BEAT) {
+              appStepTapeBar32nd(dir, (int64_t)lastRewFfTapFrame);
+            } else {
+              appStepTapeBeat(dir, lastRewFfTapFrame);
+            }
           } else {
             lastRewFfTapDir = 0;
             midiScrubWasDoubleTap = false;
@@ -1159,7 +1263,9 @@ FLASHMEM void midiMapService() {
     if (dtMs > 0) {
       midiScrubLastTickMs = ms;
       float holdSec = (float)(ms - midiScrubStartMs - MIDI_REW_FF_TAP_HOLD_MS) / 1000.0f;
-      float speed = constrain(0.5f + holdSec * 2.25f, 0.5f, 5.0f);
+      float speed = (timelineZoom == ZOOM_1_BEAT)
+                        ? constrain(0.04f + holdSec * 0.16f, 0.04f, 0.5f)
+                        : constrain(0.5f + holdSec * 2.25f, 0.5f, 5.0f);
       midiScrubFracFrames += ((float)dtMs / 1000.0f) * speed * (float)SAMPLE_RATE_HZ;
       int32_t stepFrames = (int32_t)midiScrubFracFrames;
       if (stepFrames > 0) {

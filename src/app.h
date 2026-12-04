@@ -92,11 +92,12 @@ enum MidiCell : int {
 enum TransportCell : int {
   TR_CELL_REC   = 0,
   TR_CELL_LOOP  = 1,
-  TR_CELL_RTZ   = 2,
-  TR_CELL_REW   = 3,
-  TR_CELL_PLAY  = 4,
-  TR_CELL_FF    = 5,
-  TR_CELL_COUNT = 6
+  TR_CELL_ZOOM  = 2,
+  TR_CELL_RTZ   = 3,
+  TR_CELL_REW   = 4,
+  TR_CELL_PLAY  = 5,
+  TR_CELL_FF    = 6,
+  TR_CELL_COUNT = 7
 };
 
 enum SongSettingItem : int {
@@ -222,8 +223,9 @@ void syncInstEditScroll();
 //   Row 0: Audio V### / MIDI IN (8 cols: 0..7)
 //   Row 1: Audio BAL/PAN / MIDI OUT (8 cols: 0..7)
 //   Row 2: Mute (M) & Solo (S) buttons (16 cols: 0..15, where 2*t = M, 2*t+1 = S)
-// Bottom FX & Master Volume Row:
-//   Row 3: [ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ] (7 cols: 0..6)
+// Bottom FX / 3-Band EQ & Master Volume Row (toggled between FX and EQ with double-tap OPT):
+//   Row 3 (FX): [ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ] (7 cols: 0..6)
+//   Row 3 (EQ): [ LOW  ] [ L.FR ] [ MID  ] [ M.FR ] [ HIGH ] [ H.FR ] [ VOL ] (7 cols: 0..6)
 enum MasterRow : int {
   MASTER_ROW_TRK_PARAM1 = 0,
   MASTER_ROW_TRK_PARAM2 = 1,
@@ -275,6 +277,9 @@ void clampInfoCellSelection();
 extern int masterRow, masterCell;
 bool isMasterMidiMode();
 void toggleMasterTrackMode();
+bool isMasterBottomEqMode();
+void setMasterBottomEqMode(bool eqMode);
+void toggleMasterBottomEqMode();
 extern int songSetRow;
 extern int sysSetRow;
 extern int mainRow, mainCol;
@@ -374,7 +379,7 @@ void appEnsureValidRecordingSpeed();
 void appSeekTape(uint32_t frame);
 void appStepTape(int32_t deltaFrames);
 void appStepTapeMs(int32_t deltaMs);
-void appStepTapeBar32nd(int dir);
+void appStepTapeBar32nd(int dir, int64_t fromFrame = -1);
 void appStepTapeBeat(int dir, uint32_t fromFrame);
 void appStepTapeBy32nds(int32_t delta32nds);
 void appSeekTapeTo32nd(int64_t idx32);

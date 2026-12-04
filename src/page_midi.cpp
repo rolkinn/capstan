@@ -34,6 +34,17 @@ static uint32_t noteEdOrigEndTick = 60;
 static int64_t noteEdOrigCursorIdx32 = 0;
 static uint64_t prevPianoStripKey[PIANO_STRIP_COUNT] = {};
 
+static constexpr int MAX_SELECTED_NOTES = 128;
+struct SelectedNoteEntry {
+  uint32_t startTick;
+  uint32_t endTick;
+  uint8_t note;
+  uint8_t velocity;
+};
+static SelectedNoteEntry selNotes[MAX_SELECTED_NOTES];
+static int selNoteCount = 0;
+static bool selLifted = false;
+
 static constexpr uint32_t WAVE_EDIT_MUTE_DELAY_MS = 280;
 static constexpr uint32_t WAVE_EDIT_DOUBLE_TAP_MAX_MS = 450;
 static uint32_t pendingWaveEditTapMs = 0;
@@ -815,11 +826,71 @@ FLASHMEM bool isMidiNoteEditorOpen() {
   return noteEdActive;
 }
 
+FLASHMEM static int findSelectedNoteAt(uint8_t note, uint32_t tick) {
+  const uint32_t stepTicks = MIDI_PPQN / 8;
+  const uint32_t endTick = tick + stepTicks;
+  for (int i = 0; i < selNoteCount; i++) {
+    if (selNotes[i].note == note &&
+        selNotes[i].startTick < endTick &&
+        selNotes[i].endTick > tick) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+FLASHMEM static bool isExactNoteInSelection(uint8_t note, uint32_t startTick, uint32_t endTick) {
+  for (int i = 0; i < selNoteCount; i++) {
+    if (selNotes[i].note == note &&
+        selNotes[i].startTick == startTick &&
+        selNotes[i].endTick == endTick) {
+      return true;
+    }
+  }
+  return false;
+}
+
+FLASHMEM static void commitSelectedNotes(bool keepSelected) {
+  if (selNoteCount <= 0) {
+    selNoteCount = 0;
+    selLifted = false;
+    return;
+  }
+  if (selLifted) {
+    for (int i = 0; i < selNoteCount; i++) {
+      midiSeqInsertNote(noteEdTrack, selNotes[i].note,
+                        selNotes[i].startTick, selNotes[i].endTick,
+                        selNotes[i].velocity, bpm);
+    }
+    selLifted = false;
+  }
+  if (!keepSelected) {
+    selNoteCount = 0;
+  }
+}
+
+FLASHMEM bool midiNoteEditorHasSelection() {
+  return noteEdActive && selNoteCount > 0;
+}
+
+FLASHMEM void midiNoteEditorClearSelection() {
+  if (!noteEdActive || selNoteCount <= 0) return;
+  commitSelectedNotes(false);
+  uiForceRedraw();
+}
+
+FLASHMEM void midiNoteEditorFlushSelectionForPlay() {
+  if (!noteEdActive || selNoteCount <= 0) return;
+  commitSelectedNotes(true);
+}
+
 FLASHMEM void openMidiNoteEditor(int track) {
   if (transport.mode != TransportMode::Stopped) {
     appStopTransport();
   }
-  timelineZoom = ZOOM_4_BARS;
+  if (timelineZoom > ZOOM_4_BARS) {
+    timelineZoom = ZOOM_4_BARS;
+  }
   noteEdTrack = constrain(track, 0, NUM_MIDI_TRACKS - 1);
   double totalBeats = framesToBeats(transport.tapeFrame, bpm);
   int64_t maxIdx32 = max((int64_t)1, (int64_t)(framesToBeats(MAX_REC_FRAMES, bpm) * 8.0 + 1e-6));
@@ -856,6 +927,8 @@ FLASHMEM void openMidiNoteEditor(int track) {
 
   noteEdPlacing = false;
   noteEdHasPickup = false;
+  selNoteCount = 0;
+  selLifted = false;
   noteEdVelocity = 100;
   noteEdStartIdx32 = noteEdIdx32;
   noteEdActive = true;
@@ -883,6 +956,7 @@ FLASHMEM void midiNoteEditorCommitIfPlacing() {
 FLASHMEM void closeMidiNoteEditor() {
   if (!noteEdActive) return;
   midiNoteEditorCommitIfPlacing();
+  commitSelectedNotes(false);
   noteEdActive = false;
   noteEdPlacing = false;
   noteEdHasPickup = false;
@@ -954,6 +1028,83 @@ FLASHMEM void midiNoteEditorDir(uint8_t dir, bool shiftHeld) {
   uiForceRedraw();
 }
 
+FLASHMEM void midiNoteEditorMoveSelected(uint8_t dir) {
+  if (!noteEdActive || noteEdPlacing || selNoteCount <= 0) return;
+  if (transport.mode != TransportMode::Stopped) {
+    appStopTransport();
+    double totalBeats = framesToBeats(transport.tapeFrame, bpm);
+    int64_t maxIdx32 = max((int64_t)1, (int64_t)(framesToBeats(MAX_REC_FRAMES, bpm) * 8.0 + 1e-6));
+    noteEdIdx32 = constrain((int64_t)llround(totalBeats * 8.0), 0LL, maxIdx32 - 1LL);
+  }
+
+  const uint32_t stepTicks = MIDI_PPQN / 8; // 60 ticks per 1/32nd
+  const uint32_t maxAllowedTick = framesToMidiTicks(MAX_REC_FRAMES, bpm);
+  int64_t maxIdx32 = max((int64_t)1, (int64_t)(framesToBeats(MAX_REC_FRAMES, bpm) * 8.0 + 1e-6));
+
+  int dx = ((dir & BTN_RIGHT) ? 1 : 0) - ((dir & BTN_LEFT) ? 1 : 0);
+  int dy = ((dir & BTN_UP) ? 1 : 0) - ((dir & BTN_DOWN) ? 1 : 0);
+  if (dx == 0 && dy == 0) return;
+
+  uint8_t minNote = 127, maxNote = 0;
+  uint32_t minStartTick = 0xFFFFFFFFu, maxEndTick = 0;
+  for (int i = 0; i < selNoteCount; i++) {
+    if (selNotes[i].note < minNote) minNote = selNotes[i].note;
+    if (selNotes[i].note > maxNote) maxNote = selNotes[i].note;
+    if (selNotes[i].startTick < minStartTick) minStartTick = selNotes[i].startTick;
+    if (selNotes[i].endTick > maxEndTick) maxEndTick = selNotes[i].endTick;
+  }
+
+  if (dy > 0) dy = min(dy, 127 - (int)maxNote);
+  else if (dy < 0) dy = max(dy, -(int)minNote);
+
+  int32_t dTick = dx * (int32_t)stepTicks;
+  if (dTick < 0) {
+    if ((uint32_t)(-dTick) > minStartTick) dTick = -(int32_t)minStartTick;
+  } else if (dTick > 0) {
+    uint32_t room = (maxAllowedTick > maxEndTick) ? (maxAllowedTick - maxEndTick) : 0u;
+    if ((uint32_t)dTick > room) dTick = (int32_t)room;
+  }
+
+  if (dy == 0 && dTick == 0) return;
+
+  if (!selLifted) {
+    for (int i = 0; i < selNoteCount; i++) {
+      midiSeqDeleteExactNote(noteEdTrack, selNotes[i].note,
+                             selNotes[i].startTick, selNotes[i].endTick, bpm);
+    }
+    selLifted = true;
+  }
+
+  for (int i = 0; i < selNoteCount; i++) {
+    selNotes[i].note = (uint8_t)((int)selNotes[i].note + dy);
+    selNotes[i].startTick = (uint32_t)((int64_t)selNotes[i].startTick + (int64_t)dTick);
+    selNotes[i].endTick = (uint32_t)((int64_t)selNotes[i].endTick + (int64_t)dTick);
+  }
+
+  if (dy != 0) {
+    noteEdCursorNote = constrain(noteEdCursorNote + dy, 0, 127);
+    noteEdBaseNote = noteEdCursorNote - (PIANO_VIS_KEYS - 1 - PIANO_CURSOR_ROW);
+    uint8_t outCh = midiTracks[noteEdTrack].outChannel;
+    if (outCh >= 17 && outCh <= MAX_MIDI_OUT_CHAN) {
+      int audCnt = min(selNoteCount, 4);
+      for (int i = 0; i < audCnt; i++) {
+        if (selNotes[i].velocity > 0) {
+          fmSynthAudition((int)outCh - 17, selNotes[i].note, selNotes[i].velocity, 180);
+        }
+      }
+    }
+  }
+
+  if (dTick != 0) {
+    int64_t step32 = (dTick > 0) ? 1 : -1;
+    noteEdIdx32 = constrain(noteEdIdx32 + step32, 0LL, maxIdx32 - 1LL);
+    appSeekTapeTo32nd(noteEdIdx32);
+  }
+
+  markSongDirty();
+  uiForceRedraw();
+}
+
 FLASHMEM void midiNoteEditorEditPress(bool shiftHeld) {
   if (!noteEdActive) return;
   if (transport.mode != TransportMode::Stopped) {
@@ -968,9 +1119,52 @@ FLASHMEM void midiNoteEditorEditPress(bool shiftHeld) {
 
   if (shiftHeld && !noteEdPlacing) {
     uint32_t curTick = (uint32_t)(noteEdIdx32 * stepTicks);
-    midiSeqDeleteNoteAt(noteEdTrack, (uint8_t)noteEdCursorNote, curTick, bpm);
-    uiForceRedraw();
+    uint8_t curNote = (uint8_t)constrain(noteEdCursorNote, 0, 127);
+    int existingIdx = findSelectedNoteAt(curNote, curTick);
+    if (existingIdx >= 0) {
+      if (selLifted) {
+        midiSeqInsertNote(noteEdTrack, selNotes[existingIdx].note,
+                          selNotes[existingIdx].startTick, selNotes[existingIdx].endTick,
+                          selNotes[existingIdx].velocity, bpm);
+      }
+      for (int i = existingIdx; i + 1 < selNoteCount; i++) {
+        selNotes[i] = selNotes[i + 1];
+      }
+      selNoteCount--;
+      if (selNoteCount <= 0) {
+        selNoteCount = 0;
+        selLifted = false;
+      }
+      uiForceRedraw();
+      return;
+    }
+
+    uint32_t foundStartTick = 0, foundEndTick = 0;
+    uint8_t foundVel = 100;
+    if (midiSeqFindNoteAt(noteEdTrack, curNote, curTick,
+                          foundStartTick, foundEndTick, foundVel)) {
+      if (selNoteCount < MAX_SELECTED_NOTES) {
+        if (selLifted) {
+          midiSeqDeleteExactNote(noteEdTrack, curNote, foundStartTick, foundEndTick, bpm);
+        }
+        selNotes[selNoteCount++] = {
+          foundStartTick,
+          max(foundStartTick + 1u, foundEndTick),
+          curNote,
+          (uint8_t)constrain((int)foundVel, 1, 127)
+        };
+        uint8_t outCh = midiTracks[noteEdTrack].outChannel;
+        if (outCh >= 17 && outCh <= MAX_MIDI_OUT_CHAN && foundVel > 0) {
+          fmSynthAudition((int)outCh - 17, curNote, foundVel, 180);
+        }
+      }
+      uiForceRedraw();
+    }
     return;
+  }
+
+  if (!noteEdPlacing && selNoteCount > 0) {
+    commitSelectedNotes(false);
   }
 
   if (!noteEdPlacing) {
@@ -1028,6 +1222,21 @@ FLASHMEM void midiNoteEditorResetPress() {
       noteEdIdx32 = noteEdStartIdx32;
     }
     appSeekTapeTo32nd(noteEdIdx32);
+    uiForceRedraw();
+    return;
+  }
+  if (selNoteCount > 0) {
+    if (!selLifted) {
+      for (int i = 0; i < selNoteCount; i++) {
+        midiSeqDeleteExactNote(noteEdTrack, selNotes[i].note,
+                               selNotes[i].startTick, selNotes[i].endTick, bpm);
+      }
+    } else {
+      midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+      markSongDirty();
+    }
+    selNoteCount = 0;
+    selLifted = false;
     uiForceRedraw();
     return;
   }
@@ -1141,44 +1350,49 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
 
   struct VisNoteBox {
     uint8_t note;
-    uint8_t cursorHit;
+    uint8_t flags; // bit 0: cursorHit, bit 1: multiSelected
     int16_t x0;
     int16_t x1;
   };
   static constexpr int MAX_VIS_NOTES = 160;
   VisNoteBox visNotes[MAX_VIS_NOTES];
   int visNoteCount = 0;
+  const int unselVisCap = MAX_VIS_NOTES - min(selNoteCount, 64);
+
+  auto addVisSpan = [&](uint8_t note, uint32_t t0, uint32_t t1, bool isSelected) FLASHMEM {
+    if ((int)note < noteEdBaseNote || (int)note >= noteEdBaseNote + PIANO_VIS_KEYS) return;
+    if (t1 < t0) t1 = t0;
+    uint32_t spanEnd = max(t0 + 1u, t1);
+    if (!isSelected && !selLifted && selNoteCount > 0 && isExactNoteInSelection(note, t0, spanEnd)) {
+      return;
+    }
+    if (t1 < startTick || t0 > endTick) return;
+    int cap = isSelected ? MAX_VIS_NOTES : unselVisCap;
+    if (visNoteCount >= cap) return;
+    int64_t rel0 = (int64_t)t0 - (int64_t)curTick;
+    int64_t rel1 = (int64_t)t1 - (int64_t)curTick;
+    int px0 = PLAY_COL + (int)((rel0 * GRID_INNER_W) / windowTicks);
+    int px1 = PLAY_COL + (int)((rel1 * GRID_INNER_W) / windowTicks);
+    if (px1 <= px0) px1 = px0 + max(2, stepPxW);
+    if (px1 <= 0 || px0 >= GRID_INNER_W) return;
+    int16_t cx0 = (int16_t)constrain(px0, 0, GRID_INNER_W - 1);
+    int16_t cx1 = (int16_t)constrain(px1, (int)cx0 + 1, GRID_INNER_W);
+    uint8_t hit = (!noteEdPlacing && note == (uint8_t)noteEdCursorNote &&
+                   t0 < curTick + stepTicks && spanEnd > curTick) ? 1u : 0u;
+    uint8_t flags = hit | (isSelected ? 2u : 0u);
+    visNotes[visNoteCount++] = {note, flags, cx0, cx1};
+  };
 
   uint32_t evCnt = 0;
   const MidiEvent *evs = midiSeqEvents(noteEdTrack, evCnt);
   if (evs && evCnt > 0) {
-    auto addVisSpan = [&](uint8_t note, uint32_t t0, uint32_t t1) FLASHMEM {
-      if ((int)note < noteEdBaseNote || (int)note >= noteEdBaseNote + PIANO_VIS_KEYS) return;
-      if (t1 < t0) t1 = t0;
-      if (t1 < startTick || t0 > endTick) return;
-      int64_t rel0 = (int64_t)t0 - (int64_t)curTick;
-      int64_t rel1 = (int64_t)t1 - (int64_t)curTick;
-      int px0 = PLAY_COL + (int)((rel0 * GRID_INNER_W) / windowTicks);
-      int px1 = PLAY_COL + (int)((rel1 * GRID_INNER_W) / windowTicks);
-      if (px1 <= px0) px1 = px0 + max(2, stepPxW);
-      if (px1 <= 0 || px0 >= GRID_INNER_W) return;
-      int16_t cx0 = (int16_t)constrain(px0, 0, GRID_INNER_W - 1);
-      int16_t cx1 = (int16_t)constrain(px1, (int)cx0 + 1, GRID_INNER_W);
-      uint32_t spanEnd = max(t0 + 1u, t1);
-      uint8_t hit = (!noteEdPlacing && note == (uint8_t)noteEdCursorNote &&
-                     t0 < curTick + stepTicks && spanEnd > curTick) ? 1 : 0;
-      if (visNoteCount < MAX_VIS_NOTES) {
-        visNotes[visNoteCount++] = {note, hit, cx0, cx1};
-      }
-    };
-
     uint32_t noteOnTick[128];
     uint32_t openMask[4] = {};
     int openCount = 0;
-    auto isOpen = [&](uint8_t n) -> bool {
+    auto isOpen = [&](uint8_t n) FLASHMEM -> bool {
       return (openMask[n >> 5] & (1u << (n & 31))) != 0;
     };
-    auto setOpen = [&](uint8_t n, uint32_t tk) {
+    auto setOpen = [&](uint8_t n, uint32_t tk) FLASHMEM {
       uint32_t bit = 1u << (n & 31);
       if (!(openMask[n >> 5] & bit)) {
         openMask[n >> 5] |= bit;
@@ -1186,7 +1400,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
       }
       noteOnTick[n] = tk;
     };
-    auto clearOpen = [&](uint8_t n) {
+    auto clearOpen = [&](uint8_t n) FLASHMEM {
       uint32_t bit = 1u << (n & 31);
       if (openMask[n >> 5] & bit) {
         openMask[n >> 5] &= ~bit;
@@ -1218,7 +1432,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
 
       if (isNoteOn) {
         if (isOpen(note)) {
-          addVisSpan(note, noteOnTick[note], e.tick);
+          addVisSpan(note, noteOnTick[note], e.tick, false);
           if (e.tick > endTick) {
             clearOpen(note);
             continue;
@@ -1229,7 +1443,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
         }
       } else if (isNoteOff) {
         if (isOpen(note)) {
-          addVisSpan(note, noteOnTick[note], e.tick);
+          addVisSpan(note, noteOnTick[note], e.tick, false);
           clearOpen(note);
         }
       }
@@ -1240,10 +1454,14 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
         if (isOpen(n)) {
           uint32_t t0 = noteOnTick[n];
           uint32_t t1 = (transport.mode == TransportMode::Running && curTick > t0) ? curTick : (t0 + stepTicks);
-          addVisSpan(n, t0, t1);
+          addVisSpan(n, t0, t1, false);
         }
       }
     }
+  }
+
+  for (int i = 0; i < selNoteCount; i++) {
+    addVisSpan(selNotes[i].note, selNotes[i].startTick, selNotes[i].endTick, true);
   }
 
   // Determine vertical grid subdivision tick step for the current zoom level
@@ -1267,24 +1485,42 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
   constexpr int INFO_BOX_H = SY(18);
   constexpr int INFO_BOX_Y = TOTAL_OVERLAY_H - 1 - SY(2) - INFO_BOX_H;
   bool showNoteInfoBox = false;
+  bool warnInfoBox = noteEdPlacing || (selNoteCount > 0);
   uint8_t infoNote = (uint8_t)constrain(noteEdCursorNote, 0, 127);
   uint8_t infoVel = (uint8_t)constrain(noteEdVelocity, 0, 127);
+  bool cursorOnNote = false;
   if (noteEdPlacing) {
     showNoteInfoBox = true;
+    cursorOnNote = true;
   } else {
-    uint32_t fStart = 0, fEnd = 0;
-    uint8_t fVel = 100;
-    if (midiSeqFindNoteAt(noteEdTrack, infoNote, curTick, fStart, fEnd, fVel)) {
-      showNoteInfoBox = true;
-      infoVel = fVel;
+    int selHit = findSelectedNoteAt(infoNote, curTick);
+    if (selHit >= 0) {
+      cursorOnNote = true;
+      infoVel = selNotes[selHit].velocity;
+    } else {
+      uint32_t fStart = 0, fEnd = 0;
+      uint8_t fVel = 100;
+      if (midiSeqFindNoteAt(noteEdTrack, infoNote, curTick, fStart, fEnd, fVel)) {
+        cursorOnNote = true;
+        infoVel = fVel;
+      }
     }
+    showNoteInfoBox = cursorOnNote || (selNoteCount > 0);
   }
-  char infoBoxStr[20] = "";
+  char infoBoxStr[24] = "";
   int infoBoxX = 0, infoBoxW = 0;
   if (showNoteInfoBox) {
     char noteLbl[8];
     formatMidiNoteName(infoNote, noteLbl, sizeof(noteLbl));
-    snprintf(infoBoxStr, sizeof(infoBoxStr), "%s, VEL%03u", noteLbl, (unsigned)infoVel);
+    if (selNoteCount > 0 && !noteEdPlacing) {
+      if (cursorOnNote) {
+        snprintf(infoBoxStr, sizeof(infoBoxStr), "%s V%03u [%d]", noteLbl, (unsigned)infoVel, selNoteCount);
+      } else {
+        snprintf(infoBoxStr, sizeof(infoBoxStr), "SEL: %d NOTE%s", selNoteCount, (selNoteCount == 1) ? "" : "S");
+      }
+    } else {
+      snprintf(infoBoxStr, sizeof(infoBoxStr), "%s, VEL%03u", noteLbl, (unsigned)infoVel);
+    }
     infoBoxW = max(SX(86), textWidth(infoBoxStr) + SX(12));
     infoBoxX = SCREEN_W - PX - SX(3) - infoBoxW;
   }
@@ -1310,13 +1546,13 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
       }
     }
     if (stripInInfoBoxZone && showNoteInfoBox) {
-      hk = hashMix(hk, (uint64_t)infoNote | ((uint64_t)infoVel << 8) |
-                       ((uint64_t)noteEdPlacing << 16) | (1ULL << 24));
+      hk = hashStr(hk, infoBoxStr);
+      hk = hashMix(hk, (uint64_t)warnInfoBox | (1ULL << 24));
     }
     for (int v = 0; v < visNoteCount; v++) {
       if (visNotes[v].note >= stripLowNote && visNotes[v].note <= stripHighNote) {
         hk = hashMix(hk, (uint64_t)visNotes[v].note |
-                         ((uint64_t)visNotes[v].cursorHit << 8) |
+                         ((uint64_t)visNotes[v].flags << 8) |
                          ((uint64_t)(uint16_t)visNotes[v].x0 << 16) |
                          ((uint64_t)(uint16_t)visNotes[v].x1 << 32));
       }
@@ -1419,6 +1655,10 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
           for (int py = 0; py < STRIP_H; py += 2) {
             s.drawPixel(px, py, DARK);
           }
+        } else if (zoom == ZOOM_1_BEAT) {
+          for (int py = 0; py < STRIP_H; py += 4) {
+            s.drawPixel(px, py, DARK);
+          }
         } else {
           for (int kIdx = 0; kIdx < PIANO_KEYS_PER_STRIP; kIdx++) {
             int ry = kIdx * pKeyH;
@@ -1448,15 +1688,18 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
         if (bx + bw > GRID_X + GRID_INNER_W) bw = GRID_X + GRID_INNER_W - bx;
         if (bw <= 0) continue;
 
-        bool cursorInside = (visNotes[v].cursorHit != 0);
-        uint16_t boxBorder = cursorInside ? INK : (trackMuted ? DIM : COLOR_MIDI);
-        uint16_t boxFill = trackMuted ? DARK : blend565(COLOR_MIDI, BG, 168);
+        bool cursorInside = (visNotes[v].flags & 1u) != 0;
+        bool isSel = (visNotes[v].flags & 2u) != 0;
+        uint16_t boxBorder = isSel ? (cursorInside ? INK : COLOR_WARN)
+                                   : (cursorInside ? INK : (trackMuted ? DIM : COLOR_MIDI));
+        uint16_t boxFill = isSel ? blend565(COLOR_WARN, BG, cursorInside ? 220 : 180)
+                                 : (trackMuted ? DARK : blend565(COLOR_MIDI, BG, 168));
 
         s.fillRect(bx, by, bw, bh, boxBorder);
         if (bw > 2 && bh > 2) {
           s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, boxFill);
         }
-        s.fillRect(bx, by, 1, bh, cursorInside ? COLOR_WARN : INK);
+        s.fillRect(bx, by, 1, bh, isSel ? INK : (cursorInside ? COLOR_WARN : INK));
       }
 
       // 4. Draw In-Progress Note Preview Box when defining note length (noteEdPlacing)
@@ -1505,11 +1748,11 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
       }
     }
 
-    // 6. Bottom-Right Note & Velocity Info Box ("[note name], VEL###")
+    // 6. Bottom-Right Note & Velocity Info Box ("[note name], VEL###" or multi-select count)
     if (stripInInfoBoxZone && showNoteInfoBox) {
       int relY = INFO_BOX_Y - stripY0;
-      uint16_t boxBorder = noteEdPlacing ? COLOR_WARN : COLOR_MIDI;
-      uint16_t boxFg = noteEdPlacing ? COLOR_WARN : INK;
+      uint16_t boxBorder = warnInfoBox ? COLOR_WARN : COLOR_MIDI;
+      uint16_t boxFg = warnInfoBox ? COLOR_WARN : INK;
       s.fillRect(infoBoxX, relY, infoBoxW, INFO_BOX_H, boxBorder);
       s.fillRect(infoBoxX + 1, relY + 1, infoBoxW - 2, INFO_BOX_H - 2, PANEL);
       int tx = infoBoxX + max(2, (infoBoxW - textWidth(infoBoxStr)) / 2);

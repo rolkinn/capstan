@@ -1950,6 +1950,73 @@ FLASHMEM bool midiSeqDeleteRegion(int track, uint32_t startFrame, uint32_t endFr
   return true;
 }
 
+FLASHMEM bool midiSeqCropRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm) {
+  if (track < 0 || track >= NUM_MIDI_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+
+  uint32_t startTick = framesToMidiTicks(startFrame, bpm);
+  uint32_t endTick = max(startTick + 1u, framesToMidiTicks(endFrame, bpm));
+  uint32_t maxAllowedTick = framesToMidiTicks(MAX_REC_FRAMES, bpm);
+  if (endTick > maxAllowedTick && maxAllowedTick > startTick) {
+    endTick = maxAllowedTick;
+  }
+
+  if (startTick > 0) {
+    eraseEventsInRange(track, 0, startTick - 1u);
+  }
+  eraseEventsInRange(track, endTick, 0xFFFFFFFFu);
+
+  if (midiTracks[track].eventCount == 0) {
+    midiTracks[track].muted = false;
+  }
+  midiSeqAllNotesOff();
+  syncPlayIndexToTick(track, framesToMidiTicks(transport.tapeFrame, bpm));
+  midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+  markSongDirty();
+  return true;
+}
+
+FLASHMEM bool midiSeqTrimRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm) {
+  if (track < 0 || track >= NUM_MIDI_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+
+  uint32_t startTick = framesToMidiTicks(startFrame, bpm);
+  uint32_t endTick = max(startTick + 1u, framesToMidiTicks(endFrame, bpm));
+  uint32_t gapTicks = endTick - startTick;
+
+  eraseEventsInRange(track, startTick, endTick - 1u);
+  {
+    SeqEditGuard guard;
+    MidiTrack &mt = midiTracks[track];
+    MidiEvent *ev = eventPool[track];
+    uint32_t n = mt.eventCount;
+    bool shifted = false;
+    for (uint32_t i = 0; i < n; i++) {
+      if (ev[i].reserved == REC_OPEN_TAG) continue;
+      if (ev[i].tick >= endTick) {
+        ev[i].tick -= gapTicks;
+        shifted = true;
+      }
+    }
+    if (shifted) {
+      mt.overviewVersion++;
+    }
+  }
+
+  if (midiTracks[track].eventCount == 0) {
+    midiTracks[track].muted = false;
+  }
+  midiSeqAllNotesOff();
+  syncPlayIndexToTick(track, framesToMidiTicks(transport.tapeFrame, bpm));
+  midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+  markSongDirty();
+  return true;
+}
+
 FLASHMEM bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm) {
   if (track < 0 || track >= NUM_MIDI_TRACKS || startFrame >= endFrame || gridTicks == 0) return false;
   if (transport.mode != TransportMode::Stopped) {
@@ -2300,6 +2367,84 @@ FLASHMEM bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float 
   uint32_t stepTicks = MIDI_PPQN / 8; // 1/32nd note = 60 ticks
   if (!removeOverlappingPitchNotes(track, note, tick, tick + stepTicks, true)) {
     return false;
+  }
+  syncPlayIndexToTick(track, framesToMidiTicks(transport.tapeFrame, bpm));
+  midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+  markSongDirty();
+  return true;
+}
+
+FLASHMEM bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, float bpm) {
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
+  MidiTrack &mt = midiTracks[track];
+  MidiEvent *ev = eventPool[track];
+  uint32_t n = mt.eventCount;
+  if (n == 0) return false;
+
+  {
+    SeqEditGuard guard;
+    note &= 0x7F;
+    for (uint32_t i = 0; i < n; i++) {
+      ev[i].reserved = 0;
+    }
+
+    bool open = false;
+    uint32_t openIdx = 0;
+    uint32_t openTick = 0;
+    bool removed = false;
+
+    for (uint32_t i = 0; i < n; i++) {
+      uint8_t hi = ev[i].status & 0xF0;
+      if (hi != 0x80 && hi != 0x90) continue;
+      if ((ev[i].data1 & 0x7F) != note) continue;
+
+      if (hi == 0x90 && ev[i].data2 > 0) {
+        if (open) {
+          uint32_t t1 = max(openTick + 1u, ev[i].tick);
+          if (openTick == startTick && t1 == endTick) {
+            ev[openIdx].reserved = 1;
+            removed = true;
+            open = false;
+            break;
+          }
+        }
+        open = true;
+        openIdx = i;
+        openTick = ev[i].tick;
+      } else if (open) {
+        uint32_t t1 = max(openTick + 1u, ev[i].tick);
+        open = false;
+        if (openTick == startTick && t1 == endTick) {
+          ev[openIdx].reserved = 1;
+          ev[i].reserved = 1;
+          removed = true;
+          break;
+        }
+      }
+    }
+
+    if (open && !removed && openTick == startTick) {
+      ev[openIdx].reserved = 1;
+      removed = true;
+    }
+
+    if (removed) {
+      uint32_t writeIdx = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        if (ev[i].reserved == 0) {
+          if (writeIdx != i) ev[writeIdx] = ev[i];
+          writeIdx++;
+        }
+      }
+      mt.eventCount = writeIdx;
+      mt.overviewVersion++;
+    } else if (!removeOverlappingPitchNotes(track, note, startTick, max(startTick + 1u, endTick), true)) {
+      return false;
+    }
+  }
+
+  if (mt.eventCount == 0) {
+    mt.muted = false;
   }
   syncPlayIndexToTick(track, framesToMidiTicks(transport.tapeFrame, bpm));
   midiSeqRebuildAllOverviews(bpm, songMaxFrames());

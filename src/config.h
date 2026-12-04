@@ -14,7 +14,7 @@
 
 // Firmware version formatted as "x.y" (updated only when explicitly requested)
 #ifndef CAPSTAN_VERSION
-#define CAPSTAN_VERSION "1.5"
+#define CAPSTAN_VERSION "1.6"
 #endif
 
 // Compile-time debug flag (0 in normal/release builds, 1 via `python build_all.py --debug`)
@@ -85,13 +85,14 @@ constexpr bool MIDI_USB_ENABLED = true;
 // Waveform overview columns for each audio track on the Audio Page
 constexpr int OVERVIEW_COLS = 180;
 
-// Timeline zoom levels (Level 1 = 4 bars, Level 2 = 16 bars, Level 3 = 32 bars, Level 4 = Full)
+// Timeline zoom levels (Level 1 = 1 beat, Level 2 = 4 bars, Level 3 = 16 bars, Level 4 = 32 bars, Level 5 = Full)
 enum TimelineZoom : uint8_t {
-  ZOOM_4_BARS  = 0,
-  ZOOM_16_BARS = 1,
-  ZOOM_32_BARS = 2,
-  ZOOM_FULL    = 3,
-  TIMELINE_ZOOM_COUNT = 4
+  ZOOM_1_BEAT  = 0,
+  ZOOM_4_BARS  = 1,
+  ZOOM_16_BARS = 2,
+  ZOOM_32_BARS = 3,
+  ZOOM_FULL    = 4,
+  TIMELINE_ZOOM_COUNT = 5
 };
 
 // Fixed-resolution audio waveform peak bins (8 bins/sec packed as 4-bit nibbles across 666s)

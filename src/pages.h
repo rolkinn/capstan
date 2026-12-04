@@ -62,6 +62,8 @@ struct Surface {
 // Return the visible timeline window span in stereo frames for the given zoom level
 inline uint32_t timelineWindowFrames(uint8_t zoom, float curBpm) {
   switch (zoom) {
+    case looper::ZOOM_1_BEAT:
+      return max(1u, looper::midiTicksToFrames(looper::MIDI_PPQN, curBpm));
     case looper::ZOOM_4_BARS:
       return max(1u, looper::midiTicksToFrames(4u * looper::BEATS_PER_BAR * looper::MIDI_PPQN, curBpm));
     case looper::ZOOM_16_BARS:

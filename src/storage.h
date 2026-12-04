@@ -104,6 +104,8 @@ bool storageCopyAudioRegionToClip(int srcTrack, uint32_t startFrame, uint32_t en
 bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t frameCount);
 bool storageLoadWavFileToTrack(int dstTrack, uint32_t destStartFrame, const char *fullPath);
 bool storageDeleteAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
+bool storageCropAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
+bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
 void storageRemoveClipboardFiles();
 uint32_t storageSongMaxAudibleFrame();
 bool storageAnyTailFxActive();

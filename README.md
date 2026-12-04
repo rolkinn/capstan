@@ -52,7 +52,7 @@ Notes:
 
 ### Master Mixing, Effects, MIDI Mapping, & USB Connectivity
 - **Master Page Track Control**: 8-track Audio (`VOL`, `BAL`/`PAN`, `M`, `S`) and MIDI (`IN`, `OUT`, `M`, `S`) console strips.
-- **Master Page FX chain**:  `Chorus -> Delay -> Reverb -> Tape Saturator -> Compressor`.
+- **Master Page FX & EQ chain**: `Chorus -> Delay -> Reverb -> Tape Saturator -> Compressor -> 3-Band Parametric EQ` (`LOW` `20–250 Hz`, `MID` `250 Hz–4.0 kHz`, `HIGH` `4.0–20.0 kHz`, `-24.0..+12.0 dB`).
 - **Transport control, track mixer, navigation, & per-instrument MIDI CC Mapping** with learn assignment.
 - **Composite USB Device**: **USB Audio**, **USB MIDI**, **USB Serial**, and **USB Mass Storage Drive** mode.
   - 2-channel stereo output: Master L/R
@@ -65,20 +65,21 @@ Notes:
 | `SHIFT + UP/DOWN/LEFT/RIGHT` | Navigate between pages in the spatial map.<br>**NOTE:** When on `Audio` & `MIDI` pages, cursor first navigates to top timeline or bottom transport bars before moving to other pages above/below |
 | in File browser, overlays, confirmations<br>- `OPT` | Cancel/exit |
 | `PLAY` | Start / Stop transport at current playhead position |
-| `SHIFT + PLAY` | Start transport from beginning |
+| `SHIFT + PLAY` | Return playhead to zero |
 | `EDIT + UP/DOWN/LEFT/RIGHT` | Coarse/fine adjust selected parameter |
 | `EDIT` | Toggle button, cycle option, or open modal/editor |
 | `OPT + EDIT` | Reset parameter to default |
-| `OPT + LEFT/RIGHT`<br>`OPT + UP/DOWN` | Scrub timeline from any page or cell:<br>- `OPT + LEFT/RIGHT`: Move `±1 ms` (hold to scrub faster)<br>- `OPT + UP/DOWN`: Step `±1 beat` |
+| `OPT + LEFT/RIGHT`<br>`OPT + UP/DOWN` | Scrub timeline from any page or cell:<br>- `OPT + LEFT/RIGHT`: Move `±1 ms` (hold to scrub faster; finer scrub speed at `1 BEAT` zoom)<br>- `OPT + UP/DOWN`: Step `±1 beat` (`±1/32nd` at `1 BEAT` zoom) |
 | on top timeline bar<br>- `EDIT+UP/DOWN/LEFT/RIGHT`<br>- `SHIFT+EDIT` | - Coarse/fine adjust selected time or beat.bar.8th.16th.32nd granularity<br>- Toggles seek to punch/loop start and end times |
 | on `Transport bar` `Play`/`Stop` button<br>- `EDIT`<br>- `EDIT+LEFT/RIGHT`<br>- `EDIT+UP/DOWN`<br>- `OPT+EDIT` while playing<br>- `OPT+EDIT` when note playing | - Plays/stops<br>- Decrease/increase playback speed (will go negative for reverse playback)<br>- Immediately change to `-1x` or `1x` playback<br>- Sets playback to `1x`<br>- Return to zero |
 | on `Transport bar` record button<br>- `SHIFT+EDIT` | Toggle `Punch In` |
+| on `Transport bar` zoom button (`1b`/`4B`/`16B`/`32B`/`FUL`)<br>- `EDIT+LEFT/RIGHT/UP/DOWN`<br>- `OPT+EDIT` | - Step between timeline zoom levels<br>- Reset zoom level to `16B` (`16 bars`) |
 | on `Transport bar` `<<` and `>>`<br>- `EDIT`<br>- `OPT`<br>- `SHIFT+EDIT` | - Move 1ms (hold to scrub faster)<br>Move `1/32nd` grid<br>- Seeks to punch/loop start/end times |
 | on `Audio` & `MIDI` pages track waveform<br>- (1) `SHIFT + OPT`<br>- then (2) `OPT`<br>- then (3) `SHIT + OPT` | - (1) Enters highlight region start adjust (`EDIT+direction` to adjust time)<br>- (2) toggles between being able to set start and end highlight region window<br>- (3) present track edit options  |
-| on `MIDI` track waveform<br>- `Double-Tap EDIT` | Opens **Piano Roll Note Editor**. from here,<br>- `UP/DOWN/LEFT/RIGHT` to navigate grid (hold `SHIFT` to move in larger increments)<br>- `EDIT` to begin note placement, then `LEFT/RIGHT` to adjust note length, `UP/DOWN` to change note, `SHIFT+UP/DOWN` adjusts note velocity (`EDIT` again confirms placement, `OPT` cancels note edit)<br>- place cursor on an existing note, then `EDIT` to begin editing that note, `OPT+EDIT` to clear that note<br>- `SHIFT + OPT` to exit piano roll  |
+| on `MIDI` track waveform<br>- `Double-Tap EDIT` | Opens **Piano Roll Note Editor**. from here,<br>- `UP/DOWN/LEFT/RIGHT` to navigate grid (hold `SHIFT` to move in larger increments)<br>- `EDIT` to begin note placement, then `LEFT/RIGHT` to adjust note length, `UP/DOWN` to change note, `SHIFT+UP/DOWN` adjusts note velocity (`EDIT` again confirms placement, `OPT` cancels note edit)<br>- place cursor on an existing note, then `EDIT` to begin editing that note, `OPT+EDIT` to clear that note<br>- `SHIFT+EDIT` on existing notes to toggle multi-note selection (`EDIT+UP/DOWN/LEFT/RIGHT` moves selected notes, `OPT` clears selection, `OPT+EDIT` deletes selected notes)<br>- `SHIFT + OPT` to exit piano roll  |
 | on `Audio` & `MIDI` pages track waveform<br>- `Double-Tap OPT` | Toggle zoom levels of timeline |
 | on 'Sampler' instrument<br>- `SHIFT+EDIT` | Load/record sample to highlighted key
-| on `Master` page<br>- `Double-Tap OPT` | Toggle track strips between **Audio (`A1`–`A8`) & MIDI Tracks (`M1`–`M8`)** |
+| on `Master` page<br>- `Double-Tap OPT` | - On track rows: toggle track strips between **Audio (`A1`–`A8`) & MIDI Tracks (`M1`–`M8`)**<br>- On bottom Master FX row: toggle between **FX (`CHOR`/`DLAY`/`D.FB`/`RVRB`/`TAPE`/`COMP`)** and **3-Band EQ (`LOW`/`L.FR`/`MID`/`M.FR`/`HIGH`/`H.FR`)** |
 | on `Master` page<br>- `EDIT+LEFT/RIGHT` when on `(M)ute` or `(S)olo` | Toggle `M`/`S` of all track left/right |
 
 ## 4. SD Card Directory Structure (`/Capstan`)

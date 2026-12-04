@@ -1,4 +1,4 @@
-// master_fx.h — Modular Master Effects Bus Architecture (Chorus -> Delay -> Reverb -> Tape -> Comp)
+// master_fx.h — Modular Master Effects Bus Architecture (Chorus -> Delay -> Reverb -> Tape -> Comp -> 3-Band EQ)
 #pragma once
 #include <Arduino.h>
 #include "config.h"
@@ -13,6 +13,34 @@ enum MasterFxCol : int {
   MASTER_FX_TAPE  = 4,
   MASTER_FX_COMP  = 5,
   MASTER_FX_COUNT = 6
+};
+
+enum MasterEqCol : int {
+  MASTER_EQ_LOW   = 0, // Low-shelf gain (-24.0 .. +12.0 dB in 0.5 dB steps: -48..+24)
+  MASTER_EQ_LFRQ  = 1, // Low-shelf frequency (20 .. 250 Hz in 1 Hz steps: idx 0..230)
+  MASTER_EQ_MID   = 2, // Mid bell gain (-24.0 .. +12.0 dB in 0.5 dB steps: -48..+24)
+  MASTER_EQ_MFRQ  = 3, // Mid bell frequency (250 Hz .. 4.00 kHz: idx 0..135)
+  MASTER_EQ_HIGH  = 4, // High-shelf gain (-24.0 .. +12.0 dB in 0.5 dB steps: -48..+24)
+  MASTER_EQ_HFRQ  = 5, // High-shelf frequency (4.00 kHz .. 20.0 kHz: idx 0..220)
+  MASTER_EQ_COUNT = 6
+};
+
+static constexpr int8_t  MASTER_EQ_MIN_HALF_DB       = -48; // -24.0 dB in 0.5 dB steps
+static constexpr int8_t  MASTER_EQ_MAX_HALF_DB       = 24;  // +12.0 dB in 0.5 dB steps
+static constexpr uint8_t MASTER_EQ_LOW_FREQ_MAX_IDX  = 230; // 0..230 -> 20..250 Hz (1 Hz step)
+static constexpr uint8_t MASTER_EQ_LOW_FREQ_DEF_IDX  = 80;  // 100 Hz default
+static constexpr uint8_t MASTER_EQ_MID_FREQ_MAX_IDX  = 135; // 0..75 -> 250..1000 Hz (10 Hz), 75..135 -> 1.00..4.00 kHz (50 Hz)
+static constexpr uint8_t MASTER_EQ_MID_FREQ_DEF_IDX  = 75;  // 1.00 kHz default
+static constexpr uint8_t MASTER_EQ_HIGH_FREQ_MAX_IDX = 220; // 0..120 -> 4.00..10.00 kHz (50 Hz), 120..220 -> 10.0..20.0 kHz (100 Hz)
+static constexpr uint8_t MASTER_EQ_HIGH_FREQ_DEF_IDX = 80;  // 8.00 kHz default
+
+struct MasterEqParams {
+  int8_t  lowHalfDb   = 0;
+  uint8_t lowFreqIdx  = MASTER_EQ_LOW_FREQ_DEF_IDX;
+  int8_t  midHalfDb   = 0;
+  uint8_t midFreqIdx  = MASTER_EQ_MID_FREQ_DEF_IDX;
+  int8_t  highHalfDb  = 0;
+  uint8_t highFreqIdx = MASTER_EQ_HIGH_FREQ_DEF_IDX;
 };
 
 enum AudioTrackFxSlot : uint8_t {
@@ -57,6 +85,16 @@ void setMasterDelayFeedback(uint8_t pct);
 void setMasterReverb(uint8_t pct);
 void setMasterTape(uint8_t pct);
 void setMasterComp(uint8_t pct);
+const MasterEqParams &masterEqParams();
+void setMasterEqParams(const MasterEqParams &eq, bool snap = false);
+const char *masterEqLabel(int col);
+uint16_t masterEqColFreqHz(int col, uint8_t idx);
+void formatMasterEqValue(int col, char *out, size_t outSz);
+bool isMasterEqColActive(int col);
+void stepMasterEqCol(int col, int dx, int dy);
+void cycleMasterEqCol(int col);
+void resetMasterEqCol(int col);
+void bypassMasterEqGains();
 void resetMasterFxState();
 void processMasterFx(float &mixL, float &mixR);
 

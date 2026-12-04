@@ -520,6 +520,13 @@ static uint32_t scrubHoldStartMs = 0;
 static uint32_t scrubLastTickMs = 0;
 static float scrubFracFrames = 0.0f;
 
+FLASHMEM static float timelineScrubHoldSpeed(float holdSec) {
+  if (timelineZoom == ZOOM_1_BEAT) {
+    return constrain(0.04f + holdSec * 0.16f, 0.04f, 0.5f);
+  }
+  return constrain(0.5f + holdSec * 1.75f, 0.5f, 4.0f);
+}
+
 FLASHMEM static bool canOptScrubTimeline() {
   if (isSysPlaylistPlayLocked() ||
       isSaveKeyboardOpen() ||
@@ -592,17 +599,25 @@ FLASHMEM void handleTransportCellAction(int cell, bool shiftHeld) {
       uiForceRedraw();
       break;
     }
+    case TR_CELL_ZOOM:
+      if (!shiftHeld) {
+        cycleTimelineZoom();
+      }
+      break;
     case TR_CELL_RTZ:
       appSeekTape(0);
+      trackEditOnPlayheadAdjusted();
       uiForceRedraw();
       break;
     case TR_CELL_REW:
       if (shiftHeld) {
         appSeekTape(songSettings().punchInFrame);
+        trackEditOnPlayheadAdjusted();
         uiShowToast("SEEK TO PUNCH-IN");
         uiForceRedraw();
       } else {
         appStepTapeMs(-1);
+        trackEditOnPlayheadAdjusted();
       }
       break;
     case TR_CELL_PLAY:
@@ -613,10 +628,12 @@ FLASHMEM void handleTransportCellAction(int cell, bool shiftHeld) {
     case TR_CELL_FF:
       if (shiftHeld) {
         appSeekTape(songSettings().punchOutFrame);
+        trackEditOnPlayheadAdjusted();
         uiShowToast("SEEK TO PUNCH-OUT");
         uiForceRedraw();
       } else {
         appStepTapeMs(1);
+        trackEditOnPlayheadAdjusted();
       }
       break;
   }
@@ -626,6 +643,12 @@ FLASHMEM void handleTransportCellOptAdjust(int cell, int dx, int dy, int delta) 
   if (cell == TR_CELL_REC && delta != 0) {
     toggleLastArmedTrack();
     uiForceRedraw();
+  } else if (cell == TR_CELL_ZOOM && delta != 0) {
+    int nextZoom = constrain((int)timelineZoom + delta, 0, (int)TIMELINE_ZOOM_COUNT - 1);
+    if (nextZoom != (int)timelineZoom) {
+      timelineZoom = (uint8_t)nextZoom;
+      uiForceRedraw();
+    }
   } else if (cell == TR_CELL_PLAY) {
     if (dx != 0) {
       appStepPlaybackSpeed(dx);
@@ -649,6 +672,11 @@ FLASHMEM void handleTransportCellReset(int cell) {
       if (midiTracks[i].armMode != ArmMode::Off) armMidiTrack(i, ArmMode::Off);
     }
     uiForceRedraw();
+  } else if (cell == TR_CELL_ZOOM) {
+    if (timelineZoom != ZOOM_16_BARS) {
+      timelineZoom = ZOOM_16_BARS;
+      uiForceRedraw();
+    }
   } else if (cell == TR_CELL_PLAY) {
     appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
     if (transport.mode == TransportMode::Stopped) {
@@ -1372,10 +1400,15 @@ FLASHMEM void pollKeys() {
       return;
     }
 
-    // Single tap OPT does nothing; double-tap OPT cycles timeline zoom levels
+    // Single tap OPT clears multi-note selection; double-tap OPT cycles timeline zoom levels
+    if (lastOptTapMs != 0 && midiNoteEditorHasSelection() && !(now & BTN_OPT) &&
+        ((uint32_t)(ms - lastOptTapMs) > 260 || (pressed & ~BTN_OPT) != 0)) {
+      lastOptTapMs = 0;
+      midiNoteEditorClearSelection();
+    }
     if (released & BTN_OPT) {
       if (!optUsedAsModifier && !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK))) {
-        if (ms - lastOptTapMs <= 260) {
+        if (lastOptTapMs != 0 && ms - lastOptTapMs <= 260) {
           cycleTimelineZoom();
           lastOptTapMs = 0;
         } else {
@@ -1386,28 +1419,43 @@ FLASHMEM void pollKeys() {
       }
     }
 
-    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 55);
-    if (activeDir) {
-      bool shiftHeld = (now & BTN_SHIFT) != 0;
-      if (shiftHeld) shiftUsedAsModifier = true;
-      midiNoteEditorDir(activeDir, shiftHeld);
+    // SHIFT + EDIT (in either press order): toggle note in/out of multi-note selection
+    if ((((pressed & BTN_EDIT) && (now & BTN_SHIFT)) ||
+         ((pressed & BTN_SHIFT) && ((now & BTN_EDIT) || midiEditHeld))) &&
+        !(now & BTN_OPT)) {
+      shiftUsedAsModifier = true;
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      midiNoteEditorEditPress(true);
     }
 
-    if ((pressed & BTN_EDIT) && !(now & BTN_OPT)) {
-      bool shiftHeld = (now & BTN_SHIFT) != 0;
-      if (shiftHeld) shiftUsedAsModifier = true;
-      editUsedAsModifier = true;
-      midiNoteEditorEditPress(shiftHeld);
+    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 55);
+    if (activeDir) {
+      if (((now & BTN_EDIT) || midiEditHeld) && !(now & BTN_OPT) && midiNoteEditorHasSelection()) {
+        editUsedAsModifier = true;
+        midiEditUsedAsModifier = true;
+        midiNoteEditorMoveSelected(activeDir);
+      } else {
+        bool shiftHeld = (now & BTN_SHIFT) != 0;
+        if (shiftHeld) shiftUsedAsModifier = true;
+        midiNoteEditorDir(activeDir, shiftHeld);
+      }
+    }
+
+    if ((released & BTN_EDIT) && !editUsedAsModifier && !(now & (BTN_OPT | BTN_SHIFT))) {
+      midiNoteEditorEditPress(false);
     }
 
     if ((pressed & BTN_PLAY) && (now & BTN_SHIFT)) {
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
       midiNoteEditorCommitIfPlacing();
+      midiNoteEditorFlushSelectionForPlay();
       appSeekTape(0);
-      appStartTransport(true);
+      uiForceRedraw();
     } else if ((released & BTN_PLAY) && !playUsedAsModifier) {
       midiNoteEditorCommitIfPlacing();
+      midiNoteEditorFlushSelectionForPlay();
       appToggleTransport();
     }
 
@@ -1521,6 +1569,7 @@ FLASHMEM void pollKeys() {
         int optScrubDir = activeTransportScrubDir();
         if (optScrubDir != 0) {
           appStepTapeBar32nd(optScrubDir);
+          trackEditOnPlayheadAdjusted();
           lastOptTapMs = 0;
         } else if (isActivePunchInfoCell()) {
           togglePunchBarBeatMode();
@@ -1537,6 +1586,10 @@ FLASHMEM void pollKeys() {
                      masterRow >= MASTER_ROW_TRK_PARAM1 &&
                      masterRow <= MASTER_ROW_TRK_MS) {
             toggleMasterTrackMode();
+          } else if (pg == Page::Master && masterRow == MASTER_ROW_FX) {
+            toggleMasterBottomEqMode();
+          } else if (pg == Page::Master) {
+            cycleTimelineZoom();
           }
           lastOptTapMs = 0;
         } else {
@@ -1571,10 +1624,15 @@ FLASHMEM void pollKeys() {
       if (canOptScrubTimeline() && !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY)) && !midiEditHeld) {
         if (activeDir & (BTN_UP | BTN_DOWN)) {
           waveOptScrubDir = 0;
-          optHeaderHighlightCell = HDR_CELL_BEAT;
-          int beatDir = ((activeDir & BTN_UP) ? 1 : 0) - ((activeDir & BTN_DOWN) ? 1 : 0);
-          if (beatDir != 0) {
-            appStepTapeBeat(beatDir, transport.tapeFrame);
+          bool isBeat1Zoom = (timelineZoom == ZOOM_1_BEAT);
+          optHeaderHighlightCell = isBeat1Zoom ? HDR_CELL_32ND : HDR_CELL_BEAT;
+          int stepDir = ((activeDir & BTN_UP) ? 1 : 0) - ((activeDir & BTN_DOWN) ? 1 : 0);
+          if (stepDir != 0) {
+            if (isBeat1Zoom) {
+              appStepTapeBar32nd(stepDir);
+            } else {
+              appStepTapeBeat(stepDir, transport.tapeFrame);
+            }
             trackEditOnPlayheadAdjusted();
           }
           uiForceRedraw();
@@ -1630,6 +1688,7 @@ FLASHMEM void pollKeys() {
   if ((pressed & BTN_EDIT) && scrubDir != 0 && !(now & (BTN_SHIFT | BTN_OPT))) {
     // Initial EDIT press on << or >>: step 0.001s (1 ms) immediately and arm ramping hold
     appStepTapeMs(scrubDir);
+    trackEditOnPlayheadAdjusted();
     scrubHoldDir = scrubDir;
     scrubHoldStartMs = ms;
     scrubLastTickMs = ms;
@@ -1643,12 +1702,13 @@ FLASHMEM void pollKeys() {
       if (dtMs > 0) {
         scrubLastTickMs = ms;
         float holdSec = (float)(ms - scrubHoldStartMs - 200) / 1000.0f;
-        float speed = constrain(0.5f + holdSec * 1.75f, 0.5f, 4.0f);
+        float speed = timelineScrubHoldSpeed(holdSec);
         scrubFracFrames += ((float)dtMs / 1000.0f) * speed * (float)SAMPLE_RATE_HZ;
         int32_t stepFrames = (int32_t)scrubFracFrames;
         if (stepFrames > 0) {
           scrubFracFrames -= (float)stepFrames;
           appStepTape(scrubHoldDir * stepFrames);
+          trackEditOnPlayheadAdjusted();
         }
       }
     } else {
@@ -1688,7 +1748,7 @@ FLASHMEM void pollKeys() {
         if (dtMs > 0) {
           scrubLastTickMs = ms;
           float holdSec = (float)(ms - scrubHoldStartMs - 200) / 1000.0f;
-          float speed = constrain(0.5f + holdSec * 1.75f, 0.5f, 4.0f);
+          float speed = timelineScrubHoldSpeed(holdSec);
           scrubFracFrames += ((float)dtMs / 1000.0f) * speed * (float)SAMPLE_RATE_HZ;
           int32_t stepFrames = (int32_t)scrubFracFrames;
           if (stepFrames > 0) {
@@ -1739,11 +1799,12 @@ FLASHMEM void pollKeys() {
   // Handle PLAY button
   if (pressed & BTN_PLAY) {
     if (now & BTN_SHIFT) {
-      // SHIFT + PLAY: Return to zero and start transport immediately
+      // SHIFT + PLAY: Return playhead to zero
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
       appSeekTape(0);
-      appStartTransport(true);
+      trackEditOnPlayheadAdjusted();
+      uiForceRedraw();
     }
   }
   if ((released & BTN_PLAY) && !playUsedAsModifier) {
@@ -2025,6 +2086,12 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   }
 
   if (isMidiNoteEditorOpen()) {
+    if (((now & BTN_EDIT) || midiEditHeld) && !(now & BTN_OPT) && midiNoteEditorHasSelection()) {
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      midiNoteEditorMoveSelected(dirBit);
+      return;
+    }
     bool shiftHeld = (now & BTN_SHIFT) != 0;
     if (shiftHeld) shiftUsedAsModifier = true;
     midiNoteEditorDir(dirBit, shiftHeld);
@@ -2060,10 +2127,15 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
         uiForceRedraw();
       } else if (dirBit & (BTN_UP | BTN_DOWN)) {
         waveOptScrubDir = 0;
-        optHeaderHighlightCell = HDR_CELL_BEAT;
-        int beatDir = ((dirBit & BTN_UP) ? 1 : 0) - ((dirBit & BTN_DOWN) ? 1 : 0);
-        if (beatDir != 0) {
-          appStepTapeBeat(beatDir, transport.tapeFrame);
+        bool isBeat1Zoom = (timelineZoom == ZOOM_1_BEAT);
+        optHeaderHighlightCell = isBeat1Zoom ? HDR_CELL_32ND : HDR_CELL_BEAT;
+        int stepDir = ((dirBit & BTN_UP) ? 1 : 0) - ((dirBit & BTN_DOWN) ? 1 : 0);
+        if (stepDir != 0) {
+          if (isBeat1Zoom) {
+            appStepTapeBar32nd(stepDir);
+          } else {
+            appStepTapeBeat(stepDir, transport.tapeFrame);
+          }
           trackEditOnPlayheadAdjusted();
         }
         uiForceRedraw();
@@ -2176,6 +2248,7 @@ FLASHMEM bool inputStartMidiEditHoldAction() {
     int scrubDir = activeTransportScrubDir();
     if (scrubDir != 0) {
       appStepTapeMs(scrubDir);
+      trackEditOnPlayheadAdjusted();
       scrubHoldDir = scrubDir;
       scrubHoldStartMs = ms - 200;
       scrubLastTickMs = ms;
@@ -2353,6 +2426,7 @@ FLASHMEM void inputTriggerMidiEditTap() {
 
   if (!shiftHeld && activeTransportScrubDir() != 0) {
     appStepTapeMs(activeTransportScrubDir());
+    trackEditOnPlayheadAdjusted();
     return;
   }
 
