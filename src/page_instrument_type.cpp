@@ -162,13 +162,13 @@ FLASHMEM static void selectInstTypeRowAction() {
   int cur = constrain(instTypeCursor, 0, INST_TYPE_ROW_COUNT - 1);
   if (cur == INST_TYPE_ROW_LOAD_SONG) {
     openTypePresetModal(false);
-    inputSwallowModalKeys();
+    inputClearRepeat();
     uiForceRedraw();
     return;
   }
   if (cur == INST_TYPE_ROW_LOAD_GLOBAL) {
     openTypePresetModal(true);
-    inputSwallowModalKeys();
+    inputClearRepeat();
     uiForceRedraw();
     return;
   }

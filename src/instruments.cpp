@@ -136,8 +136,8 @@ static bool instBrowserPresetMode = false;
 static bool instBrowserModalOpen = false;
 static bool sysPresetsModalOpen = false;
 static bool sysPresetsSongMode = false;
-static bool sysPresetDelConfirmOpen = false;
-static int sysPresetDelConfirmCur = 0; // 0 = YES, 1 = NO
+static int sysPresetDelConfirmIdx = -1;
+static uint32_t sysPresetDelConfirmUntilMs = 0;
 static bool typePresetModalOpen = false;
 static bool typePresetIsGlobal = false;
 static char instBrowserDir[INST_BROWSER_DIR_MAX] = "";
@@ -540,7 +540,7 @@ FLASHMEM bool fmSynthHasClipboard() {
 FLASHMEM void fmSynthResetAll() {
   instBrowserModalOpen = false;
   sysPresetsModalOpen = false;
-  sysPresetDelConfirmOpen = false;
+  sysPresetDelConfirmIdx = -1;
   typePresetModalOpen = false;
   previewModalFlags = 0;
   instPreviewPlayHeld = false;
@@ -2343,8 +2343,7 @@ uint8_t instPreviewModalMode() {
 }
 
 FLASHMEM static void syncFmiPreviewModalFlag() {
-  bool fmi = instBrowserModalOpen || typePresetModalOpen ||
-             (sysPresetsModalOpen && !sysPresetDelConfirmOpen);
+  bool fmi = instBrowserModalOpen || typePresetModalOpen || sysPresetsModalOpen;
   noInterrupts();
   if (fmi) previewModalFlags |= 0x01u;
   else previewModalFlags &= (uint8_t)~0x01u;
@@ -2416,7 +2415,7 @@ FLASHMEM static int instPreviewResolveTargetSlot() {
   if (typePresetModalOpen) {
     return constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
   }
-  if (sysPresetsModalOpen && !sysPresetDelConfirmOpen) {
+  if (sysPresetsModalOpen) {
     if (instPreviewSysSlot < 0 || instPreviewSysSlot >= NUM_INSTRUMENTS) {
       int chosen = 0;
       for (int i = 0; i < NUM_INSTRUMENTS; i++) {
@@ -2936,12 +2935,13 @@ FLASHMEM bool isSysPresetsSongMode() {
   return sysPresetsSongMode;
 }
 
-FLASHMEM bool isSysPresetDeleteConfirmOpen() {
-  return sysPresetsModalOpen && sysPresetDelConfirmOpen;
-}
-
-FLASHMEM int sysPresetDeleteConfirmCursor() {
-  return sysPresetDelConfirmCur;
+FLASHMEM bool isSysPresetDeleteConfirmActive(int idx) {
+  if (!sysPresetsModalOpen || sysPresetDelConfirmIdx < 0) return false;
+  if ((int32_t)(sysPresetDelConfirmUntilMs - millis()) <= 0) {
+    sysPresetDelConfirmIdx = -1;
+    return false;
+  }
+  return (idx < 0) || (sysPresetDelConfirmIdx == idx);
 }
 
 FLASHMEM void openSysPresetsModal(bool songMode) {
@@ -2950,8 +2950,7 @@ FLASHMEM void openSysPresetsModal(bool songMode) {
   instBrowserModalOpen = false;
   typePresetModalOpen = false;
   sysPresetsSongMode = songMode;
-  sysPresetDelConfirmOpen = false;
-  sysPresetDelConfirmCur = 0;
+  sysPresetDelConfirmIdx = -1;
   instBrowserCur = 0;
   instBrowserScr = 0;
   if (songMode) {
@@ -2969,49 +2968,49 @@ FLASHMEM void closeSysPresetsModal() {
   instPreviewCancelAndRestore();
   sysPresetsModalOpen = false;
   sysPresetsSongMode = false;
-  sysPresetDelConfirmOpen = false;
-  syncFmiPreviewModalFlag();
-}
-
-FLASHMEM void closeSysPresetDeleteConfirm() {
-  sysPresetDelConfirmOpen = false;
+  sysPresetDelConfirmIdx = -1;
   syncFmiPreviewModalFlag();
 }
 
 FLASHMEM void sysPresetsMove(int dy, int pageDelta) {
-  if (!sysPresetsModalOpen || sysPresetDelConfirmOpen || instBrowserCount <= 0) return;
+  if (!sysPresetsModalOpen) return;
+  sysPresetDelConfirmIdx = -1;
+  if (instBrowserCount <= 0) return;
   int step = dy + pageDelta * INST_BROWSER_VISIBLE_ROWS;
   if (step == 0) return;
-  instPreviewOnCursorChanged();
-  instBrowserCur = constrain(instBrowserCur + step, 0, instBrowserCount - 1);
-  syncInstBrowserScroll();
+  int nextCur = constrain(instBrowserCur + step, 0, instBrowserCount - 1);
+  if (nextCur != instBrowserCur) {
+    instPreviewOnCursorChanged();
+    instBrowserCur = nextCur;
+    syncInstBrowserScroll();
+  }
 }
 
-FLASHMEM void sysPresetsRequestDelete() {
-  if (!sysPresetsModalOpen || instBrowserCount <= 0) return;
+FLASHMEM void armSysPresetDeleteConfirm(int idx) {
+  if (!sysPresetsModalOpen || idx < 0 || idx >= instBrowserCount) return;
   instPreviewCancelAndRestore();
-  sysPresetDelConfirmCur = 0; // Default to YES
-  sysPresetDelConfirmOpen = true;
-  syncFmiPreviewModalFlag();
+  sysPresetDelConfirmIdx = idx;
+  sysPresetDelConfirmUntilMs = millis() + 3000u;
 }
 
-FLASHMEM void sysPresetDeleteConfirmMove(int delta) {
-  if (!sysPresetDelConfirmOpen || delta == 0) return;
-  sysPresetDelConfirmCur = (sysPresetDelConfirmCur + delta + 2) % 2;
+FLASHMEM void cancelSysPresetDeleteConfirm() {
+  sysPresetDelConfirmIdx = -1;
 }
 
-FLASHMEM bool sysPresetDeleteConfirmCommit() {
-  if (!sysPresetDelConfirmOpen) return false;
-  if (sysPresetDelConfirmCur != 0) {
-    sysPresetDelConfirmOpen = false;
-    syncFmiPreviewModalFlag();
+FLASHMEM bool sysPresetDeleteConfirmed() {
+  if (!isSysPresetDeleteConfirmActive() || instBrowserCount <= 0) {
+    sysPresetDelConfirmIdx = -1;
     return false;
   }
-  sysPresetDelConfirmOpen = false;
-  syncFmiPreviewModalFlag();
-  if (instBrowserCount <= 0) return false;
 
   int idx = constrain(instBrowserCur, 0, instBrowserCount - 1);
+  if (sysPresetDelConfirmIdx != idx) {
+    sysPresetDelConfirmIdx = -1;
+    return false;
+  }
+  sysPresetDelConfirmIdx = -1;
+  instPreviewCancelAndRestore();
+
   const InstBrowserEntry *ent = instBrowserEntryAt(idx);
   if (!ent) return false;
   char fName[sizeof(instBrowserEntries[0].name)];
@@ -3059,7 +3058,7 @@ FLASHMEM void openTypePresetModal(bool globalPresets) {
   closeSf2Browser();
   instBrowserModalOpen = false;
   sysPresetsModalOpen = false;
-  sysPresetDelConfirmOpen = false;
+  sysPresetDelConfirmIdx = -1;
   typePresetIsGlobal = globalPresets;
   instBrowserCur = 0;
   instBrowserScr = 0;

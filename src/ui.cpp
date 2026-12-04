@@ -1155,8 +1155,8 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
 }
 
 // Clear Track Recording & Quick Transport/Punch/Loop Overlay
-// Row 0 (Audio): "Clear track recording?  [YES]  [NO]"
-// Row 0 (MIDI):  "CLEAR:    [ALL]   [NOTES]   [CC/PB]"
+// Row 0 (Audio): "Clear track recording?        [YES / SURE?]"
+// Row 0 (MIDI):  "CLEAR:    [ALL / SURE?]   [NOTES / SURE?]   [CC/PB / SURE?]"
 // Row 1:         "[RETURN TO ZERO]   [SEEK TO IN]   [SEEK TO OUT]"
 // Row 2:         "[PUNCH ON/OFF]   [LOOP ON/OFF]   [SET IN]   [SET OUT]"
 FLASHMEM static void drawClearTrackModal(bool full) {
@@ -1166,6 +1166,7 @@ FLASHMEM static void drawClearTrackModal(bool full) {
   const uint16_t pageAccent = isMidi ? COLOR_MIDI : ACCENT;
   const int curRow = constrain(clearTrackModalRow(), 0, 2);
   const int curCol = clearTrackModalCursor();
+  const int confirmCol = clearTrackModalConfirmCol();
   const SongSettings &ps = songSettings();
 
   const int ovX = SX(6);
@@ -1181,38 +1182,42 @@ FLASHMEM static void drawClearTrackModal(bool full) {
     uint64_t k0 = hashMix(hashInit(), (uint64_t)pageAccent | ((uint64_t)(rowSel + 2) << 16) |
                                       ((uint64_t)clearTrackModalTrack() << 24) |
                                       ((uint64_t)isMidi << 32));
+    k0 = hashMix(k0, (uint64_t)(confirmCol + 2));
     if (full || k0 != prevClearTrackRowKey[0]) {
       prevClearTrackRowKey[0] = k0;
       Surface s(ovW, rowH);
-      s.fillRect(0, 0, ovW, rowH, DARK);
+      s.fillRect(0, 0, ovW, rowH, (confirmCol >= 0) ? COLOR_REC_DIM : DARK);
       s.fillRect(0, 0, ovW, PX, pageAccent);
       s.fillRect(0, 0, PX, rowH, pageAccent);
       s.fillRect(ovW - PX, 0, PX, rowH, pageAccent);
 
       if (isMidi) {
         s.drawText(SX(8), TY(rowH), "CLEAR:", INK);
-        static const char *const MIDI_OPT_LABELS[3] = {"ALL", "NOTES", "CC/PB"};
+        const char *const midiLabels[3] = {"ALL", "NOTES", "CC/PB"};
         const int pillW = SX(74);
         const int pillX[3] = {SX(72), SX(150), SX(228)};
         for (int i = 0; i < 3; i++) {
-          bool sel = (rowSel == i);
-          uint16_t pBg = sel ? COLOR_WARN : PANEL;
-          uint16_t pFg = sel ? BG : INK;
-          uint16_t pBd = sel ? INK : MID;
-          s.drawPill(pillX[i], pillY, pillW, pillH, MIDI_OPT_LABELS[i], pFg, pBg, pBd);
+          const bool sel = (rowSel == i);
+          const bool isConfirm = (confirmCol == i);
+          const char *lbl = isConfirm ? "SURE?" : midiLabels[i];
+          uint16_t pBg = sel ? (isConfirm ? COLOR_REC : COLOR_WARN)
+                             : (isConfirm ? COLOR_REC_DIM : PANEL);
+          uint16_t pFg = sel ? BG : (isConfirm ? COLOR_REC : INK);
+          uint16_t pBd = sel ? INK : (isConfirm ? COLOR_REC : MID);
+          s.drawPill(pillX[i], pillY, pillW, pillH, lbl, pFg, pBg, pBd);
         }
       } else {
         s.drawText(SX(8), TY(rowH), "Clear track recording?", INK);
-        static const char *const OPT_LABELS[2] = {"YES", "NO"};
+        const bool sel = (rowSel == 0);
+        const bool isConfirm = (confirmCol == 0);
+        const char *lbl = isConfirm ? "SURE?" : "YES";
         const int pillW = SX(48);
-        const int pillX[2] = {SX(200), SX(254)};
-        for (int i = 0; i < 2; i++) {
-          bool sel = (rowSel == i);
-          uint16_t pBg = sel ? (i == 0 ? COLOR_WARN : pageAccent) : PANEL;
-          uint16_t pFg = sel ? BG : INK;
-          uint16_t pBd = sel ? INK : MID;
-          s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
-        }
+        const int pillX = SX(254);
+        uint16_t pBg = sel ? (isConfirm ? COLOR_REC : COLOR_WARN)
+                           : (isConfirm ? COLOR_REC_DIM : PANEL);
+        uint16_t pFg = sel ? BG : (isConfirm ? COLOR_REC : INK);
+        uint16_t pBd = sel ? INK : (isConfirm ? COLOR_REC : MID);
+        s.drawPill(pillX, pillY, pillW, pillH, lbl, pFg, pBg, pBd);
       }
       s.blit(ovX, baseY);
     }
@@ -1498,7 +1503,6 @@ FLASHMEM void uiRefresh() {
   static bool lastInstSaveToOpen = false;
   static bool lastInstMidiMapOpen = false;
   static bool lastSysPresetsOpen = false;
-  static bool lastSysPresetDelOpen = false;
   static bool lastUsbSavePromptOpen = false;
   static uint8_t lastSysPlaylistState = 0;
   static bool lastSysMidiMapOpen = false;
@@ -1520,8 +1524,6 @@ FLASHMEM void uiRefresh() {
   bool instMidiMapOpen = isInstMidiMapOpen() && (pg == Page::InstrumentEdit);
   bool sysPresetsOpen = isSysPresetsModalOpen() &&
                         (pg == Page::SystemSettings || pg == Page::SongSettings);
-  bool sysPresetDelOpen = isSysPresetDeleteConfirmOpen() &&
-                          (pg == Page::SystemSettings || pg == Page::SongSettings);
   bool usbSavePromptOpen = isUsbSavePromptModalOpen() && (pg == Page::SystemSettings);
   uint8_t sysPlaylistState = (pg == Page::SystemSettings) ? sysPlaylistsModalState() : 0;
   bool sysPlaylistConfirmOpen = isSysPlaylistsConfirmOpen() && (pg == Page::SystemSettings);
@@ -1540,7 +1542,7 @@ FLASHMEM void uiRefresh() {
                        (smpKeyModalSt != lastSmpKeyModalState) ||
                        (instBrowserOpen != lastInstBrowserOpen) || (instSaveToOpen != lastInstSaveToOpen) ||
                        (instMidiMapOpen != lastInstMidiMapOpen) ||
-                       (sysPresetsOpen != lastSysPresetsOpen) || (sysPresetDelOpen != lastSysPresetDelOpen) ||
+                       (sysPresetsOpen != lastSysPresetsOpen) ||
                        (usbSavePromptOpen != lastUsbSavePromptOpen) || (sysPlaylistState != lastSysPlaylistState) ||
                        (sysMidiMapOpen != lastSysMidiMapOpen) ||
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
@@ -1571,7 +1573,6 @@ FLASHMEM void uiRefresh() {
     lastInstSaveToOpen = instSaveToOpen;
     lastInstMidiMapOpen = instMidiMapOpen;
     lastSysPresetsOpen = sysPresetsOpen;
-    lastSysPresetDelOpen = sysPresetDelOpen;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
     lastSysMidiMapOpen = sysMidiMapOpen;
@@ -1585,7 +1586,7 @@ FLASHMEM void uiRefresh() {
       const bool hasModalOrSubview =
           kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
-          instMidiMapOpen || sysPresetsOpen || sysPresetDelOpen || usbSavePromptOpen ||
+          instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || sysMidiMapOpen || typePresetOpen ||
           midiBrowserOpen || (songSubSt != 0);
       if (hasModalOrSubview) {
@@ -1609,7 +1610,6 @@ FLASHMEM void uiRefresh() {
     lastInstSaveToOpen = instSaveToOpen;
     lastInstMidiMapOpen = instMidiMapOpen;
     lastSysPresetsOpen = sysPresetsOpen;
-    lastSysPresetDelOpen = sysPresetDelOpen;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
     lastSysMidiMapOpen = sysMidiMapOpen;
@@ -1646,11 +1646,6 @@ FLASHMEM void uiRefresh() {
       ops.drawPage(true);
     }
     drawInstSaveToModal(pageOrScreenChanged || modalChanged);
-  } else if (sysPresetDelOpen) {
-    if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
-      ops.drawPage(true);
-    }
-    drawSysPresetDeleteConfirmModal(pageOrScreenChanged || modalChanged);
   } else if (sysPlaylistConfirmOpen) {
     if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
       ops.drawPage(true);

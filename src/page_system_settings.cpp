@@ -11,7 +11,6 @@ using namespace looper;
 static uint64_t prevSysSettingsKey[SSET_COUNT] = {};
 static uint64_t prevSysPrstBannerKey = 0;
 static uint64_t prevSysPrstRowKey[INST_BROWSER_VISIBLE_ROWS] = {};
-static uint64_t prevSysPrstDelConfirmKey = 0;
 static uint64_t prevUsbSavePromptKey = 0;
 static bool usbSavePromptOpen = false;
 static int usbSavePromptCursor = 0; // 0 = YES, 1 = NO
@@ -63,14 +62,10 @@ static int playlistManageCursor = 0;
 static int playlistManageScroll = 0;
 static int playlistManageCol = PLAYLIST_ACT_PLAY;
 
-enum class PlaylistConfirmKind : uint8_t {
-  DeletePlaylist = 0,
-  RemoveSong     = 1,
-  SaveBeforePlay = 2
-};
-static bool playlistConfirmOpen = false;
-static PlaylistConfirmKind playlistConfirmKind = PlaylistConfirmKind::DeletePlaylist;
-static int playlistConfirmCursor = 0; // 0 = YES, 1 = NO
+static bool playlistConfirmOpen = false; // Pre-play "Save song?" prompt
+static int playlistConfirmCursor = 0;    // 0 = YES, 1 = NO
+static int playlistDelConfirmIdx = -1;   // Armed row idx for inline "SURE?" (Manage DEL / Edit REMOVE)
+static uint32_t playlistDelConfirmUntilMs = 0;
 
 static char playlistEditingName[MAX_PLAYLIST_NAME_LEN + 1] = "";
 static char (*const playlistEditSongs)[MAX_SONG_NAME_LEN + 1] =
@@ -164,7 +159,6 @@ FLASHMEM static const char *sysSettingsHeaderTitle() {
 FLASHMEM void invalidateSysPresetsModalCache() {
   prevSysPrstBannerKey = 0;
   memset(prevSysPrstRowKey, 0, sizeof(prevSysPrstRowKey));
-  prevSysPrstDelConfirmKey = 0;
   prevUsbSavePromptKey = 0;
   invalidateSysPlaylistsModalCache();
 }
@@ -231,47 +225,11 @@ FLASHMEM void drawUsbSavePromptModal(bool full) {
   }
 }
 
-FLASHMEM void drawSysPresetDeleteConfirmModal(bool full) {
-  if (!isSysPresetDeleteConfirmOpen()) return;
-
-  const int cur = constrain(sysPresetDeleteConfirmCursor(), 0, 1);
-  const int ovX = SX(12);
-  const int ovY = SY(94);
-  const int ovW = SX(296);
-  const int ovH = SY(24);
-  const bool songMode = isSysPresetsSongMode();
-
-  uint64_t k = hashMix(hashInit(), (uint64_t)ACCENT | ((uint64_t)cur << 16) |
-                                   ((uint64_t)instBrowserCursor() << 24) |
-                                   ((uint64_t)songMode << 32));
-  if (full || k != prevSysPrstDelConfirmKey) {
-    prevSysPrstDelConfirmKey = k;
-    Surface s(ovW, ovH);
-    s.drawBox(DARK, ACCENT);
-    s.drawText(SX(10), TY(ovH), songMode ? "Delete instrument?" : "Delete preset?", INK);
-
-    static const char *const OPT_LABELS[2] = {"YES", "NO"};
-    const int pillW = SX(42);
-    const int pillH = SY(16);
-    const int pillY = max(1, (ovH - pillH) / 2);
-    const int pillX[2] = {SX(196), SX(244)};
-
-    for (int i = 0; i < 2; i++) {
-      bool sel = (cur == i);
-      uint16_t pBg = sel ? (i == 0 ? COLOR_WARN : ACCENT) : PANEL;
-      uint16_t pFg = sel ? BG : INK;
-      uint16_t pBd = sel ? INK : MID;
-      s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
-    }
-    s.blit(ovX, ovY);
-  }
-}
-
 FLASHMEM void drawSysPresetsModal(bool full) {
   const bool songMode = isSysPresetsSongMode();
-  // 1. Header Banner: [INSTRUMENT PRESETS] or [SONG INSTRUMENTS]
+  // 1. Header Banner: [GLOBAL INSTR PRESETS] or [SONG INSTR PRESETS]
   {
-    const char *leftTxt = songMode ? "SONG INSTRUMENTS" : "INSTRUMENT PRESETS";
+    const char *leftTxt = songMode ? "SONG INSTR PRESETS" : "GLOBAL INSTR PRESETS";
     uint64_t bk = hashStr(hashInit(), leftTxt);
     if (full || bk != prevSysPrstBannerKey) {
       prevSysPrstBannerKey = bk;
@@ -287,7 +245,7 @@ FLASHMEM void drawSysPresetsModal(bool full) {
   const int total = instBrowserEntryCount();
   const int cur = instBrowserCursor();
   const int scroll = instBrowserScroll();
-  const char *emptyTxt = songMode ? "NO SAVED INSTRUMENTS" : "NO SAVED PRESETS";
+  const char *emptyTxt = songMode ? "NO SONG PRESETS" : "NO GLOBAL PRESETS";
 
   for (int r = 0; r < INST_BROWSER_VISIBLE_ROWS; r++) {
     const int y = SY(50) + r * SY(26);
@@ -295,10 +253,11 @@ FLASHMEM void drawSysPresetsModal(bool full) {
     const int idx = scroll + r;
     const InstBrowserEntry *ent = instBrowserEntryAt(idx);
     const bool sel = (ent != nullptr) && (idx == cur);
+    const bool isDelRow = (ent != nullptr) && isSysPresetDeleteConfirmActive(idx);
 
-    uint16_t bg = sel ? DARK : PANEL;
-    uint16_t border = sel ? ACCENT : MID;
-    uint16_t barCol = !ent ? DIM : (sel ? ACCENT : COLOR_PLAY);
+    uint16_t bg = isDelRow ? COLOR_REC_DIM : (sel ? DARK : PANEL);
+    uint16_t border = isDelRow ? COLOR_REC : (sel ? ACCENT : MID);
+    uint16_t barCol = !ent ? DIM : (isDelRow ? COLOR_REC : (sel ? ACCENT : COLOR_PLAY));
 
     const char *nameTxt = ent ? ent->instName : ((total == 0 && r == 0) ? emptyTxt : "");
     const char *typeTxt = ent ? instTypeName((InstType)ent->instType) : "";
@@ -307,6 +266,7 @@ FLASHMEM void drawSysPresetsModal(bool full) {
     rk = hashStr(rk, typeTxt);
     rk = hashMix(rk, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)barCol << 32) |
                      ((uint64_t)sel << 48) | ((uint64_t)r << 52));
+    rk = hashMix(rk, isDelRow ? 1ULL : 0ULL);
     if (full || rk != prevSysPrstRowKey[r]) {
       prevSysPrstRowKey[r] = rk;
       Surface s(rw, rh);
@@ -321,12 +281,13 @@ FLASHMEM void drawSysPresetsModal(bool full) {
         s.drawText(SX(136), TY(rh), typeTxt, COLOR_PLAY);
       }
       if (ent) {
-        const int pw = SX(44), ph = SY(16);
+        const int pw = SX(48), ph = SY(16);
         const int px = rw - SX(6) - pw, py = (rh - ph) / 2;
-        uint16_t pBg = sel ? ACCENT : PANEL;
-        uint16_t pFg = sel ? BG : LIGHT;
-        uint16_t pBd = sel ? INK : MID;
-        s.drawPill(px, py, pw, ph, "DEL", pFg, pBg, pBd);
+        const char *delLbl = isDelRow ? "SURE?" : "DEL";
+        uint16_t pBg = sel ? (isDelRow ? COLOR_REC : ACCENT) : (isDelRow ? COLOR_REC_DIM : PANEL);
+        uint16_t pFg = sel ? BG : (isDelRow ? COLOR_REC : LIGHT);
+        uint16_t pBd = sel ? INK : (isDelRow ? COLOR_REC : MID);
+        s.drawPill(px, py, pw, ph, delLbl, pFg, pBg, pBd);
       }
       s.blit(SX(6), y);
     }
@@ -593,13 +554,36 @@ FLASHMEM void sysPlaylistPlayService() {
   }
 }
 
+FLASHMEM static bool isPlaylistRowConfirmActive(int idx = -1) {
+  if (playlistDelConfirmIdx < 0) return false;
+  if (playlistModalView != PlaylistModalView::ManageList &&
+      playlistModalView != PlaylistModalView::EditPlaylist) {
+    playlistDelConfirmIdx = -1;
+    return false;
+  }
+  if ((int32_t)(playlistDelConfirmUntilMs - millis()) <= 0) {
+    playlistDelConfirmIdx = -1;
+    return false;
+  }
+  return (idx < 0) || (playlistDelConfirmIdx == idx);
+}
+
+FLASHMEM static void armPlaylistRowConfirm(int idx) {
+  playlistDelConfirmIdx = idx;
+  playlistDelConfirmUntilMs = millis() + 3000u;
+}
+
+FLASHMEM static void cancelPlaylistRowConfirm() {
+  playlistDelConfirmIdx = -1;
+}
+
 FLASHMEM bool isSysPlaylistsModalOpen() {
   return playlistModalView != PlaylistModalView::Closed;
 }
 
 FLASHMEM uint8_t sysPlaylistsModalState() {
   if (playlistModalView == PlaylistModalView::Closed) return 0;
-  return (uint8_t)playlistModalView | (playlistConfirmOpen ? (0x10u | ((uint8_t)playlistConfirmKind << 5)) : 0x00u);
+  return (uint8_t)playlistModalView | (playlistConfirmOpen ? 0x10u : 0x00u);
 }
 
 FLASHMEM bool isSysPlaylistsConfirmOpen() {
@@ -629,6 +613,7 @@ FLASHMEM static void openSysPlaylistsModal() {
   playlistModalView = PlaylistModalView::ManageList;
   playlistConfirmOpen = false;
   playlistConfirmCursor = 0;
+  cancelPlaylistRowConfirm();
   playlistPlayLocked = false;
   if (playlistManageCursor >= playlistCount()) {
     playlistManageCursor = max(0, playlistCount() - 1);
@@ -645,6 +630,7 @@ FLASHMEM void closeSysPlaylistsModal() {
   }
   playlistModalView = PlaylistModalView::Closed;
   playlistConfirmOpen = false;
+  cancelPlaylistRowConfirm();
   playlistPlayLocked = false;
   invalidateSysPlaylistsModalCache();
 }
@@ -661,6 +647,7 @@ FLASHMEM void commitPlaylistKeyboard(const char *enteredName, bool isRename) {
   closeSaveKeyboard();
   playlistModalView = PlaylistModalView::ManageList;
   playlistConfirmOpen = false;
+  cancelPlaylistRowConfirm();
   if (ok && outName[0] != '\0') {
     int idx = findPlaylistIndex(outName);
     if (idx >= 0) playlistManageCursor = idx;
@@ -685,18 +672,13 @@ FLASHMEM void drawSysPlaylistsConfirmModal(bool full) {
   const int ovY = SY(94);
   const int ovW = SX(296);
   const int ovH = SY(24);
-  const uint8_t kindVal = (uint8_t)playlistConfirmKind;
 
-  uint64_t k = hashMix(hashInit(), (uint64_t)ACCENT | ((uint64_t)cur << 16) |
-                                   ((uint64_t)kindVal << 24));
+  uint64_t k = hashMix(hashInit(), (uint64_t)ACCENT | ((uint64_t)cur << 16));
   if (full || k != prevPlaylistConfirmKey) {
     prevPlaylistConfirmKey = k;
     Surface s(ovW, ovH);
     s.drawBox(DARK, ACCENT);
-    const char *promptTxt = (playlistConfirmKind == PlaylistConfirmKind::SaveBeforePlay) ? "Save song?"
-                          : (playlistConfirmKind == PlaylistConfirmKind::DeletePlaylist) ? "Delete playlist?"
-                                                                                         : "Remove song?";
-    s.drawText(SX(10), TY(ovH), promptTxt, INK);
+    s.drawText(SX(10), TY(ovH), "Save song?", INK);
 
     const char *const OPT_LABELS[2] = {"YES", "NO"};
     const int pillW = SX(42);
@@ -706,9 +688,7 @@ FLASHMEM void drawSysPlaylistsConfirmModal(bool full) {
 
     for (int i = 0; i < 2; i++) {
       bool sel = (cur == i);
-      uint16_t pBg = (playlistConfirmKind == PlaylistConfirmKind::SaveBeforePlay)
-                         ? (sel ? (i == 0 ? COLOR_PLAY : COLOR_WARN) : PANEL)
-                         : (sel ? (i == 0 ? COLOR_WARN : ACCENT) : PANEL);
+      uint16_t pBg = sel ? (i == 0 ? COLOR_PLAY : COLOR_WARN) : PANEL;
       uint16_t pFg = sel ? BG : INK;
       uint16_t pBd = sel ? INK : MID;
       s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
@@ -743,7 +723,7 @@ FLASHMEM static void drawPlaylistManageListModal(bool full) {
 
   // 2. Scrollable 7-Row Playlists Table (populated playlists + next empty row to create a playlist)
   const char *const ACT_LABELS[PLAYLIST_ACT_COUNT] = {"PLAY", "EDIT", "RENAME", "DEL"};
-  const int pillW[PLAYLIST_ACT_COUNT] = {SX(36), SX(36), SX(58), SX(32)};
+  const int pillW[PLAYLIST_ACT_COUNT] = {SX(36), SX(36), SX(58), SX(44)};
 
   for (int r = 0; r < PLAYLIST_MANAGE_VISIBLE_ROWS; r++) {
     const int y = SY(50) + r * SY(26);
@@ -753,11 +733,12 @@ FLASHMEM static void drawPlaylistManageListModal(bool full) {
     const bool isNextEmpty = (idx == total && idx < MAX_PLAYLISTS);
     const bool isValidRow = hasPlaylist || isNextEmpty;
     const bool sel = isValidRow && (idx == cur);
+    const bool isDelRow = hasPlaylist && isPlaylistRowConfirmActive(idx);
     const int activeCol = sel ? (hasPlaylist ? playlistManageCol : 0) : -1;
 
-    uint16_t bg = sel ? DARK : PANEL;
-    uint16_t border = sel ? ACCENT : MID;
-    uint16_t barCol = sel ? ACCENT : (hasPlaylist ? COLOR_PLAY : DIM);
+    uint16_t bg = isDelRow ? COLOR_REC_DIM : (sel ? DARK : PANEL);
+    uint16_t border = isDelRow ? COLOR_REC : (sel ? ACCENT : MID);
+    uint16_t barCol = isDelRow ? COLOR_REC : (sel ? ACCENT : (hasPlaylist ? COLOR_PLAY : DIM));
 
     const char *nameTxt = hasPlaylist ? playlistNameAt(idx)
                         : isNextEmpty ? ((total == 0) ? "NO SAVED PLAYLISTS" : "---")
@@ -767,6 +748,7 @@ FLASHMEM static void drawPlaylistManageListModal(bool full) {
     rk = hashMix(rk, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)barCol << 32) |
                      ((uint64_t)(activeCol + 2) << 48) | ((uint64_t)hasPlaylist << 54) |
                      ((uint64_t)isNextEmpty << 55) | ((uint64_t)r << 56));
+    rk = hashMix(rk, isDelRow ? 1ULL : 0ULL);
     if (full || rk != prevPlaylistRowKey[r]) {
       prevPlaylistRowKey[r] = rk;
       Surface s(rw, rh);
@@ -805,12 +787,16 @@ FLASHMEM static void drawPlaylistManageListModal(bool full) {
           s.drawPill(px, py, pw, ph, "NEW", BG, ACCENT, INK);
         } else {
           for (int c = 0; c < PLAYLIST_ACT_COUNT; c++) {
-            bool cSel = (activeCol == c);
-            uint16_t pBg = cSel ? ((c == PLAYLIST_ACT_DELETE) ? COLOR_WARN
-                                 : (c == PLAYLIST_ACT_PLAY)   ? COLOR_PLAY : ACCENT) : PANEL;
-            uint16_t pFg = cSel ? BG : LIGHT;
-            uint16_t pBd = cSel ? INK : MID;
-            s.drawPill(pillX[c], py, pillW[c], ph, ACT_LABELS[c], pFg, pBg, pBd);
+            const bool cSel = (activeCol == c);
+            const bool isDelPill = (c == PLAYLIST_ACT_DELETE && isDelRow);
+            const char *lbl = isDelPill ? "SURE?" : ACT_LABELS[c];
+            uint16_t pBg = cSel ? (isDelPill ? COLOR_REC
+                                 : (c == PLAYLIST_ACT_DELETE) ? COLOR_WARN
+                                 : (c == PLAYLIST_ACT_PLAY)   ? COLOR_PLAY : ACCENT)
+                                : (isDelPill ? COLOR_REC_DIM : PANEL);
+            uint16_t pFg = cSel ? BG : (isDelPill ? COLOR_REC : LIGHT);
+            uint16_t pBd = cSel ? INK : (isDelPill ? COLOR_REC : MID);
+            s.drawPill(pillX[c], py, pillW[c], ph, lbl, pFg, pBg, pBd);
           }
         }
       }
@@ -855,11 +841,12 @@ FLASHMEM static void drawPlaylistEditModal(bool full) {
     const bool isNextEmpty = (idx == total && idx < MAX_SONGS_PER_PLAYLIST);
     const bool isValidRow = hasSong || isNextEmpty;
     const bool sel = !playlistEditInBottomRow && isValidRow && (idx == cur);
+    const bool isRemRow = hasSong && isPlaylistRowConfirmActive(idx);
     const int activeCol = sel ? (hasSong ? playlistEditCol : PLAYLIST_EDIT_ACT_ADD) : -1;
 
-    uint16_t bg = sel ? DARK : PANEL;
-    uint16_t border = sel ? ACCENT : MID;
-    uint16_t barCol = sel ? ACCENT : (hasSong ? COLOR_PLAY : DIM);
+    uint16_t bg = isRemRow ? COLOR_REC_DIM : (sel ? DARK : PANEL);
+    uint16_t border = isRemRow ? COLOR_REC : (sel ? ACCENT : MID);
+    uint16_t barCol = isRemRow ? COLOR_REC : (sel ? ACCENT : (hasSong ? COLOR_PLAY : DIM));
 
     char leftTxt[32];
     if (hasSong) {
@@ -874,6 +861,7 @@ FLASHMEM static void drawPlaylistEditModal(bool full) {
     rk = hashMix(rk, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)barCol << 32) |
                      ((uint64_t)(activeCol + 2) << 48) | ((uint64_t)hasSong << 54) |
                      ((uint64_t)isNextEmpty << 55) | ((uint64_t)r << 56));
+    rk = hashMix(rk, isRemRow ? 1ULL : 0ULL);
     if (full || rk != prevPlaylistRowKey[r]) {
       prevPlaylistRowKey[r] = rk;
       Surface s(rw, rh);
@@ -897,11 +885,15 @@ FLASHMEM static void drawPlaylistEditModal(bool full) {
           const int eW[2] = {SX(42), SX(56)};
           const int eX[2] = {rw - SX(6) - eW[1] - SX(4) - eW[0], rw - SX(6) - eW[1]};
           for (int c = 0; c < 2; c++) {
-            bool cSel = (activeCol == c);
-            uint16_t pBg = cSel ? ((c == PLAYLIST_EDIT_ACT_REMOVE) ? COLOR_WARN : ACCENT) : PANEL;
-            uint16_t pFg = cSel ? BG : LIGHT;
-            uint16_t pBd = cSel ? INK : MID;
-            s.drawPill(eX[c], py, eW[c], ph, ELABELS[c], pFg, pBg, pBd);
+            const bool cSel = (activeCol == c);
+            const bool isRemPill = (c == PLAYLIST_EDIT_ACT_REMOVE && isRemRow);
+            const char *lbl = isRemPill ? "SURE?" : ELABELS[c];
+            uint16_t pBg = cSel ? (isRemPill ? COLOR_REC
+                                 : (c == PLAYLIST_EDIT_ACT_REMOVE) ? COLOR_WARN : ACCENT)
+                                : (isRemPill ? COLOR_REC_DIM : PANEL);
+            uint16_t pFg = cSel ? BG : (isRemPill ? COLOR_REC : LIGHT);
+            uint16_t pBd = cSel ? INK : (isRemPill ? COLOR_REC : MID);
+            s.drawPill(eX[c], py, eW[c], ph, lbl, pFg, pBg, pBd);
           }
         }
       }
@@ -1239,53 +1231,35 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
   (void)ms;
   if (playlistModalView == PlaylistModalView::Closed) return;
 
-  // 1. Confirmation Overlay ("Delete playlist?", "Remove song?", or "Save song?")
+  const bool shiftLeft = (pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT));
+
+  // 1. Pre-Play Confirmation Overlay ("Save song?")
   if (playlistConfirmOpen) {
-    int step = ((pressed & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
-               ((pressed & (BTN_UP | BTN_LEFT)) ? 1 : 0);
+    if (shiftLeft) {
+      playlistConfirmOpen = false;
+      inputClearRepeat();
+      uiForceRedraw();
+      return;
+    }
+    int step = (now & BTN_SHIFT) ? 0
+                                 : (((pressed & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
+                                    ((pressed & (BTN_UP | BTN_LEFT)) ? 1 : 0));
     if (step != 0) {
       playlistConfirmCursor = (playlistConfirmCursor + step + 2) % 2;
       uiForceRedraw();
     }
-    if (pressed & BTN_EDIT) {
+    if ((pressed & BTN_EDIT) && !(now & BTN_SHIFT)) {
       bool yes = (playlistConfirmCursor == 0);
       playlistConfirmOpen = false;
-      if (playlistConfirmKind == PlaylistConfirmKind::SaveBeforePlay) {
-        if (yes && !saveCurrentSong()) {
-          uiShowToast("SAVE FAILED");
-          inputSwallowModalKeys();
-          inputClearRepeat();
-          uiForceRedraw();
-          return;
-        }
-        enterPlaylistPlayView();
+      if (yes && !saveCurrentSong()) {
+        uiShowToast("SAVE FAILED");
+        inputSwallowModalKeys();
+        inputClearRepeat();
+        uiForceRedraw();
         return;
       }
-      if (yes) {
-        if (playlistConfirmKind == PlaylistConfirmKind::DeletePlaylist) {
-          const char *pName = playlistNameAt(playlistManageCursor);
-          if (deletePlaylistFile(pName)) {
-            if (playlistManageCursor >= playlistCount() && playlistCount() > 0) {
-              playlistManageCursor = playlistCount() - 1;
-            }
-            syncPlaylistManageScroll();
-            uiShowToast("PLAYLIST DELETED");
-          } else {
-            uiShowToast("DELETE FAILED");
-          }
-        } else if (playlistConfirmKind == PlaylistConfirmKind::RemoveSong) {
-          if (playlistEditSongCount > 0 && playlistEditCursor >= 0 && playlistEditCursor < playlistEditSongCount) {
-            for (int i = playlistEditCursor; i < playlistEditSongCount - 1; i++) {
-              memcpy(playlistEditSongs[i], playlistEditSongs[i + 1], sizeof(playlistEditSongs[i]));
-            }
-            playlistEditSongCount--;
-            syncPlaylistEditScroll();
-            uiShowToast("SONG REMOVED");
-          }
-        }
-      }
-      inputSwallowModalKeys();
-      uiForceRedraw();
+      enterPlaylistPlayView();
+      return;
     } else if (pressed & BTN_OPT) {
       playlistConfirmOpen = false;
       inputSwallowModalKeys();
@@ -1296,38 +1270,51 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
 
   const int dy = ((pressed & BTN_DOWN) ? 1 : 0) - ((pressed & BTN_UP) ? 1 : 0);
   const int dx = ((pressed & BTN_RIGHT) ? 1 : 0) - ((pressed & BTN_LEFT) ? 1 : 0);
-  const bool shiftLeft = (pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT));
+  const bool optCancel = (pressed & BTN_OPT) && !(now & (BTN_SHIFT | BTN_EDIT));
 
   // 2. Manage Playlists Table
   if (playlistModalView == PlaylistModalView::ManageList) {
-    if (shiftLeft || (pressed & BTN_OPT)) {
+    if (optCancel && isPlaylistRowConfirmActive()) {
+      cancelPlaylistRowConfirm();
+      uiShowToast("", 0);
+      uiForceRedraw();
+      return;
+    }
+    if (shiftLeft || optCancel) {
       closeSysPlaylistsModal();
-      inputSwallowModalKeys();
+      if (!shiftLeft) inputSwallowModalKeys();
+      inputClearRepeat();
       uiForceRedraw();
       return;
     }
     if (!(now & BTN_SHIFT)) {
       int total = playlistCount();
       int maxRow = playlistManageRowCount() - 1;
+      if (dy != 0 || dx != 0) {
+        cancelPlaylistRowConfirm();
+      }
       if (dy != 0) {
         playlistManageCursor = constrain(playlistManageCursor + dy, 0, maxRow);
         syncPlaylistManageScroll();
         uiForceRedraw();
       }
-      if (dx != 0 && playlistManageCursor < total) {
-        playlistManageCol = constrain(playlistManageCol + dx, 0, PLAYLIST_ACT_COUNT - 1);
+      if (dx != 0) {
+        if (playlistManageCursor < total) {
+          playlistManageCol = constrain(playlistManageCol + dx, 0, PLAYLIST_ACT_COUNT - 1);
+        }
         uiForceRedraw();
       }
       if (pressed & BTN_EDIT) {
         if (playlistManageCursor >= total) {
+          cancelPlaylistRowConfirm();
           openPlaylistKeyboard(false, "", true);
           inputSwallowModalKeys();
         } else if (playlistManageCol == PLAYLIST_ACT_PLAY) {
+          cancelPlaylistRowConfirm();
           if (transport.mode != TransportMode::Stopped) {
             storageStopTransport();
           }
           if (songHasUnsavedChanges()) {
-            playlistConfirmKind = PlaylistConfirmKind::SaveBeforePlay;
             playlistConfirmCursor = 0;
             playlistConfirmOpen = true;
             inputSwallowModalKeys();
@@ -1336,6 +1323,7 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
             enterPlaylistPlayView();
           }
         } else if (playlistManageCol == PLAYLIST_ACT_EDIT) {
+          cancelPlaylistRowConfirm();
           snprintf(playlistEditingName, sizeof(playlistEditingName), "%s", playlistNameAt(playlistManageCursor));
           playlistEditSongCount = loadPlaylistSongs(playlistEditingName, playlistEditSongs, MAX_SONGS_PER_PLAYLIST);
           playlistEditCursor = 0;
@@ -1348,13 +1336,35 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
           inputSwallowModalKeys();
           uiForceRedraw();
         } else if (playlistManageCol == PLAYLIST_ACT_RENAME) {
+          cancelPlaylistRowConfirm();
           openPlaylistKeyboard(true, playlistNameAt(playlistManageCursor), false);
           inputSwallowModalKeys();
         } else if (playlistManageCol == PLAYLIST_ACT_DELETE) {
-          playlistConfirmKind = PlaylistConfirmKind::DeletePlaylist;
-          playlistConfirmCursor = 0;
-          playlistConfirmOpen = true;
-          inputSwallowModalKeys();
+          const char *pName = playlistNameAt(playlistManageCursor);
+          if (isPlaylistRowConfirmActive(playlistManageCursor)) {
+            char delName[MAX_PLAYLIST_NAME_LEN + 1];
+            snprintf(delName, sizeof(delName), "%s", pName ? pName : "");
+            cancelPlaylistRowConfirm();
+            if (deletePlaylistFile(delName)) {
+              if (playlistManageCursor >= playlistCount() && playlistCount() > 0) {
+                playlistManageCursor = playlistCount() - 1;
+              }
+              if (playlistCount() <= 0) {
+                playlistManageCol = PLAYLIST_ACT_PLAY;
+              }
+              syncPlaylistManageScroll();
+              char msg[32];
+              snprintf(msg, sizeof(msg), "DELETED: %s", delName);
+              uiShowToast(msg);
+            } else {
+              uiShowToast("DELETE FAILED");
+            }
+          } else {
+            armPlaylistRowConfirm(playlistManageCursor);
+            char msg[36];
+            snprintf(msg, sizeof(msg), "DEL %s? EDIT AGAIN", (pName && pName[0]) ? pName : "PLAYLIST");
+            uiShowToast(msg, 3000);
+          }
           uiForceRedraw();
         }
       }
@@ -1364,14 +1374,24 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
 
   // 3. Edit Playlist Table
   if (playlistModalView == PlaylistModalView::EditPlaylist) {
+    if (optCancel && isPlaylistRowConfirmActive()) {
+      cancelPlaylistRowConfirm();
+      uiShowToast("", 0);
+      uiForceRedraw();
+      return;
+    }
     if (shiftLeft) {
+      cancelPlaylistRowConfirm();
       playlistModalView = PlaylistModalView::ManageList;
       invalidateSysPlaylistsModalCache();
-      inputSwallowModalKeys();
+      inputClearRepeat();
       uiForceRedraw();
       return;
     }
     if (!(now & BTN_SHIFT)) {
+      if (dy != 0 || dx != 0) {
+        cancelPlaylistRowConfirm();
+      }
       if (dy != 0) {
         int maxRow = playlistEditRowCount() - 1;
         if (playlistEditInBottomRow) {
@@ -1400,6 +1420,7 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
       }
       if (pressed & BTN_EDIT) {
         if (playlistEditInBottomRow) {
+          cancelPlaylistRowConfirm();
           if (playlistEditBottomCol == 0) {
             if (savePlaylistSongs(playlistEditingName, playlistEditSongs, playlistEditSongCount)) {
               uiShowToast("PLAYLIST SAVED");
@@ -1414,6 +1435,7 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
         } else {
           int act = (playlistEditCursor >= playlistEditSongCount) ? PLAYLIST_EDIT_ACT_ADD : playlistEditCol;
           if (act == PLAYLIST_EDIT_ACT_ADD) {
+            cancelPlaylistRowConfirm();
             scanSongFolders();
             playlistAddSongCursor = 0;
             playlistAddSongScroll = 0;
@@ -1422,10 +1444,24 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
             inputSwallowModalKeys();
             uiForceRedraw();
           } else if (act == PLAYLIST_EDIT_ACT_REMOVE && playlistEditCursor < playlistEditSongCount) {
-            playlistConfirmKind = PlaylistConfirmKind::RemoveSong;
-            playlistConfirmCursor = 0;
-            playlistConfirmOpen = true;
-            inputSwallowModalKeys();
+            if (isPlaylistRowConfirmActive(playlistEditCursor)) {
+              char remName[MAX_SONG_NAME_LEN + 1];
+              snprintf(remName, sizeof(remName), "%s", playlistEditSongs[playlistEditCursor]);
+              cancelPlaylistRowConfirm();
+              for (int i = playlistEditCursor; i < playlistEditSongCount - 1; i++) {
+                memcpy(playlistEditSongs[i], playlistEditSongs[i + 1], sizeof(playlistEditSongs[i]));
+              }
+              playlistEditSongCount--;
+              syncPlaylistEditScroll();
+              char msg[32];
+              snprintf(msg, sizeof(msg), "REMOVED: %s", remName);
+              uiShowToast(msg);
+            } else {
+              armPlaylistRowConfirm(playlistEditCursor);
+              char msg[36];
+              snprintf(msg, sizeof(msg), "REMOVE %s? EDIT AGAIN", playlistEditSongs[playlistEditCursor]);
+              uiShowToast(msg, 3000);
+            }
             uiForceRedraw();
           }
         }
@@ -1439,7 +1475,8 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
     if (shiftLeft || (pressed & BTN_OPT)) {
       playlistModalView = PlaylistModalView::EditPlaylist;
       invalidateSysPlaylistsModalCache();
-      inputSwallowModalKeys();
+      if (!shiftLeft) inputSwallowModalKeys();
+      inputClearRepeat();
       uiForceRedraw();
       return;
     }
@@ -1488,7 +1525,7 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
       playlistPlayStopAndRestoreLoadedSong();
       playlistModalView = PlaylistModalView::ManageList;
       invalidateSysPlaylistsModalCache();
-      inputSwallowModalKeys();
+      inputClearRepeat();
       uiForceRedraw();
       return;
     }
@@ -1943,7 +1980,7 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
     midiMapFlushSaveIfDirty();
     midiMapClrConfirmMode = 0;
     setPage(lastRow2Page());
-    inputSwallowModalKeys();
+    inputClearRepeat();
     return;
   }
 
@@ -1960,8 +1997,9 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
   }
 
   // OPT or SHIFT + LEFT: Cancel active Learn / SURE? confirm first, or close modal
-  if (((pressed & BTN_OPT) && !(now & BTN_EDIT)) ||
-      ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT)))) {
+  const bool optCancel = (pressed & BTN_OPT) && !(now & BTN_EDIT);
+  const bool shiftLeft = (pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT));
+  if (optCancel || shiftLeft) {
     if (midiMapIsLearning()) {
       midiMapCancelLearn();
       uiShowToast("LEARN CANCELLED");
@@ -1975,7 +2013,8 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
       return;
     }
     closeSysMidiMapModal();
-    inputSwallowModalKeys();
+    if (!shiftLeft) inputSwallowModalKeys();
+    inputClearRepeat();
     return;
   }
 
@@ -2150,7 +2189,7 @@ FLASHMEM static void sysSettingsDrawPage(bool full) {
   PROGMEM static const char *const LABELS[SSET_COUNT] = {
     "SCREEN BRIGHTNESS",
     "METRONOME VOLUME",
-    "INSTRUMENT PRESETS",
+    "GLOBAL INSTR PRESETS",
     "PLAYLISTS",
     "MIDI MAPPINGS",
     "USB CHARGE WHILE ON",

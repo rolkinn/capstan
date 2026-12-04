@@ -339,7 +339,9 @@ static bool clearTrackModalActive = false;
 static bool clearTrackModalReveal = false;
 static uint32_t clearTrackModalRevealUntilMs = 0;
 static int clearTrackModalRowIdx = 0;    // 0 = CLEAR, 1 = RTZ/SEEK IN/SEEK OUT, 2 = PUNCH/LOOP/SET IN/SET OUT
-static int clearTrackModalCursorIdx = 0; // Row 0: Audio 0=YES, 1=NO; MIDI 0=ALL, 1=NOTES, 2=CC/PB
+static int clearTrackModalCursorIdx = 0; // Row 0: Audio 0=YES; MIDI 0=ALL, 1=NOTES, 2=CC/PB
+static int8_t clearTrackConfirmCol = -1; // -1 = none, 0..2 = armed Row 0 "SURE?" column
+static uint32_t clearTrackConfirmUntilMs = 0;
 static Page clearTrackModalPageVal = Page::Audio;
 static int clearTrackModalTrackIdx = 0;
 static constexpr uint32_t CLEAR_MODAL_REVEAL_MS = 420;
@@ -374,6 +376,7 @@ FLASHMEM void setPage(Page p) {
   saveKeyboardActive = false;
   clearTrackModalActive = false;
   clearTrackModalReveal = false;
+  clearTrackConfirmCol = -1;
   instSaveToModalActive = false;
   deleteConfirmPending = false;
   closeSamplerBrowser();
@@ -578,6 +581,19 @@ FLASHMEM int clearTrackModalCursor() {
   return clearTrackModalCursorIdx;
 }
 
+FLASHMEM int clearTrackModalConfirmCol() {
+  if (!clearTrackModalActive || clearTrackConfirmCol < 0) return -1;
+  if ((int32_t)(clearTrackConfirmUntilMs - millis()) <= 0) {
+    clearTrackConfirmCol = -1;
+    return -1;
+  }
+  return (int)clearTrackConfirmCol;
+}
+
+FLASHMEM void cancelClearTrackModalConfirm() {
+  clearTrackConfirmCol = -1;
+}
+
 FLASHMEM Page clearTrackModalPage() {
   return clearTrackModalPageVal;
 }
@@ -587,7 +603,7 @@ FLASHMEM int clearTrackModalTrack() {
 }
 
 FLASHMEM static int clearTrackModalRowCols(int row, Page pg) {
-  if (row == 0) return (pg == Page::Midi) ? 3 : 2;
+  if (row == 0) return (pg == Page::Midi) ? 3 : 1;
   if (row == 1) return 3;
   return 4;
 }
@@ -598,7 +614,8 @@ FLASHMEM void openClearTrackModal(Page page, int track) {
   clearTrackModalPageVal = page;
   clearTrackModalTrackIdx = constrain(track, 0, TRACK_ROWS - 1);
   clearTrackModalRowIdx = 0;
-  clearTrackModalCursorIdx = 0; // Audio: 0 = YES, 1 = NO; MIDI: 0 = ALL, 1 = NOTES, 2 = CC/PB
+  clearTrackModalCursorIdx = 0; // Audio: 0 = YES; MIDI: 0 = ALL, 1 = NOTES, 2 = CC/PB
+  clearTrackConfirmCol = -1;
   clearTrackModalReveal = false;
   clearTrackModalActive = true;
   inputSwallowModalKeys();
@@ -607,6 +624,7 @@ FLASHMEM void openClearTrackModal(Page page, int track) {
 
 FLASHMEM void closeClearTrackModal() {
   if (!clearTrackModalActive && !clearTrackModalReveal) return;
+  clearTrackConfirmCol = -1;
   clearTrackModalActive = false;
   clearTrackModalReveal = false;
   inputSwallowModalKeys();
@@ -620,6 +638,7 @@ FLASHMEM void clearTrackModalMove(int dx, int dy) {
     uiForceRedraw();
   }
   if (!clearTrackModalActive || (dx == 0 && dy == 0)) return;
+  clearTrackConfirmCol = -1;
   if (dy != 0) {
     clearTrackModalRowIdx = (clearTrackModalRowIdx + dy + 3) % 3;
     int cols = clearTrackModalRowCols(clearTrackModalRowIdx, clearTrackModalPageVal);
@@ -640,6 +659,10 @@ FLASHMEM void clearTrackModalTick() {
       uiForceRedraw();
     }
   }
+  if (clearTrackConfirmCol >= 0 && (int32_t)(clearTrackConfirmUntilMs - millis()) <= 0) {
+    clearTrackConfirmCol = -1;
+    uiForceRedraw();
+  }
 }
 
 FLASHMEM void clearTrackModalConfirm() {
@@ -658,13 +681,35 @@ FLASHMEM void clearTrackModalConfirm() {
   int trk = clearTrackModalTrackIdx;
 
   if (row == 0) {
+    if (looper::transport.mode != looper::TransportMode::Stopped) {
+      clearTrackConfirmCol = -1;
+      clearTrackModalActive = false;
+      clearTrackModalReveal = false;
+      inputSwallowModalKeys();
+      uiShowToast("STOP TRANSPORT TO CLEAR");
+      uiForceRedraw();
+      return;
+    }
+    if (clearTrackModalConfirmCol() != choice) {
+      clearTrackConfirmCol = (int8_t)choice;
+      clearTrackConfirmUntilMs = millis() + 3000u;
+      char msg[36];
+      if (pg == Page::Midi) {
+        const char *tag = (choice == 0) ? "ALL" : (choice == 1 ? "NOTES" : "CC/PB");
+        snprintf(msg, sizeof(msg), "CLR M%d %s? EDIT AGAIN", trk + 1, tag);
+      } else {
+        snprintf(msg, sizeof(msg), "CLR A%d? EDIT AGAIN", trk + 1);
+      }
+      uiShowToast(msg, 3000);
+      uiForceRedraw();
+      return;
+    }
+    clearTrackConfirmCol = -1;
     clearTrackModalActive = false;
     clearTrackModalReveal = false;
     inputSwallowModalKeys();
     if (pg == Page::Midi) {
-      if (looper::transport.mode != looper::TransportMode::Stopped) {
-        uiShowToast("STOP TRANSPORT TO CLEAR");
-      } else if (choice == 0) {
+      if (choice == 0) {
         midiSeqClearTrackMode(trk, MidiClearMode::All);
         saveSessionWhenIdle();
         uiShowToast("MIDI TRACK CLEARED");
@@ -677,17 +722,15 @@ FLASHMEM void clearTrackModalConfirm() {
         saveSessionWhenIdle();
         uiShowToast("MIDI CC/PB CLEARED");
       }
-    } else if (choice == 0) {
-      if (looper::transport.mode != looper::TransportMode::Stopped) {
-        uiShowToast("STOP TRANSPORT TO CLEAR");
-      } else {
-        clearAudioTrack(trk);
-        uiShowToast("AUDIO TRACK CLEARED");
-      }
+    } else {
+      clearAudioTrack(trk);
+      uiShowToast("AUDIO TRACK CLEARED");
     }
     uiForceRedraw();
     return;
   }
+
+  clearTrackConfirmCol = -1;
 
   if (row == 1) {
     clearTrackModalActive = false;

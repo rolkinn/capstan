@@ -263,7 +263,7 @@ def verify_dma_and_storage_source_invariants():
             '"MIDI CLOCK OUT"',
             '"MIDI CLOCK SOURCE"',
             '"MIDI THRU"',
-            '"SONG INSTRUMENTS"',
+            '"SONG INSTR PRESETS"',
             '"MANAGE"',
             '"ARM"',
         ))
@@ -284,22 +284,24 @@ def verify_dma_and_storage_source_invariants():
             '"PUNCH-IN POINT"',
             '"PUNCH-OUT POINT"',
         )),
-        "page_song_settings.cpp exposes the song settings (RECORD LINE/USB, MONITOR LINE/USB with ON/ARM/OFF, REC TRIG THRESH -80dB, MIDI CLOCK OUT/SOURCE/THRU, SONG INSTRUMENTS, EXPORT MIDI TRACKS, EXPORT MASTER OUT)",
+        "page_song_settings.cpp exposes the song settings (RECORD LINE/USB, MONITOR LINE/USB with ON/ARM/OFF, REC TRIG THRESH -80dB, MIDI CLOCK OUT/SOURCE/THRU, SONG INSTR PRESETS, EXPORT MIDI TRACKS, EXPORT MASTER OUT)",
     )
     check(
         '"SCREEN BRIGHTNESS"' in page_sys_cpp
         and '"METRONOME VOLUME"' in page_sys_cpp
         and '"HEADPHONE GAIN"' not in page_sys_cpp
-        and '"INSTRUMENT PRESETS"' in page_sys_cpp
+        and '"GLOBAL INSTR PRESETS"' in page_sys_cpp
+        and '"SONG INSTR PRESETS"' in page_sys_cpp
         and '"PLAYLISTS"' in page_sys_cpp
         and '"MIDI MAPPINGS"' in page_sys_cpp
         and '"MANAGE"' in page_sys_cpp
         and '"USB CHARGE WHILE ON"' in page_sys_cpp
         and '"USB STORAGE DRIVE"' in page_sys_cpp
         and page_sys_cpp.index('"USB CHARGE WHILE ON"') < page_sys_cpp.index('"USB STORAGE DRIVE"')
-        and '"Delete preset?"' in page_sys_cpp
-        and '"Delete playlist?"' in page_sys_cpp
-        and '"Remove song?"' in page_sys_cpp
+        and '"SURE?"' in page_sys_cpp
+        and "isSysPresetDeleteConfirmActive(" in page_sys_cpp
+        and "isPlaylistRowConfirmActive(" in page_sys_cpp
+        and '"Save song?"' in page_sys_cpp
         and 'PLAYLISTS_DIR = "/Capstan/PLAYLISTS"' in config_h
         and 'return "SYS | v" CAPSTAN_VERSION;' in page_sys_cpp
         and 'SPLASH_VER_TEXT[] = "v" CAPSTAN_VERSION;' in ui_splash_cpp
@@ -342,7 +344,7 @@ def verify_dma_and_storage_source_invariants():
         and "usbMonitor = MonitorMode::On" in storage_h
         and "usbInputMonitor = true" in storage_h
         and "midiClockOut = MidiClockOut::Off" in storage_h,
-        "System Settings displays 'SYS | vX.Y' header with Brightness (5..100, default 50), Metronome Volume (0..100, default 80), Instrument Presets, Playlists, MIDI Mappings, and USB Storage Drive (no Headphone Gain row)",
+        "System Settings displays 'SYS | vX.Y' header with Brightness (5..100, default 50), Metronome Volume (0..100, default 80), Global Instr Presets, Playlists, MIDI Mappings, and USB Storage Drive (no Headphone Gain row)",
     )
 
     # 1i. USB Audio (2-ch Stereo Out / 2-ch Stereo In UAC2), Dynamic USB Mass Storage, & USB MIDI invariants
@@ -788,8 +790,11 @@ def verify_dma_and_storage_source_invariants():
             '"ALL"',
             '"NOTES"',
             '"CC/PB"',
+            '"YES"',
+            '"SURE?"',
         ))
         and "isClearTrackModalRevealing()" in app_cpp
+        and "clearTrackModalConfirmCol()" in app_cpp
         and "clearTrackModalTick()" in app_cpp
         and "audioRestoreLastTrackCursor()" in app_cpp
         and "midiRestoreLastTrackCursor()" in app_cpp

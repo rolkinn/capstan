@@ -283,18 +283,16 @@ void closeInstBrowser();
 void instBrowserMove(int dy, int pageDelta = 0);
 bool instBrowserConfirm(); // returns true if an instrument file was loaded and browser closed
 
-// System Settings Instrument Presets (`/Capstan/INSTRUMENT_PRESETS`) & Song Saved Instruments (`/Capstan/SONGS/<Song>/INSTRUMENTS`) Viewer & Delete Modal
+// System Settings Global Instrument Presets (`/Capstan/INSTRUMENT_PRESETS`) & Song Instrument Presets (`/Capstan/SONGS/<Song>/INSTRUMENTS`) Viewer & Delete Modal
 bool isSysPresetsModalOpen();
 bool isSysPresetsSongMode();
-bool isSysPresetDeleteConfirmOpen();
-int sysPresetDeleteConfirmCursor();
+bool isSysPresetDeleteConfirmActive(int idx = -1);
 void openSysPresetsModal(bool songMode = false);
 void closeSysPresetsModal();
-void closeSysPresetDeleteConfirm();
 void sysPresetsMove(int dy, int pageDelta = 0);
-void sysPresetsRequestDelete();
-void sysPresetDeleteConfirmMove(int delta);
-bool sysPresetDeleteConfirmCommit(); // returns true if preset was deleted
+void armSysPresetDeleteConfirm(int idx);
+void cancelSysPresetDeleteConfirm();
+bool sysPresetDeleteConfirmed(); // returns true if preset was deleted
 
 // Instrument Type Page Preset Selection Modal (`Load song preset...` / `Load global preset...`)
 bool isTypePresetModalOpen();

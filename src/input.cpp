@@ -758,6 +758,33 @@ FLASHMEM static void confirmInstBrowserSelection() {
   uiForceRedraw();
 }
 
+FLASHMEM static void triggerSysPresetDelete() {
+  int total = instBrowserEntryCount();
+  if (total <= 0) {
+    cancelSysPresetDeleteConfirm();
+    return;
+  }
+  int idx = constrain(instBrowserCursor(), 0, total - 1);
+  const InstBrowserEntry *ent = instBrowserEntryAt(idx);
+  const char *name = (ent && ent->instName[0]) ? ent->instName : "PRESET";
+  if (isSysPresetDeleteConfirmActive(idx)) {
+    char delName[MAX_SONG_NAME_LEN + 1];
+    snprintf(delName, sizeof(delName), "%s", name);
+    if (sysPresetDeleteConfirmed()) {
+      char msg[32];
+      snprintf(msg, sizeof(msg), "DELETED: %s", delName);
+      uiShowToast(msg);
+    } else {
+      uiShowToast("DELETE FAILED");
+    }
+  } else {
+    armSysPresetDeleteConfirm(idx);
+    char msg[36];
+    snprintf(msg, sizeof(msg), "DEL %s? EDIT AGAIN", name);
+    uiShowToast(msg, 3000);
+  }
+}
+
 FLASHMEM static void confirmTypePresetSelection() {
   int slot = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
   if (instBrowserEntryCount() > 0) {
@@ -1068,63 +1095,75 @@ FLASHMEM void pollKeys() {
     return;
   }
 
-  // Modal System Settings Instrument Presets Viewer & Delete Confirmation input handling
+  // Modal System Settings Instrument Presets Viewer & Inline "SURE?" Delete Confirmation
   if (isSysPresetsModalOpen()) {
-    if (isSysPresetDeleteConfirmOpen()) {
-      uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 85);
-      if (activeDir) {
-        int step = ((activeDir & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
-                   ((activeDir & (BTN_UP | BTN_LEFT)) ? 1 : 0);
-        if (step != 0) {
-          sysPresetDeleteConfirmMove(step);
-          uiForceRedraw();
-        }
-      }
-      if (pressed & BTN_EDIT) {
-        bool wasSongMode = isSysPresetsSongMode();
-        if (sysPresetDeleteConfirmCommit()) {
-          uiShowToast(wasSongMode ? "INSTRUMENT DELETED" : "PRESET DELETED");
-        }
-        swallowModalKeys = true;
-        editUsedAsModifier = true;
-        uiForceRedraw();
-      } else if (pressed & BTN_OPT) {
-        closeSysPresetDeleteConfirm();
-        swallowModalKeys = true;
-        optUsedAsModifier = true;
-        lastOptTapMs = 0;
-        uiForceRedraw();
-      }
-      prevKeys = now;
-      return;
-    }
+    if (pressed & BTN_OPT) optUsedAsModifier = false;
+    if (pressed & BTN_EDIT) editUsedAsModifier = false;
+    if (pressed & BTN_SHIFT) shiftUsedAsModifier = false;
+    if (pressed & BTN_PLAY) playUsedAsModifier = false;
 
-    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
+    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT)) && !midiEditHeld) {
       closeSysPresetsModal();
-      swallowModalKeys = true;
+      repeatDir = 0;
       shiftUsedAsModifier = true;
       uiForceRedraw();
       prevKeys = now;
       return;
     }
 
-    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
-    if (activeDir && !(now & BTN_SHIFT)) {
+    if ((((pressed & BTN_EDIT) && (now & BTN_OPT)) ||
+         ((pressed & BTN_OPT) && ((now & BTN_EDIT) || midiEditHeld))) &&
+        !(now & BTN_SHIFT)) {
+      optUsedAsModifier = true;
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      lastOptTapMs = 0;
+      triggerSysPresetDelete();
+      uiForceRedraw();
+      prevKeys = now;
+      return;
+    }
+
+    if ((released & BTN_OPT) && !optUsedAsModifier &&
+        !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK)) && !midiEditHeld) {
+      lastOptTapMs = 0;
+      if (isSysPresetDeleteConfirmActive()) {
+        cancelSysPresetDeleteConfirm();
+        uiShowToast("", 0);
+        uiForceRedraw();
+      }
+    }
+
+    uint8_t activeDir = (now & BTN_SHIFT) ? 0 : pollDirectionalRepeat(pressed, now, ms, 65);
+    if (now & BTN_SHIFT) repeatDir = 0;
+    if (activeDir) {
+      if (now & BTN_OPT) {
+        optUsedAsModifier = true;
+        lastOptTapMs = 0;
+      }
+      if (now & BTN_EDIT) editUsedAsModifier = true;
+      if (midiEditHeld) midiEditUsedAsModifier = true;
       int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
       int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
       sysPresetsMove(dy, dx);
       uiForceRedraw();
     }
     if ((pressed & BTN_PLAY) && !(now & BTN_SHIFT)) {
+      if (now & BTN_OPT) {
+        optUsedAsModifier = true;
+        lastOptTapMs = 0;
+      }
+      if (now & BTN_EDIT) editUsedAsModifier = true;
+      if (midiEditHeld) midiEditUsedAsModifier = true;
+      cancelSysPresetDeleteConfirm();
       instPreviewPlayPress();
       playUsedAsModifier = true;
+      uiForceRedraw();
     } else if (!(now & BTN_PLAY)) {
       instPreviewPlayRelease();
     }
-    if ((pressed & BTN_EDIT) && !(now & BTN_SHIFT)) {
-      sysPresetsRequestDelete();
-      swallowModalKeys = true;
-      editUsedAsModifier = true;
+    if ((released & BTN_EDIT) && !editUsedAsModifier && !(now & (BTN_SHIFT | BTN_OPT))) {
+      triggerSysPresetDelete();
       uiForceRedraw();
     }
     prevKeys = now;
@@ -1133,7 +1172,9 @@ FLASHMEM void pollKeys() {
 
   // Modal System Settings Playlists Management (/Capstan/PLAYLISTS/*.plst) input handling
   if (isSysPlaylistsModalOpen()) {
-    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
+    uint8_t activeDir = (now & BTN_SHIFT) ? (pressed & DIR_MASK)
+                                          : pollDirectionalRepeat(pressed, now, ms, 65);
+    if (now & BTN_SHIFT) repeatDir = 0;
     uint8_t effPressed = (pressed & ~DIR_MASK) | activeDir;
     uint8_t effNow = now | (midiEditHeld ? BTN_EDIT : 0);
     if ((activeDir || (pressed & BTN_OPT)) && midiEditHeld) midiEditUsedAsModifier = true;
@@ -1143,14 +1184,16 @@ FLASHMEM void pollKeys() {
       optUsedAsModifier = true;
       lastOptTapMs = 0;
     }
-    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT)) shiftUsedAsModifier = true;
+    if ((pressed & DIR_MASK) && (now & BTN_SHIFT)) shiftUsedAsModifier = true;
     prevKeys = now;
     return;
   }
 
   // Modal System Settings MIDI Mappings input handling
   if (isSysMidiMapModalOpen()) {
-    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
+    uint8_t activeDir = (now & BTN_SHIFT) ? (pressed & DIR_MASK)
+                                          : pollDirectionalRepeat(pressed, now, ms, 65);
+    if (now & BTN_SHIFT) repeatDir = 0;
     uint8_t effPressed = (pressed & ~DIR_MASK) | activeDir;
     uint8_t effNow = now | (midiEditHeld ? BTN_EDIT : 0);
     if ((activeDir || (pressed & BTN_OPT)) && midiEditHeld) midiEditUsedAsModifier = true;
@@ -1160,7 +1203,7 @@ FLASHMEM void pollKeys() {
       optUsedAsModifier = true;
       lastOptTapMs = 0;
     }
-    if ((pressed & (BTN_LEFT | BTN_DOWN)) && (now & BTN_SHIFT)) shiftUsedAsModifier = true;
+    if ((pressed & DIR_MASK) && (now & BTN_SHIFT)) shiftUsedAsModifier = true;
     prevKeys = now;
     return;
   }
@@ -1190,17 +1233,18 @@ FLASHMEM void pollKeys() {
 
   // Modal Instrument Type Page Preset Selection (`Load song preset...` / `Load global preset...`)
   if (isTypePresetModalOpen()) {
-    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
+    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT)) && !midiEditHeld) {
       closeTypePresetModal();
-      swallowModalKeys = true;
+      repeatDir = 0;
       shiftUsedAsModifier = true;
       uiForceRedraw();
       prevKeys = now;
       return;
     }
 
-    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
-    if (activeDir && !(now & BTN_SHIFT)) {
+    uint8_t activeDir = (now & BTN_SHIFT) ? 0 : pollDirectionalRepeat(pressed, now, ms, 65);
+    if (now & BTN_SHIFT) repeatDir = 0;
+    if (activeDir) {
       int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
       int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
       typePresetModalMove(dy, dx);
@@ -1234,7 +1278,13 @@ FLASHMEM void pollKeys() {
       clearTrackModalConfirm();
       editUsedAsModifier = true;
     } else if (pressed & BTN_OPT) {
-      closeClearTrackModal();
+      if (clearTrackModalConfirmCol() >= 0) {
+        cancelClearTrackModalConfirm();
+        uiShowToast("", 0);
+        uiForceRedraw();
+      } else {
+        closeClearTrackModal();
+      }
       optUsedAsModifier = true;
       lastOptTapMs = 0;
     }
@@ -1728,7 +1778,6 @@ static NavCursorSnapshot navSnapshot = {};
 
 FLASHMEM uint32_t inputCurrentRepeatIntervalMs() {
   if (isSamplerKeyModalOpen() || isInstSaveToModalOpen() ||
-      (isSysPresetsModalOpen() && isSysPresetDeleteConfirmOpen()) ||
       isUsbSavePromptModalOpen() || isClearTrackModalOpen()) {
     return 85u;
   }
@@ -1895,20 +1944,9 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   }
 
   if (isSysPresetsModalOpen()) {
-    if (isSysPresetDeleteConfirmOpen()) {
-      if (!effShift) {
-        int step = ((dirBit & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
-                   ((dirBit & (BTN_UP | BTN_LEFT)) ? 1 : 0);
-        if (step != 0) {
-          sysPresetDeleteConfirmMove(step);
-          uiForceRedraw();
-        }
-      }
-      return;
-    }
     if ((dirBit & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
       closeSysPresetsModal();
-      swallowModalKeys = true;
+      repeatDir = 0;
       shiftUsedAsModifier = true;
       uiForceRedraw();
       return;
@@ -1946,7 +1984,7 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   if (isTypePresetModalOpen()) {
     if ((dirBit & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
       closeTypePresetModal();
-      swallowModalKeys = true;
+      repeatDir = 0;
       shiftUsedAsModifier = true;
       uiForceRedraw();
       return;
@@ -2162,10 +2200,16 @@ FLASHMEM void inputTriggerMidiOptEdit() {
   }
 
   if (isSaveKeyboardOpen() || isSamplerKeyModalOpen() || isSamplerBrowserOpen() ||
-      isSf2BrowserOpen() || isInstBrowserOpen() || isInstSaveToModalOpen() || isSysPresetsModalOpen() ||
+      isSf2BrowserOpen() || isInstBrowserOpen() || isInstSaveToModalOpen() ||
       isUsbSavePromptModalOpen() || isTypePresetModalOpen() ||
       isClearTrackModalOpen() || isMidiClipBrowserOpen() || trackEditIsModalOpen() ||
       trackEditPhase() == TrackEditPhase::DuplReveal) {
+    return;
+  }
+
+  if (isSysPresetsModalOpen()) {
+    triggerSysPresetDelete();
+    uiForceRedraw();
     return;
   }
 
@@ -2243,16 +2287,8 @@ FLASHMEM void inputTriggerMidiEditTap() {
   }
 
   if (isSysPresetsModalOpen()) {
-    if (isSysPresetDeleteConfirmOpen()) {
-      bool wasSongMode = isSysPresetsSongMode();
-      if (sysPresetDeleteConfirmCommit()) {
-        uiShowToast(wasSongMode ? "INSTRUMENT DELETED" : "PRESET DELETED");
-      }
-      swallowModalKeys = true;
-      uiForceRedraw();
-    } else if (!shiftHeld) {
-      sysPresetsRequestDelete();
-      swallowModalKeys = true;
+    if (!shiftHeld) {
+      triggerSysPresetDelete();
       uiForceRedraw();
     }
     return;

@@ -60,7 +60,7 @@ PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
   "MIDI CLOCK SOURCE",
   "MIDI TRANSPORT IN",
   "MIDI THRU",
-  "SONG INSTRUMENTS",
+  "SONG INSTR PRESETS",
   "EXPORT MIDI TRACKS",
   "EXPORT MASTER OUT"
 };
@@ -844,7 +844,7 @@ FLASHMEM static void songSettingsOnShiftNavigate(uint8_t dir) {
   if (songInputFxActive) {
     if (dir & BTN_LEFT) {
       closeSongInputFx();
-      inputSwallowModalKeys();
+      inputClearRepeat();
     } else if (dir & BTN_RIGHT) {
       closeSongInputFx();
       setPage(Page::Main);
@@ -857,7 +857,7 @@ FLASHMEM static void songSettingsOnShiftNavigate(uint8_t dir) {
   if (songTunerActive) {
     if (dir & BTN_LEFT) {
       closeSongTuner();
-      inputSwallowModalKeys();
+      inputClearRepeat();
     } else if (dir & BTN_RIGHT) {
       closeSongTuner();
       setPage(Page::Main);
