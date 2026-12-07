@@ -1321,12 +1321,13 @@ int textWidth(const char *text) {
 
 extern uint16_t cellBuf[];
 
-FLASHMEM static void putText(int w, int bxPx, int byPx, const char *text, uint16_t ink) {
+FLASHMEM static void putText(int w, int h, int bxPx, int byPx, const char *text, uint16_t ink) {
+  constexpr int RENDER_ROWS = (FONT_SCALE == 1) ? FONT_ROWS : 6;
   for (const char *p = text; *p; p++) {
     const Glyph *g = glyphFor(*p);
     if (!g) continue;
     int gw = glyphWidth(*g);
-    for (int r = 0; r < FONT_ROWS; r++) {
+    for (int r = 0; r < RENDER_ROWS; r++) {
       GlyphRowBits rowBits = g->rows[r];
       if (!rowBits) continue;
       for (int c = 0; c < gw; c++)
@@ -1335,7 +1336,7 @@ FLASHMEM static void putText(int w, int bxPx, int byPx, const char *text, uint16
             for (int x = 0; x < FONT_SCALE; x++) {
               int px = bxPx + c * FONT_SCALE + x;
               int py = byPx + r * FONT_SCALE + y;
-              if (px >= 0 && px < w && py >= 0 && py < FONT_H) {
+              if (px >= 0 && px < w && py >= 0 && py < h) {
                 cellBuf[py * w + px] = ink;
               }
             }
@@ -1348,7 +1349,18 @@ FLASHMEM void drawText(int x, int y, const char *text, uint16_t ink, uint16_t bg
   int w = max(textWidth(text), width);
   if (w <= 0) return;
   if (w > SCREEN_W) w = SCREEN_W;
-  for (int i = 0; i < w * FONT_H; i++) cellBuf[i] = bg;
-  putText(w, 0, 0, text, ink);
-  board.tft().writeRect(x, y, w, FONT_H, cellBuf);
+  bool anyDesc = false;
+  if constexpr (FONT_SCALE > 1) {
+    for (const char *p = text; *p; p++) {
+      const Glyph *g = glyphFor(*p);
+      if (g && g->rows[FONT_ROWS] != 0) {
+        anyDesc = true;
+        break;
+      }
+    }
+  }
+  const int h = anyDesc ? ((FONT_ROWS + 1) * FONT_SCALE) : FONT_H;
+  for (int i = 0; i < w * h; i++) cellBuf[i] = bg;
+  putText(w, h, 0, 0, text, ink);
+  board.tft().writeRect(x, y, w, h, cellBuf);
 }

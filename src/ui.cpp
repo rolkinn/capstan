@@ -1749,9 +1749,11 @@ void Surface::drawBox(uint16_t fill, uint16_t border) {
 }
 
 void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor) {
+  constexpr int RENDER_ROWS = (FONT_SCALE == 1) ? FONT_ROWS : 6;
+  constexpr int RENDER_H    = RENDER_ROWS * FONT_SCALE;
   if (bgColor >= 0) {
     int tw = textWidth(text);
-    fillRect(x - 1, y - 1, tw + 2, FONT_H + 2, (uint16_t)bgColor);
+    fillRect(x - 1, y - 1, tw + 2, RENDER_H + 2, (uint16_t)bgColor);
   }
   int curX = x;
   for (const char *p = text; *p; p++) {
@@ -1759,8 +1761,11 @@ void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor
     if (!g) continue;
     const int gw = glyphWidth(*g);
     const int gwPx = gw * FONT_SCALE;
-    if (curX >= 0 && curX + gwPx <= w && y >= 0 && y + FONT_H <= h) {
-      for (int r = 0; r < FONT_ROWS; r++) {
+    const bool hasDesc = (RENDER_ROWS > FONT_ROWS) && (g->rows[FONT_ROWS] != 0);
+    const int glyphRows = hasDesc ? RENDER_ROWS : FONT_ROWS;
+    const int glyphH    = glyphRows * FONT_SCALE;
+    if (curX >= 0 && curX + gwPx <= w && y >= 0 && y + glyphH <= h) {
+      for (int r = 0; r < glyphRows; r++) {
         uint32_t bits = (uint32_t)g->rows[r];
         if (!bits) continue;
         if constexpr (FONT_SCALE == 1) {
@@ -1783,8 +1788,8 @@ void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor
           }
         }
       }
-    } else if (curX < w && curX + gwPx > 0 && y < h && y + FONT_H > 0) {
-      for (int r = 0; r < FONT_ROWS; r++) {
+    } else if (curX < w && curX + gwPx > 0 && y < h && y + glyphH > 0) {
+      for (int r = 0; r < glyphRows; r++) {
         uint32_t bits = (uint32_t)g->rows[r];
         while (bits) {
           int c = __builtin_ctz(bits);
