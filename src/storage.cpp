@@ -14,6 +14,7 @@
 #include "usb_drive.h"
 #include "track_edit.h"
 #include "tuner.h"
+#include "music_scale.h"
 #include <Arduino.h>
 #include <stddef.h>
 #include <string.h>
@@ -233,7 +234,7 @@ FLASHMEM void storageForget() {
     tracks[t].recordedFrames = 0;
     tracks[t].live = false;
     tracks[t].head = tracks[t].tail = 0;
-    memset(tracks[t].wavePeaks, 0, sizeof(tracks[t].wavePeaks));
+    tracks[t].clearWavePeaks();
     tracks[t].overviewVersion++;
   }
 }
@@ -381,7 +382,8 @@ struct DiskSongV3 {
   uint8_t masterEqMidFreqEnc; // 0 = default (1.00 kHz), 1..136 = idx 0..135 (250..4000 Hz)
   int8_t masterEqHighHalfDb;  // -48..+24 (-24.0..+12.0 dB, 0 = flat)
   uint8_t masterEqHighFreqEnc;// 0 = default (8.00 kHz), 1..221 = idx 0..220 (4000..20000 Hz)
-  uint8_t reservedHdr[2];     // Zeroed for future non-breaking fields
+  uint8_t musicRootEnc;       // 0 = default (C = 0), 1..12 = root 0..11
+  uint8_t musicScaleEnc;      // 0 = default (SCALE_MAJOR = 1), 1..15 = scale 0..14
   DiskAudioTrackV3 audio[NUM_AUDIO_TRACKS]; // 8 * 20 = 160 bytes
 };
 
@@ -540,7 +542,7 @@ FLASHMEM static bool loadSystemSettingsFromDisk() {
 
 FLASHMEM static void rebuildTrackOverviewFromFile(int t) {
   Track &tr = tracks[t];
-  memset(tr.wavePeaks, 0, sizeof(tr.wavePeaks));
+  tr.clearWavePeaks();
   if (!tr.file.isOpen() || tr.recordedFrames == 0) {
     tr.overviewVersion++;
     return;
@@ -992,6 +994,8 @@ FLASHMEM static void resetSongToDefaults() {
   ps.usbMonitor = MonitorMode::On;
   ps.midiTransportIn = MidiTransportIn::Auto;
   ps.lineInGainTenths = DEFAULT_LINE_IN_GAIN_TENTHS;
+  musicSetRoot(0, false);
+  musicSetScale(SCALE_MAJOR, false);
   setMasterEqParams(MasterEqParams{}, true);
   applySongSettings();
   resetMasterFxState();
@@ -1015,7 +1019,7 @@ FLASHMEM static void resetSongToDefaults() {
     tr.trigMode = TrigMode::Manual;
     tr.threshDb = ps.defaultThreshDb;
     tr.recordedFrames = 0;
-    memset(tr.wavePeaks, 0, sizeof(tr.wavePeaks));
+    tr.clearWavePeaks();
     tr.overviewVersion++;
     tr.fx = AudioTrackFxParams{};
     syncAudioTrackFxParams(t, tr.fx);
@@ -1394,6 +1398,8 @@ FLASHMEM bool saveSongAs(const char *newName) {
   sp.masterEqMidFreqEnc  = (uint8_t)(constrain((int)eq.midFreqIdx, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX) + 1);
   sp.masterEqHighHalfDb  = eq.highHalfDb;
   sp.masterEqHighFreqEnc = (uint8_t)(constrain((int)eq.highFreqIdx, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX) + 1);
+  sp.musicRootEnc        = (uint8_t)((musicRoot() % MUSIC_NUM_ROOTS) + 1);
+  sp.musicScaleEnc       = (uint8_t)((musicScale() % MUSIC_NUM_SCALES) + 1);
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     const Track &tr = tracks[t];
     DiskAudioTrackV3 &dst = sp.audio[t];
@@ -1564,6 +1570,14 @@ FLASHMEM bool loadSongByName(const char *name) {
                          ? MASTER_EQ_HIGH_FREQ_DEF_IDX
                          : (uint8_t)constrain((int)sp.masterEqHighFreqEnc - 1, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
     setMasterEqParams(eq, true);
+    int loadedRoot  = (sp.musicRootEnc == 0)
+                          ? 0
+                          : constrain((int)sp.musicRootEnc - 1, 0, (int)MUSIC_NUM_ROOTS - 1);
+    int loadedScale = (sp.musicScaleEnc == 0)
+                          ? (int)SCALE_MAJOR
+                          : constrain((int)sp.musicScaleEnc - 1, 0, (int)MUSIC_NUM_SCALES - 1);
+    musicSetRoot(loadedRoot, false);
+    musicSetScale(loadedScale, false);
   }
 
   ps.bpm = constrain(ps.bpm, MIN_BPM, MAX_BPM);
@@ -1823,7 +1837,7 @@ FLASHMEM void clearAudioTrack(int t) {
     }
     syncSdCard();
   }
-  memset(tr.wavePeaks, 0, sizeof(tr.wavePeaks));
+  tr.clearWavePeaks();
   tr.overviewVersion++;
   songDirty = true;
 }
@@ -1840,6 +1854,9 @@ FLASHMEM void storageRemoveClipboardFiles() {
   }
   if (SD.sdfs.exists(MIDI_CLIP_PATH)) {
     SD.sdfs.remove(MIDI_CLIP_PATH);
+  }
+  if (SD.sdfs.exists(MIDI_GEN_UNDO_FILE_PATH)) {
+    SD.sdfs.remove(MIDI_GEN_UNDO_FILE_PATH);
   }
 }
 
@@ -2986,7 +3003,7 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
 
   float threshLin = 0.0316f;
   if (recTrk >= 0) {
-    threshLin = powf(10.0f, (float)tracks[recTrk].threshDb / 20.0f);
+    threshLin = expf((float)tracks[recTrk].threshDb * 0.115129255f);
   }
 
   uint32_t safeSpb = max(1u, spbForBpm(bpm));
@@ -3413,7 +3430,7 @@ FLASHMEM bool storageStartSamplerKeyRecord(int instIdx, int keyIdx, SamplerRecMo
   }
   smpRecFile.sync();
 
-  float threshLin = powf(10.0f, (float)songSettings().defaultThreshDb / 20.0f);
+  float threshLin = expf((float)songSettings().defaultThreshDb * 0.115129255f);
   smpRecThreshAmp = (int16_t)constrain((int32_t)(threshLin * 32768.0f + 0.5f), 1, 32767);
   smpRecInst = instIdx;
   smpRecKey = keyIdx;

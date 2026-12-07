@@ -3,6 +3,7 @@
 #include "pages.h"
 #include "storage.h"
 #include "midi_in.h"
+#include "midi_perf.h"
 
 #if defined(USB_SERIAL_MSC)
 #include "usb_dev.h"
@@ -120,6 +121,7 @@ static uint32_t usbShownStats = 0;
 #endif
 
 FLASHMEM bool usbDriveMode() {
+  midiPerfStopAll();
   if (recording.mode != Recording::Idle && transport.mode != TransportMode::Stopped) {
     storageStopTransport();
   }

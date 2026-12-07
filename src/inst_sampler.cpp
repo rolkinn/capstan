@@ -50,7 +50,7 @@ PROGMEM static const FmPatch SAMPLER_DEFAULT_PATCH = {
 // (0xFF = "/Capstan/SAMPLES", 0..NUM_SAMPLER_DIRS-1 = custom directory path in samplerDirs[])
 static char samplerDirs[NUM_SAMPLER_DIRS][SAMPLER_DIR_MAX];
 static uint8_t samplerKeyDirIdx[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS];
-DMAMEM static char samplerKeyFile[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS][SAMPLER_FILE_MAX];
+static char samplerKeyFile[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS][SAMPLER_FILE_MAX];
 static uint64_t samplerPopulatedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerFailedMask[NUM_INSTRUMENTS] = {};
 
@@ -740,7 +740,7 @@ FLASHMEM static int pickOldestStreamSlot() {
   return chosen;
 }
 
-FLASHMEM static bool prepareSamplerStreamSlow(int instIdx, int keyIdx, uint32_t &outStreamIdx, uint32_t &outStreamGen) {
+FLASHMEM __attribute__((noinline)) static bool prepareSamplerStreamSlow(int instIdx, int keyIdx, uint32_t &outStreamIdx, uint32_t &outStreamGen) {
   reapOrphanedActiveStreams();
   int chosen = -1;
   // 1. Prefer an idle stream slot that already has this exact (instIdx, keyIdx) cached
@@ -990,7 +990,7 @@ FLASHMEM bool samplerOpenSf2Stream(const SharedSf2StreamReq &req, uint32_t &outS
   return true;
 }
 
-FLASHMEM bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, uint32_t &outStreamGen, bool allowSdIo) {
+bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, uint32_t &outStreamGen, bool allowSdIo) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
   int keyIdx = (int)note - (int)SAMPLER_BASE_NOTE;
   if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return false;

@@ -99,11 +99,25 @@ static inline void fillStripRect(uint16_t *buf, int bufW, int stripY0, int strip
   }
 }
 
+FLASHMEM static float splashSinf(float x) {
+  float t = x * 0.15915494309f; // 1 / (2 * pi)
+  t -= floorf(t + 0.5f);
+  if (t > 0.25f) t = 0.5f - t;
+  else if (t < -0.25f) t = -0.5f - t;
+  float u = t * 6.28318530718f;
+  float u2 = u * u;
+  return u * (1.0f + u2 * (-0.1666666664f + u2 * (0.0083333315f + u2 * (-0.0001984090f + 0.0000027526f * u2))));
+}
+
+FLASHMEM static inline float splashCosf(float x) {
+  return splashSinf(x + 1.57079632679f);
+}
+
 // OKLCH (lightness, chroma, hue in degrees) to RGB565
 FLASHMEM static uint16_t oklch565(float L, float C, float hDeg) {
   float h = hDeg * (float)M_PI / 180.0f, r = 0.0f, g = 0.0f, b = 0.0f;
   for (int i = 0; i < 12; i++, C *= 0.9f) {
-    float a = C * cosf(h), bb = C * sinf(h);
+    float a = C * splashCosf(h), bb = C * splashSinf(h);
     float l = L + 0.3963377774f * a + 0.2158037573f * bb;
     float m = L - 0.1055613458f * a - 0.0638541728f * bb;
     float s = L - 0.0894841775f * a - 1.2914855480f * bb;
@@ -115,9 +129,21 @@ FLASHMEM static uint16_t oklch565(float L, float C, float hDeg) {
     b = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
     if (r >= -0.001f && r <= 1.001f && g >= -0.001f && g <= 1.001f && b >= -0.001f && b <= 1.001f) break;
   }
-  auto gamma = [](float c) {
+  auto gamma = [](float c) FLASHMEM -> uint8_t {
     c = constrain(c, 0.0f, 1.0f);
-    return (uint8_t)lroundf(255.0f * (c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f));
+    float s;
+    if (c <= 0.0031308f) {
+      s = 12.92f * c;
+    } else {
+      // Exact c^(1/2.4) = (c^(5/4))^(1/3) via 4 Newton cube-root steps
+      float rt = sqrtf(c);
+      float u = sqrtf(rt);
+      float v = c * u;
+      float y = sqrtf(u * rt);
+      for (int k = 0; k < 4; k++) y = (2.0f * y + v / (y * y)) * (1.0f / 3.0f);
+      s = 1.055f * y - 0.055f;
+    }
+    return (uint8_t)constrain((int)(255.0f * s + 0.5f), 0, 255);
   };
   return rgb565(gamma(r), gamma(g), gamma(b));
 }
@@ -357,8 +383,8 @@ FLASHMEM void drawTapeDeckGraphic(int x, int y, int w, int h, uint32_t ms, uint1
   float ux[3], uy[3];
   for (int k = 0; k < 3; k++) {
     float a = baseAngle + (float)k * ((float)M_PI / 3.0f);
-    ux[k] = cosf(a);
-    uy[k] = sinf(a);
+    ux[k] = splashCosf(a);
+    uy[k] = splashSinf(a);
   }
 
   // Precompute 64-entry neon core + phosphor halo LUT for distance d in [0, MAX_D]
@@ -523,7 +549,7 @@ FLASHMEM static void renderBottomPrompt(uint32_t ms, uint8_t fadeWeight, uint16_
       int pw = textCols(prompt) * FONT_SCALE;
       int px = max(0, (BOTTOM_W - pw) / 2);
       // Smooth breathing brightness pulse while waiting for a button press
-      float pulse = 0.65f + 0.35f * sinf((float)ms * 0.005f);
+      float pulse = 0.65f + 0.35f * splashSinf((float)ms * 0.005f);
       uint8_t w = (uint8_t)constrain((int)(pulse * 255.0f), 110, 255);
       uint16_t promptCol = fade(blend565(INK, DIM, w));
       putScaledTextInStrip(strip, BOTTOM_W, y0, sh, px, SY(8), prompt, FONT_SCALE, promptCol);
@@ -579,6 +605,16 @@ FLASHMEM void splashTick() {
   renderBottomPrompt(ms, fadeWeight, logoCol);
 }
 
+FLASHMEM static bool containsSubstr(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return false;
+  for (int i = 0; hay[i] != '\0'; i++) {
+    int j = 0;
+    while (needle[j] != '\0' && hay[i + j] == needle[j]) j++;
+    if (needle[j] == '\0') return true;
+  }
+  return false;
+}
+
 FLASHMEM void splashProgress(const char *msg) {
   if (!msg || !msg[0]) {
     readyForButton = true;
@@ -586,9 +622,9 @@ FLASHMEM void splashProgress(const char *msg) {
   } else {
     customStageSet = true;
     snprintf(bootStageMsg, sizeof(bootStageMsg), "%s", msg);
-    if (strstr(msg, "Mount") != nullptr || strstr(msg, "SD") != nullptr) {
+    if (containsSubstr(msg, "Mount") || containsSubstr(msg, "SD")) {
       bootStagePct = max(bootStagePct, 75);
-    } else if (strstr(msg, "Load") != nullptr || strstr(msg, "song") != nullptr) {
+    } else if (containsSubstr(msg, "Load") || containsSubstr(msg, "song")) {
       bootStagePct = max(bootStagePct, 90);
     } else {
       bootStagePct = min(95, max(bootStagePct + 10, 70));

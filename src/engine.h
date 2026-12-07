@@ -98,19 +98,23 @@ struct Track {
   float mixLL = 1.0f, mixLR = 0.0f, mixRL = 0.0f, mixRR = 1.0f;
   volatile float peakL = 0.0f, peakR = 0.0f;
 
-  // Waveform peak bins across the track's recorded length (or song length)
-  uint8_t wavePeaks[WAVE_PEAK_BYTES] = {};
+  // Waveform peak bins across the track's recorded length (or song length), backed by DMAMEM pool
+  uint8_t *wavePeaks = nullptr;
   uint8_t overviewVersion = 0;
 
+  inline void clearWavePeaks() {
+    if (wavePeaks) __builtin_memset(wavePeaks, 0, WAVE_PEAK_BYTES);
+  }
+
   inline uint8_t getWavePeak(int bin) const {
-    if (bin < 0 || bin >= WAVE_PEAK_BINS) return 0;
+    if (!wavePeaks || bin < 0 || bin >= WAVE_PEAK_BINS) return 0;
     uint8_t byteVal = wavePeaks[bin >> 1];
     uint8_t nib = (bin & 1) ? (byteVal >> 4) : (byteVal & 0x0F);
     return (uint8_t)(nib * 17);
   }
 
   inline void setWavePeak(int bin, uint8_t val255) {
-    if (bin < 0 || bin >= WAVE_PEAK_BINS) return;
+    if (!wavePeaks || bin < 0 || bin >= WAVE_PEAK_BINS) return;
     uint8_t nib = (uint8_t)((val255 + 8) / 17);
     if (nib > 15) nib = 15;
     uint8_t &b = wavePeaks[bin >> 1];

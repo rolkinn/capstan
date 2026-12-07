@@ -31,17 +31,17 @@ PROGMEM static const uint8_t INIT[] = {
 // MADCTL orientation values for rotations 0..3 (MX=0x40, MY=0x80, MV=0x20, BGR=0x08).
 PROGMEM static const uint8_t MADCTL[4] = {0x48, 0x28, 0x88, 0xE8};
 
-FLASHMEM void ILI9341Spi::start() {
+void ILI9341Spi::start() {
   _spi.beginTransaction(SPISettings(_hz, MSBFIRST, SPI_MODE0));
   if (_cs != _dc) digitalWriteFast(_cs, LOW);
 }
 
-FLASHMEM void ILI9341Spi::stop() {
+void ILI9341Spi::stop() {
   if (_cs != _dc) digitalWriteFast(_cs, HIGH);
   _spi.endTransaction();
 }
 
-FLASHMEM void ILI9341Spi::cmd(uint8_t c) {
+void ILI9341Spi::cmd(uint8_t c) {
   digitalWriteFast(_dc, LOW);
   _spi.transfer(c);
   digitalWriteFast(_dc, HIGH);
@@ -102,7 +102,7 @@ FLASHMEM void ILI9341Spi::setRotation(uint8_t r) {
 
 FLASHMEM void ILI9341Spi::invertDisplay(bool on) { sendCmd(on ? 0x21 : 0x20, nullptr, 0); }
 
-FLASHMEM bool ILI9341Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, int16_t &dx, int16_t &dy) const {
+bool ILI9341Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, int16_t &dx, int16_t &dy) const {
   int16_t x0 = max(x, _cx), y0 = max(y, _cy);
   int16_t x1 = min((int)x + w, (int)_cx + _cw), y1 = min((int)y + h, (int)_cy + _ch);
   if (x1 <= x0 || y1 <= y0) return false;
@@ -111,7 +111,7 @@ FLASHMEM bool ILI9341Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, i
   return true;
 }
 
-FLASHMEM void ILI9341Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+void ILI9341Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
   uint8_t p[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1};
   cmd(0x2A); data(c, 4);
@@ -119,12 +119,12 @@ FLASHMEM void ILI9341Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
   cmd(0x2C);
 }
 
-FLASHMEM static inline void waitLpspi4Idle() {
+static inline void waitLpspi4Idle() {
   while ((IMXRT_LPSPI4_S.FSR & 0x1Fu) != 0u) {}
   while (IMXRT_LPSPI4_S.SR & LPSPI_SR_MBF) {}
 }
 
-FLASHMEM static inline uint32_t enter16BitTxOnlyMode() {
+static inline uint32_t enter16BitTxOnlyMode() {
   waitLpspi4Idle();
   const uint32_t origTcr = IMXRT_LPSPI4_S.TCR;
   IMXRT_LPSPI4_S.TCR = (origTcr & ~(LPSPI_TCR_FRAMESZ(0xFFF) | LPSPI_TCR_RXMSK))
@@ -132,7 +132,7 @@ FLASHMEM static inline uint32_t enter16BitTxOnlyMode() {
   return origTcr;
 }
 
-FLASHMEM static inline void exit16BitTxOnlyMode(uint32_t origTcr) {
+static inline void exit16BitTxOnlyMode(uint32_t origTcr) {
   waitLpspi4Idle();
   IMXRT_LPSPI4_S.TCR = origTcr;
   waitLpspi4Idle();
@@ -141,7 +141,7 @@ FLASHMEM static inline void exit16BitTxOnlyMode(uint32_t origTcr) {
   }
 }
 
-FLASHMEM void ILI9341Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+void ILI9341Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
   int16_t dx, dy;
   if (!clip(x, y, w, h, dx, dy)) return;
   start();
@@ -156,7 +156,7 @@ FLASHMEM void ILI9341Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, u
   stop();
 }
 
-FLASHMEM void ILI9341Spi::writeRect(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t *px) {
+void ILI9341Spi::writeRect(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t *px) {
   const int16_t stride = w;
   int16_t dx, dy;
   if (!clip(x, y, w, h, dx, dy)) return;

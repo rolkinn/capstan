@@ -573,7 +573,7 @@ FLASHMEM bool tunerMatchRefToCurrentPitch(uint16_t &outTenths) {
   }
   // Compute exact A4 Hz that places smoothHz at 0.0 cents for lockedMidiNote:
   // smoothHz = newA4 * 2^((lockedMidiNote - 69) / 12)  =>  newA4 = smoothHz * 2^((69 - lockedMidiNote) / 12)
-  float matchedA4 = smoothHz * powf(2.0f, (float)(69 - (int)lockedMidiNote) / 12.0f);
+  float matchedA4 = smoothHz * expf((float)(69 - (int)lockedMidiNote) * (0.693147181f / 12.0f));
   int tenths = (int)lroundf(matchedA4 * 10.0f);
   outTenths = (uint16_t)constrain(tenths, (int)MIN_TUNER_REF_TENTHS, (int)MAX_TUNER_REF_TENTHS);
   return true;

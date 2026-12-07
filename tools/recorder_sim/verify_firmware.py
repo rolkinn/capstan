@@ -1272,7 +1272,7 @@ def verify_elf_symbols(selected_targets: list[str], explicit_targets: bool):
         )
         check(
             ram2_event_pool_addr is not None and 0x20200000 <= ram2_event_pool_addr < 0x20280000,
-            f"[{label}] looper::eventPool (128 KB MIDI events) is in RAM2 DMAMEM (0x{ram2_event_pool_addr or 0:08X})",
+            f"[{label}] looper::eventPool (152 KB MIDI events) is in RAM2 DMAMEM (0x{ram2_event_pool_addr or 0:08X})",
         )
         check(
             ram2_sin_lut_addr is not None and 0x20200000 <= ram2_sin_lut_addr < 0x20280000,
@@ -1311,18 +1311,18 @@ def verify_elf_symbols(selected_targets: list[str], explicit_targets: bool):
             f"[{label}] Cold USB EP0 handlers (endpoint0_setup=0x{ep0_setup_addr or 0:08X}, endpoint0_complete=0x{ep0_complete_addr or 0:08X}) reside in FLASHMEM (not inlined into ITCM usb_isr)",
         )
         check(
-            etext_addr is not None and etext_addr <= 131072,
-            f"[{label}] ITCM code end (_etext=0x{etext_addr or 0:08X}, {etext_addr or 0} B) stays within 4 banks (<= 131,072 B, {131072 - (etext_addr or 0)} B free in bank 4)",
+            etext_addr is not None and etext_addr <= 163840,
+            f"[{label}] ITCM code end (_etext=0x{etext_addr or 0:08X}, {etext_addr or 0} B) stays within 5 banks (<= 163,840 B, {163840 - (etext_addr or 0)} B free in bank 5)",
         )
         dtcm_free = (estack_addr - ebss_addr) if (estack_addr is not None and ebss_addr is not None) else -1
         check(
-            ebss_addr is not None and estack_addr is not None and dtcm_free >= 64000,
-            f"[{label}] DTCM free stack margin is >= 64,000 B ({dtcm_free} B free: _ebss=0x{ebss_addr or 0:08X}, _estack=0x{estack_addr or 0:08X})",
+            ebss_addr is not None and estack_addr is not None and dtcm_free >= 58000,
+            f"[{label}] DTCM free stack margin is >= 58,000 B ({dtcm_free} B free: _ebss=0x{ebss_addr or 0:08X}, _estack=0x{estack_addr or 0:08X})",
         )
         ram2_free = (heap_end_addr - heap_start_addr) if (heap_end_addr is not None and heap_start_addr is not None) else -1
         check(
-            heap_start_addr is not None and heap_end_addr is not None and ram2_free >= 32000,
-            f"[{label}] RAM2 (DMAMEM) free margin is >= 32,000 B ({ram2_free} B free)",
+            heap_start_addr is not None and heap_end_addr is not None and ram2_free >= 6500,
+            f"[{label}] RAM2 (DMAMEM) free margin is >= 6,500 B ({ram2_free} B free)",
         )
 
     if not found_any:

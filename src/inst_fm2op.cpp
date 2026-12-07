@@ -136,7 +136,8 @@ static inline uint32_t cyclesToPhase32(float cycles) {
 }
 
 static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
-                             int32_t *outL, int32_t *outR, int numFrames) {
+                             int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
+  const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
   float aRatio = fmSynthRatioFloat(p.op[0].ratioX100) * rt.pitchBendRatio;
   float bRatio = fmSynthRatioFloat(p.op[1].ratioX100) * rt.pitchBendRatio;
   uint32_t aStep = (uint32_t)((float)v.baseStep * aRatio);
@@ -173,7 +174,7 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
     // 1. Advance shared General FLT and AMP envelopes
-    if (!instAdvanceVoiceEnvelopes(v)) {
+    if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
       break;
     }
 
@@ -216,7 +217,7 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
       rawOut = (algo == (uint8_t)FmAlgo::Fm) ? opARaw : ((opALvl * opARaw + opBLvl * opBRaw) * invSum);
     }
 
-    float sample = instApplyVoiceFilterAndAmp(v, rawOut, voiceGain);
+    float sample = instApplyVoiceFilterAndAmpWithRates(v, er, rawOut, voiceGain);
     int32_t sInt = (int32_t)sample;
     outL[i] += sInt;
     outR[i] += sInt;

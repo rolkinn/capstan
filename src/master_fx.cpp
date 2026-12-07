@@ -44,9 +44,16 @@ static inline float fastSqrtPos(float x) {
 
 // Smooth, strictly monotonic C^inf algebraic saturator on (-inf, +inf):
 // matches unity slope at 0 and approaches +/-1 asymptotically with zero flat-topping
-// (no dead-zone derivative wall on loud polyphonic chords).
+// (fast IEEE-754 + Newton-Raphson rsqrt avoids 28-cycle non-pipelined vsqrt+vdiv stalls).
 static inline float softTanhRational(float u) {
-  return u / fastSqrtPos(1.0f + u * u);
+  float x = 1.0f + u * u;
+  uint32_t i;
+  memcpy(&i, &x, sizeof(i));
+  i = 0x5f375a86u - (i >> 1);
+  float y;
+  memcpy(&y, &i, sizeof(y));
+  y = y * (1.5f - 0.5f * x * y * y);
+  return u * y;
 }
 
 // Rational C1-continuous soft-knee safety ceiling (exact unity below `knee`, asymptotic to `ceiling`)
@@ -92,7 +99,7 @@ __attribute__((noinline)) float LookaheadMonitorLimiter::stepGain(float pk) {
   while (dqHead != dqTail && (uint16_t)(t - dqIdx[dqHead & DQ_MASK]) >= MIN_WIN) {
     dqHead++;
   }
-  if (req < 1.0f || dqHead != dqTail) {
+  if (req < 1.0f) {
     while (dqHead != dqTail && dqVal[(dqTail - 1u) & DQ_MASK] >= req) {
       dqTail--;
     }
@@ -205,12 +212,21 @@ __attribute__((noinline)) static float softLimitQ14Slow(float x) {
 }
 
 static inline float softLimitQ14(float x) {
-  return (fabsf(x) <= 1.40f) ? x : softLimitQ14Slow(x);
+  return __builtin_expect(fabsf(x) <= 1.40f, 1) ? x : softLimitQ14Slow(x);
 }
 
 static inline int16_t floatToQ14(float x) {
+  float scaled = x * 16384.0f;
+#if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+  int32_t q;
+  __asm__("vcvtr.s32.f32 %0, %0" : "+t"(scaled));
+  __asm__("vmov %0, %1" : "=r"(q) : "t"(scaled));
+  __asm__("ssat %0, #16, %0" : "+r"(q));
+  return (int16_t)q;
+#else
   float c = constrain(x, -1.9999f, 1.9999f) * 16384.0f;
   return (int16_t)((c >= 0.0f) ? (c + 0.5f) : (c - 0.5f));
+#endif
 }
 
 static inline float readDelayTapQ14(const int16_t *buf, int bufLen, int writeIdx, float delaySamples) {
@@ -308,40 +324,124 @@ FLASHMEM static void configureChorusUnit(ChorusState &u, uint8_t pct, bool clear
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static void stepChorusTank(ChorusState &u, float inL, float inR, float &wetL, float &wetR) {
-  u.lfoPhase += u.lfoInc;
-  if (u.lfoPhase >= 1.0f) u.lfoPhase -= 1.0f;
-  u.curWetMix += 0.002f * (u.wetMix - u.curWetMix);
-  u.curModDepth += 0.002f * (u.modDepthSamples - u.curModDepth);
-
-  // Quadrature stereo modulation (90-degree phase offset between Left and Right)
+__attribute__((noinline)) static void processChorusBlock(ChorusState &u, float *bufL, float *bufR, int n,
+                                                         float mMixCap, const uint32_t *instAuxPacked,
+                                                         float instAuxScale, bool pureWetOnly) {
+  if (n <= 0) return;
+  int16_t *__restrict__ bL = u.bufL;
+  int16_t *__restrict__ bR = u.bufR;
+  int wIdx = u.writeIdx;
+  float lfoPhase = u.lfoPhase;
+  float lpL = u.lpStateL;
+  float lpR = u.lpStateR;
+  float curWetMix = u.curWetMix;
+  float curModDepth = u.curModDepth;
+  const float tgtWetMix = u.wetMix;
+  const float tgtModDepth = u.modDepthSamples;
   const float baseDel = u.baseDelaySamples;
-  const float modExc = u.curModDepth;
-  float dL = baseDel + modExc * fastSin01(u.lfoPhase);
-  float dR = baseDel + modExc * fastSin01(u.lfoPhase + 0.25f);
+  const float lfoInc = u.lfoInc;
 
-  float tapL = readDelayTapQ14(u.bufL, CHORUS_BUF_LEN, u.writeIdx, dL);
-  float tapR = readDelayTapQ14(u.bufR, CHORUS_BUF_LEN, u.writeIdx, dR);
+  float mBoostL = 0.0f, mBoostR = 0.0f;
+  if (!pureWetOnly) {
+    mBoostL = masterChorAuxBoostL;
+    mBoostR = masterChorAuxBoostR;
+    masterChorAuxBoostL = 0.0f;
+    masterChorAuxBoostR = 0.0f;
+  }
 
-  u.bufL[u.writeIdx] = floatToQ14(softLimitQ14(inL));
-  u.bufR[u.writeIdx] = floatToQ14(softLimitQ14(inR));
-  if (--u.writeIdx < 0) u.writeIdx = CHORUS_BUF_LEN - 1;
+  float sL0 = (n > 1) ? fastSin01(lfoPhase) : 0.0f;
+  float sR0 = (n > 1) ? fastSin01(lfoPhase + 0.25f) : 0.0f;
 
-  // Gentle warm smoothing (~10 kHz 1-pole LPF) on wet chorus tap
-  u.lpStateL += 0.76f * (tapL - u.lpStateL);
-  u.lpStateR += 0.76f * (tapR - u.lpStateR);
+  for (int base = 0; base < n; base += 8) {
+    const int chunk = min(8, n - base);
+    float nextPhase = lfoPhase + lfoInc * (float)chunk;
+    if (nextPhase >= 1.0f) nextPhase -= 1.0f;
+    const float sL1 = fastSin01(nextPhase);
+    const float sR1 = fastSin01(nextPhase + 0.25f);
+    float sLStep, sRStep;
+    if (chunk == 1) {
+      sL0 = 0.0f;
+      sR0 = 0.0f;
+      sLStep = sL1;
+      sRStep = sR1;
+    } else {
+      const float invChunk = (chunk == 8) ? 0.125f : (1.0f / (float)chunk);
+      sLStep = (sL1 - sL0) * invChunk;
+      sRStep = (sR1 - sR0) * invChunk;
+    }
 
-  const float wetG = 0.85f * u.curWetMix;
-  wetL = wetG * u.lpStateL;
-  wetR = wetG * u.lpStateR;
+    float masterScale = 1.0f;
+    if (!pureWetOnly && mMixCap < curWetMix && curWetMix > 1e-5f) {
+      masterScale = mMixCap / curWetMix;
+    }
+
+    for (int k = 0; k < chunk; k++) {
+      const int i = base + k;
+      sL0 += sLStep;
+      sR0 += sRStep;
+      curWetMix += 0.002f * (tgtWetMix - curWetMix);
+      curModDepth += 0.002f * (tgtModDepth - curModDepth);
+
+      const float dL = baseDel + curModDepth * sL0;
+      const float dR = baseDel + curModDepth * sR0;
+      const float tapL = readDelayTapQ14(bL, CHORUS_BUF_LEN, wIdx, dL);
+      const float tapR = readDelayTapQ14(bR, CHORUS_BUF_LEN, wIdx, dR);
+
+      const float xL = bufL[i];
+      const float xR = bufR[i];
+      float inL = xL;
+      float inR = xR;
+      if (!pureWetOnly) {
+        inL = masterScale * xL + mBoostL;
+        inR = masterScale * xR + mBoostR;
+        mBoostL = 0.0f;
+        mBoostR = 0.0f;
+        if (instAuxPacked) {
+          const uint32_t pk = instAuxPacked[i];
+          if (pk != 0u) {
+            inL += (float)(int16_t)(pk & 0xFFFFu) * instAuxScale;
+            inR += (float)(int16_t)(pk >> 16) * instAuxScale;
+          }
+        }
+      }
+
+      bL[wIdx] = floatToQ14(softLimitQ14(inL));
+      bR[wIdx] = floatToQ14(softLimitQ14(inR));
+      if (--wIdx < 0) wIdx = CHORUS_BUF_LEN - 1;
+
+      lpL += 0.76f * (tapL - lpL);
+      lpR += 0.76f * (tapR - lpR);
+
+      const float wetG = 0.85f * curWetMix;
+      const float wetL = wetG * lpL;
+      const float wetR = wetG * lpR;
+      if (pureWetOnly) {
+        bufL[i] = wetL;
+        bufR[i] = wetR;
+      } else {
+        const float applied = (mMixCap < curWetMix) ? mMixCap : curWetMix;
+        const float dryG = 1.0f - 0.25f * applied;
+        bufL[i] = dryG * xL + wetL;
+        bufR[i] = dryG * xR + wetR;
+      }
+    }
+    sL0 = sL1;
+    sR0 = sR1;
+    lfoPhase = nextPhase;
+  }
+
+  u.writeIdx = wIdx;
+  u.lfoPhase = lfoPhase;
+  u.lpStateL = lpL;
+  u.lpStateR = lpR;
+  u.curWetMix = curWetMix;
+  u.curModDepth = curModDepth;
 }
 
-static inline void processChorusUnit(ChorusState &u, float &xL, float &xR) {
-  float wetL = 0.0f, wetR = 0.0f;
-  stepChorusTank(u, xL + masterChorAuxBoostL, xR + masterChorAuxBoostR, wetL, wetR);
-  const float dryG = 1.0f - 0.25f * u.curWetMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+static inline void stepChorusTank(ChorusState &u, float inL, float inR, float &wetL, float &wetR) {
+  wetL = inL;
+  wetR = inR;
+  processChorusBlock(u, &wetL, &wetR, 1, 2.0f, nullptr, 0.0f, true);
 }
 
 static bool isChorusEnabled() {
@@ -352,32 +452,23 @@ FLASHMEM static void resetChorusState() {
   resetChorusUnit(chor);
 }
 
+FLASHMEM static void refreshPureInstAuxCache();
+
 FLASHMEM void setMasterChorus(uint8_t pct) {
   masterChorPct = (uint8_t)constrain((int)pct, 0, 100);
   uint8_t eff = max(max(masterChorPct, instChorPct), max(trackChorPct, inChorPct));
   if (eff != chor.curPct || eff == 0) {
     configureChorusUnit(chor, eff);
   }
+  refreshPureInstAuxCache();
 }
 
-__attribute__((noinline)) static void processChorusSample(float &xL, float &xR) {
-  processChorusUnit(chor, xL, xR);
+static inline void processChorusSample(float &xL, float &xR) {
+  processChorusBlock(chor, &xL, &xR, 1, 2.0f, nullptr, 0.0f, false);
 }
 
 __attribute__((noinline)) static void processMasterChorusSample(float &xL, float &xR) {
-  const float mMix = (float)masterChorPct * 0.01f;
-  const float tankMix = chor.curWetMix;
-  const float masterScale = (tankMix > 1e-5f) ? min(1.0f, mMix / tankMix) : 1.0f;
-  const float feedL = masterScale * xL + masterChorAuxBoostL;
-  const float feedR = masterScale * xR + masterChorAuxBoostR;
-  masterChorAuxBoostL = 0.0f;
-  masterChorAuxBoostR = 0.0f;
-  float wetL = 0.0f, wetR = 0.0f;
-  stepChorusTank(chor, feedL, feedR, wetL, wetR);
-  const float appliedMix = min(mMix, tankMix);
-  const float dryG = 1.0f - 0.25f * appliedMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+  processChorusBlock(chor, &xL, &xR, 1, (float)masterChorPct * 0.01f, nullptr, 0.0f, false);
 }
 
 // ============================================================================
@@ -518,58 +609,146 @@ FLASHMEM static void configureDelayUnit(DelayState &u, uint8_t pct, bool clearBu
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static void stepDelayTank(DelayState &u, float srcL, float srcR, float &wetL, float &wetR) {
-  // Slow tape capstan wow (~0.75 Hz) with slight stereo phase offset
-  u.wowPhase += (0.75f / (float)SAMPLE_RATE_HZ);
-  if (u.wowPhase >= 1.0f) u.wowPhase -= 1.0f;
-  u.curWetMix += 0.002f * (u.wetMix - u.curWetMix);
-  u.curWowExc += 0.002f * (u.wowExcursion - u.curWowExc);
-  const float wowExc = u.curWowExc;
-  float dL = u.baseL + wowExc * fastSin01(u.wowPhase);
-  float dR = u.baseR + wowExc * fastSin01(u.wowPhase + 0.2f);
-
-  float rawTapL = readDelayTapQ14(u.bufL, u.bufLen, u.writeIdx, dL);
-  float rawTapR = readDelayTapQ14(u.bufR, u.bufLen, u.writeIdx, dR);
-
-  // Warm analog/tape filtering + subtle saturation in the delay path
+__attribute__((noinline)) static void processDelayBlock(DelayState &u, float *bufL, float *bufR, int n,
+                                                        float mMixCap, const uint32_t *instAuxPacked,
+                                                        float instAuxScale, bool pureWetOnly) {
+  if (n <= 0) return;
+  int16_t *__restrict__ bL = u.bufL;
+  int16_t *__restrict__ bR = u.bufR;
+  const int bufLen = u.bufLen;
+  const float baseL = u.baseL;
+  const float baseR = u.baseR;
+  int wIdx = u.writeIdx;
+  float wowPhase = u.wowPhase;
+  float lpStateL = u.lpStateL, lpStateR = u.lpStateR;
+  float hpStateL = u.hpStateL, hpStateR = u.hpStateR;
+  float curWetMix = u.curWetMix;
+  float curWowExc = u.curWowExc;
+  const float tgtWetMix = u.wetMix;
+  const float tgtWowExc = u.wowExcursion;
+  const float fb = u.fbGain;
   const float aHp = u.hpAlpha;
   const float aLp = u.lpAlpha;
   const float drive = u.satDrive;
   const float invDrive = u.satInvDrive;
   const float asym = u.satAsym;
+  constexpr float WOW_INC = 0.75f / (float)SAMPLE_RATE_HZ;
 
-  float hpL = rawTapL - u.hpStateL;
-  u.hpStateL += aHp * hpL;
-  u.lpStateL += aLp * (hpL - u.lpStateL);
-  float tapL = warmDelaySaturate(u.lpStateL, drive, invDrive, asym);
+  float mBoostL = 0.0f, mBoostR = 0.0f;
+  if (!pureWetOnly) {
+    mBoostL = masterDlyAuxBoostL;
+    mBoostR = masterDlyAuxBoostR;
+    masterDlyAuxBoostL = 0.0f;
+    masterDlyAuxBoostR = 0.0f;
+  }
 
-  float hpR = rawTapR - u.hpStateR;
-  u.hpStateR += aHp * hpR;
-  u.lpStateR += aLp * (hpR - u.lpStateR);
-  float tapR = warmDelaySaturate(u.lpStateR, drive, invDrive, asym);
+  float sL0 = (n > 1) ? fastSin01(wowPhase) : 0.0f;
+  float sR0 = (n > 1) ? fastSin01(wowPhase + 0.2f) : 0.0f;
 
-  // Slight stereo panning & cross-feed on the feedbacks
-  const float fb = u.fbGain;
-  float inL = 0.96f * srcL + 0.04f * srcR;
-  float inR = 0.96f * srcR + 0.04f * srcL;
-  float fbL = fb * (0.86f * tapL + 0.16f * tapR);
-  float fbR = fb * (0.82f * tapR + 0.14f * tapL);
+  for (int base = 0; base < n; base += 8) {
+    const int chunk = min(8, n - base);
+    float nextPhase = wowPhase + WOW_INC * (float)chunk;
+    if (nextPhase >= 1.0f) nextPhase -= 1.0f;
+    const float sL1 = fastSin01(nextPhase);
+    const float sR1 = fastSin01(nextPhase + 0.2f);
+    float sLStep, sRStep;
+    if (chunk == 1) {
+      sL0 = 0.0f;
+      sR0 = 0.0f;
+      sLStep = sL1;
+      sRStep = sR1;
+    } else {
+      const float invChunk = (chunk == 8) ? 0.125f : (1.0f / (float)chunk);
+      sLStep = (sL1 - sL0) * invChunk;
+      sRStep = (sR1 - sR0) * invChunk;
+    }
 
-  u.bufL[u.writeIdx] = floatToQ14(softLimitQ14(inL + fbL));
-  u.bufR[u.writeIdx] = floatToQ14(softLimitQ14(inR + fbR));
-  if (--u.writeIdx < 0) u.writeIdx = u.bufLen - 1;
+    float masterScale = 1.0f;
+    if (!pureWetOnly && mMixCap < curWetMix && curWetMix > 1e-5f) {
+      masterScale = mMixCap / curWetMix;
+    }
 
-  const float wetG = 0.85f * u.curWetMix;
-  wetL = wetG * tapL;
-  wetR = wetG * tapR;
+    for (int k = 0; k < chunk; k++) {
+      const int i = base + k;
+      sL0 += sLStep;
+      sR0 += sRStep;
+      curWetMix += 0.002f * (tgtWetMix - curWetMix);
+      curWowExc += 0.002f * (tgtWowExc - curWowExc);
+
+      const float dL = baseL + curWowExc * sL0;
+      const float dR = baseR + curWowExc * sR0;
+      const float rawTapL = readDelayTapQ14(bL, bufLen, wIdx, dL);
+      const float rawTapR = readDelayTapQ14(bR, bufLen, wIdx, dR);
+
+      const float hpL = rawTapL - hpStateL;
+      hpStateL += aHp * hpL;
+      lpStateL += aLp * (hpL - lpStateL);
+      const float tapL = warmDelaySaturate(lpStateL, drive, invDrive, asym);
+
+      const float hpR = rawTapR - hpStateR;
+      hpStateR += aHp * hpR;
+      lpStateR += aLp * (hpR - lpStateR);
+      const float tapR = warmDelaySaturate(lpStateR, drive, invDrive, asym);
+
+      const float xL = bufL[i];
+      const float xR = bufR[i];
+      float srcL = xL;
+      float srcR = xR;
+      if (!pureWetOnly) {
+        srcL = masterScale * xL + mBoostL;
+        srcR = masterScale * xR + mBoostR;
+        mBoostL = 0.0f;
+        mBoostR = 0.0f;
+        if (instAuxPacked) {
+          const uint32_t pk = instAuxPacked[i];
+          if (pk != 0u) {
+            srcL += (float)(int16_t)(pk & 0xFFFFu) * instAuxScale;
+            srcR += (float)(int16_t)(pk >> 16) * instAuxScale;
+          }
+        }
+      }
+
+      const float inL = 0.96f * srcL + 0.04f * srcR;
+      const float inR = 0.96f * srcR + 0.04f * srcL;
+      const float fbL = fb * (0.86f * tapL + 0.16f * tapR);
+      const float fbR = fb * (0.82f * tapR + 0.14f * tapL);
+
+      bL[wIdx] = floatToQ14(softLimitQ14(inL + fbL));
+      bR[wIdx] = floatToQ14(softLimitQ14(inR + fbR));
+      if (--wIdx < 0) wIdx = bufLen - 1;
+
+      const float wetG = 0.85f * curWetMix;
+      const float wetL = wetG * tapL;
+      const float wetR = wetG * tapR;
+      if (pureWetOnly) {
+        bufL[i] = wetL;
+        bufR[i] = wetR;
+      } else {
+        const float applied = (mMixCap < curWetMix) ? mMixCap : curWetMix;
+        const float dryG = 1.0f - 0.12f * applied;
+        bufL[i] = dryG * xL + wetL;
+        bufR[i] = dryG * xR + wetR;
+      }
+    }
+    sL0 = sL1;
+    sR0 = sR1;
+    wowPhase = nextPhase;
+  }
+
+  u.writeIdx = wIdx;
+  u.wowPhase = wowPhase;
+  u.lpStateL = lpStateL;
+  u.lpStateR = lpStateR;
+  u.hpStateL = hpStateL;
+  u.hpStateR = hpStateR;
+  u.curWetMix = curWetMix;
+  u.curWowExc = curWowExc;
 }
 
-static inline void processDelayUnit(DelayState &u, float &xL, float &xR) {
-  float wetL = 0.0f, wetR = 0.0f;
-  stepDelayTank(u, xL + masterDlyAuxBoostL, xR + masterDlyAuxBoostR, wetL, wetR);
-  const float dryG = 1.0f - 0.12f * u.curWetMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+static inline void stepDelayTank(DelayState &u, float srcL, float srcR, float &wetL, float &wetR) {
+  wetL = srcL;
+  wetR = srcR;
+  processDelayBlock(u, &wetL, &wetR, 1, 2.0f, nullptr, 0.0f, true);
 }
 
 static bool isDelayEnabled() {
@@ -590,6 +769,7 @@ FLASHMEM void setMasterDelay(uint8_t pct) {
   if (eff != dly.wetPct || eff == 0) {
     configureDelayUnit(dly, eff);
   }
+  refreshPureInstAuxCache();
 }
 
 FLASHMEM void setMasterDelayFeedback(uint8_t pct) {
@@ -600,24 +780,12 @@ FLASHMEM void setMasterDelayFeedback(uint8_t pct) {
   }
 }
 
-__attribute__((noinline)) static void processDelaySample(float &xL, float &xR) {
-  processDelayUnit(dly, xL, xR);
+static inline void processDelaySample(float &xL, float &xR) {
+  processDelayBlock(dly, &xL, &xR, 1, 2.0f, nullptr, 0.0f, false);
 }
 
 __attribute__((noinline)) static void processMasterDelaySample(float &xL, float &xR) {
-  const float mMix = (float)masterDlyPct * 0.01f;
-  const float tankMix = dly.curWetMix;
-  const float masterScale = (tankMix > 1e-5f) ? min(1.0f, mMix / tankMix) : 1.0f;
-  const float feedL = masterScale * xL + masterDlyAuxBoostL;
-  const float feedR = masterScale * xR + masterDlyAuxBoostR;
-  masterDlyAuxBoostL = 0.0f;
-  masterDlyAuxBoostR = 0.0f;
-  float wetL = 0.0f, wetR = 0.0f;
-  stepDelayTank(dly, feedL, feedR, wetL, wetR);
-  const float appliedMix = min(mMix, tankMix);
-  const float dryG = 1.0f - 0.12f * appliedMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+  processDelayBlock(dly, &xL, &xR, 1, (float)masterDlyPct * 0.01f, nullptr, 0.0f, false);
 }
 
 // ============================================================================
@@ -636,7 +804,7 @@ static int16_t verbAp2BufL[VERB_AP2_L_LEN];
 DMAMEM static int16_t verbAp3BufL[VERB_AP3_L_LEN];
 static int16_t verbAp1BufR[VERB_AP1_R_LEN];
 DMAMEM static int16_t verbAp2BufR[VERB_AP2_R_LEN];
-DMAMEM static int16_t verbAp3BufR[VERB_AP3_R_LEN];
+static int16_t verbAp3BufR[VERB_AP3_R_LEN];
 
 struct ReverbState {
   int16_t *ap1L = nullptr, *ap2L = nullptr, *ap3L = nullptr;
@@ -703,8 +871,8 @@ static inline bool isInputReverbInlineActive() {
 }
 
 // Fixed-delay Schroeder allpass (integer tap -> zero fractional interpolation loss)
-__attribute__((noinline)) static float runFixedApQ14(int16_t *buf, int bufLen, int &writeIdx,
-                                                     int delaySamples, float g, float x) {
+static inline float runFixedApQ14(int16_t *buf, int bufLen, int &writeIdx,
+                                  int delaySamples, float g, float x) {
   int r0 = writeIdx + delaySamples;
   if (r0 >= bufLen) r0 -= bufLen;
   float yDel = (float)buf[r0] * (1.0f / 16384.0f);
@@ -838,87 +1006,190 @@ FLASHMEM static void configureReverbUnit(ReverbState &u, uint8_t pct, bool clear
   restoreIrq(irq);
 }
 
-static inline float computeReverbMix(uint8_t pct) {
+__attribute__((noinline)) static float computeReverbMix(uint8_t pct) {
   if (pct == 0) return 0.0f;
   float v = (float)constrain((int)pct, 0, 100) * 0.01f;
   return 0.14f + 0.72f * fastExp2f(0.75f * fastLog2f(v));
 }
 
-__attribute__((noinline)) static void stepReverbTank(ReverbState &u, float srcL, float srcR, float &wetL, float &wetR) {
-  u.curMix += 0.002f * (u.mix - u.curMix);
-  if (u.mix == 0.0f && u.curMix < 1.5e-4f) {
-    u.curMix = 0.0f;
-    u.enabled = false;
-    wetL = 0.0f;
-    wetR = 0.0f;
-    return;
-  }
-  u.lfoPhase += (0.85f / (float)SAMPLE_RATE_HZ);
-  if (u.lfoPhase >= 1.0f) u.lfoPhase -= 1.0f;
-  u.curModExc += 0.002f * (u.modExcursion - u.curModExc);
-  float lfoModL = u.curModExc * fastSin01(u.lfoPhase);
-  float lfoModR = u.curModExc * fastSin01(u.lfoPhase + 0.25f);
-
-  float d2L = 2002.14f + lfoModL;
-  int d2IntL = (int)d2L;
-  float d2FracL = d2L - (float)d2IntL;
-
-  float d2R = 1838.97f + lfoModR;
-  int d2IntR = (int)d2R;
-  float d2FracR = d2R - (float)d2IntR;
-
+__attribute__((noinline)) static void processReverbBlock(ReverbState &u, float *bufL, float *bufR, int n,
+                                                         float mMixCap, const uint32_t *instAuxPacked,
+                                                         float instAuxScale, bool pureWetOnly) {
+  if (n <= 0) return;
+  int16_t *__restrict__ ap1L = u.ap1L;
+  int16_t *__restrict__ ap2L = u.ap2L;
+  int16_t *__restrict__ ap3L = u.ap3L;
+  int16_t *__restrict__ ap1R = u.ap1R;
+  int16_t *__restrict__ ap2R = u.ap2R;
+  int16_t *__restrict__ ap3R = u.ap3R;
+  int idx1aL = u.idx1aL, idx1bL = u.idx1bL, idx1cL = u.idx1cL;
+  int idx2L  = u.idx2L,  idx3L  = u.idx3L;
+  int idx1aR = u.idx1aR, idx1bR = u.idx1bR, idx1cR = u.idx1cR;
+  int idx2R  = u.idx2R,  idx3R  = u.idx3R;
+  float lpfL = u.lpfL, lpfR = u.lpfR;
+  float outLpL = u.outLpL, outLpR = u.outLpR;
+  float lfoPhase = u.lfoPhase;
+  float curModExc = u.curModExc;
+  float curMix = u.curMix;
+  const float tgtMix = u.mix;
+  const float tgtModExc = u.modExcursion;
   const float fb = u.feedback;
   const float damp = u.dampAlpha;
   const float inG = u.inGain;
-  const float vMix = u.curMix;
-  const float wetG = 2.50f * vMix;
+  constexpr float VERB_LFO_INC = 0.85f / (float)SAMPLE_RATE_HZ;
 
-  // 1. 3-stage short input diffuser per channel (partitions ap1L[1804] & ap1R[1996])
-  // Immediately smears even ultra-short (<5 ms) plucks into a dense reflection cloud
-  float inL = (0.92f * srcL + 0.08f * srcR) * inG;
-  float inR = (0.92f * srcR + 0.08f * srcL) * inG;
+  float mBoostL = 0.0f, mBoostR = 0.0f;
+  if (!pureWetOnly) {
+    mBoostL = masterVerbAuxBoostL;
+    mBoostR = masterVerbAuxBoostR;
+    masterVerbAuxBoostL = 0.0f;
+    masterVerbAuxBoostR = 0.0f;
+  }
 
-  float dL = runFixedApQ14(u.ap1L,       220,  u.idx1aL, 211,  0.70f, inL);
-  dL       = runFixedApQ14(u.ap1L + 220, 570,  u.idx1bL, 557,  0.68f, dL);
-  dL       = runFixedApQ14(u.ap1L + 790, 1014, u.idx1cL, 997,  0.65f, dL);
+  float sL0 = (n > 1) ? fastSin01(lfoPhase) : 0.0f;
+  float sR0 = (n > 1) ? fastSin01(lfoPhase + 0.25f) : 0.0f;
 
-  float dR = runFixedApQ14(u.ap1R,       272,  u.idx1aR, 263,  0.70f, inR);
-  dR       = runFixedApQ14(u.ap1R + 272, 656,  u.idx1bR, 643,  0.68f, dR);
-  dR       = runFixedApQ14(u.ap1R + 928, 1068, u.idx1cR, 1051, 0.65f, dR);
+  bool disabledEarly = false;
+  for (int base = 0; base < n && !disabledEarly; base += 8) {
+    const int chunk = min(8, n - base);
+    float nextPhase = lfoPhase + VERB_LFO_INC * (float)chunk;
+    if (nextPhase >= 1.0f) nextPhase -= 1.0f;
+    const float sL1 = fastSin01(nextPhase);
+    const float sR1 = fastSin01(nextPhase + 0.25f);
+    float sLStep, sRStep;
+    if (chunk == 1) {
+      sL0 = 0.0f;
+      sR0 = 0.0f;
+      sLStep = sL1;
+      sRStep = sR1;
+    } else {
+      const float invChunk = (chunk == 8) ? 0.125f : (1.0f / (float)chunk);
+      sLStep = (sL1 - sL0) * invChunk;
+      sRStep = (sR1 - sR0) * invChunk;
+    }
 
-  // 2. Unitary 2D stereo tank rotation (0.8^2 + 0.6^2 = 1.0) + soft-saturated feedback tank
-  float rotL = 0.80f * u.lpfL + 0.60f * u.lpfR;
-  float rotR = 0.80f * u.lpfR - 0.60f * u.lpfL;
+    float masterScale = 1.0f;
+    if (!pureWetOnly) {
+      if (curMix > 1e-5f) {
+        masterScale = (mMixCap < curMix) ? (mMixCap / curMix) : 1.0f;
+      } else {
+        masterScale = (mMixCap > 0.0f) ? 1.0f : 0.0f;
+      }
+    }
 
-  float tankInL = softTanhRational(dL + fb * rotL);
-  float tankInR = softTanhRational(dR + fb * rotR);
+    for (int k = 0; k < chunk; k++) {
+      const int i = base + k;
+      curMix += 0.002f * (tgtMix - curMix);
+      if (tgtMix == 0.0f && curMix < 1.5e-4f) {
+        curMix = 0.0f;
+        u.enabled = false;
+        if (pureWetOnly) {
+          for (int r = i; r < n; r++) {
+            bufL[r] = 0.0f;
+            bufR[r] = 0.0f;
+          }
+        }
+        disabledEarly = true;
+        break;
+      }
 
-  float tap2L = 0.0f, tap3L = 0.0f;
-  float y2L = runModApTapQ14(u.ap2L, VERB_AP2_L_LEN, u.idx2L, d2IntL, d2FracL, 0.60f, tankInL, tap2L);
-  float y3L = runFixedApTapQ14(u.ap3L, VERB_AP3_L_LEN, u.idx3L, 2302, 0.55f, y2L, tap3L);
-  u.lpfL += damp * (y3L - u.lpfL);
+      sL0 += sLStep;
+      sR0 += sRStep;
+      curModExc += 0.002f * (tgtModExc - curModExc);
 
-  float tap2R = 0.0f, tap3R = 0.0f;
-  float y2R = runModApTapQ14(u.ap2R, VERB_AP2_R_LEN, u.idx2R, d2IntR, d2FracR, 0.60f, tankInR, tap2R);
-  float y3R = runFixedApTapQ14(u.ap3R, VERB_AP3_R_LEN, u.idx3R, 2526, 0.55f, y2R, tap3R);
-  u.lpfR += damp * (y3R - u.lpfR);
+      const float d2L = 2002.14f + curModExc * sL0;
+      const int d2IntL = (int)d2L;
+      const float d2FracL = d2L - (float)d2IntL;
 
-  // 3. Multi-tap pure tank output (zero t=0 dry feedthrough -> tail is decoupled from AMP release)
-  float rawWetL = 0.55f * tap3L + 0.35f * tap2R + 0.25f * tap3R;
-  float rawWetR = 0.55f * tap3R + 0.35f * tap2L + 0.25f * tap3L;
-  u.outLpL += 0.52f * (rawWetL - u.outLpL);
-  u.outLpR += 0.52f * (rawWetR - u.outLpR);
+      const float d2R = 1838.97f + curModExc * sR0;
+      const int d2IntR = (int)d2R;
+      const float d2FracR = d2R - (float)d2IntR;
 
-  wetL = wetG * u.outLpL;
-  wetR = wetG * u.outLpR;
+      const float xL = bufL[i];
+      const float xR = bufR[i];
+      float srcL = xL;
+      float srcR = xR;
+      if (!pureWetOnly) {
+        srcL = masterScale * xL + mBoostL;
+        srcR = masterScale * xR + mBoostR;
+        mBoostL = 0.0f;
+        mBoostR = 0.0f;
+        if (instAuxPacked) {
+          const uint32_t pk = instAuxPacked[i];
+          if (pk != 0u) {
+            srcL += (float)(int16_t)(pk & 0xFFFFu) * instAuxScale;
+            srcR += (float)(int16_t)(pk >> 16) * instAuxScale;
+          }
+        }
+      }
+
+      const float inL = (0.92f * srcL + 0.08f * srcR) * inG;
+      const float inR = (0.92f * srcR + 0.08f * srcL) * inG;
+
+      float dL = runFixedApQ14(ap1L,       220,  idx1aL, 211,  0.70f, inL);
+      dL       = runFixedApQ14(ap1L + 220, 570,  idx1bL, 557,  0.68f, dL);
+      dL       = runFixedApQ14(ap1L + 790, 1014, idx1cL, 997,  0.65f, dL);
+
+      float dR = runFixedApQ14(ap1R,       272,  idx1aR, 263,  0.70f, inR);
+      dR       = runFixedApQ14(ap1R + 272, 656,  idx1bR, 643,  0.68f, dR);
+      dR       = runFixedApQ14(ap1R + 928, 1068, idx1cR, 1051, 0.65f, dR);
+
+      const float rotL = 0.80f * lpfL + 0.60f * lpfR;
+      const float rotR = 0.80f * lpfR - 0.60f * lpfL;
+
+      const float tankInL = softTanhRational(dL + fb * rotL);
+      const float tankInR = softTanhRational(dR + fb * rotR);
+
+      float tap2L = 0.0f, tap3L = 0.0f;
+      const float y2L = runModApTapQ14(ap2L, VERB_AP2_L_LEN, idx2L, d2IntL, d2FracL, 0.60f, tankInL, tap2L);
+      const float y3L = runFixedApTapQ14(ap3L, VERB_AP3_L_LEN, idx3L, 2302, 0.55f, y2L, tap3L);
+      lpfL += damp * (y3L - lpfL);
+
+      float tap2R = 0.0f, tap3R = 0.0f;
+      const float y2R = runModApTapQ14(ap2R, VERB_AP2_R_LEN, idx2R, d2IntR, d2FracR, 0.60f, tankInR, tap2R);
+      const float y3R = runFixedApTapQ14(ap3R, VERB_AP3_R_LEN, idx3R, 2526, 0.55f, y2R, tap3R);
+      lpfR += damp * (y3R - lpfR);
+
+      const float rawWetL = 0.55f * tap3L + 0.35f * tap2R + 0.25f * tap3R;
+      const float rawWetR = 0.55f * tap3R + 0.35f * tap2L + 0.25f * tap3L;
+      outLpL += 0.52f * (rawWetL - outLpL);
+      outLpR += 0.52f * (rawWetR - outLpR);
+
+      const float wetG = 2.50f * curMix;
+      const float wetL = wetG * outLpL;
+      const float wetR = wetG * outLpR;
+      if (pureWetOnly) {
+        bufL[i] = wetL;
+        bufR[i] = wetR;
+      } else {
+        const float applied = (mMixCap < curMix) ? mMixCap : curMix;
+        const float dryG = 1.0f - 0.18f * applied;
+        bufL[i] = dryG * xL + wetL;
+        bufR[i] = dryG * xR + wetR;
+      }
+    }
+    if (!disabledEarly) {
+      sL0 = sL1;
+      sR0 = sR1;
+      lfoPhase = nextPhase;
+    }
+  }
+
+  u.idx1aL = idx1aL; u.idx1bL = idx1bL; u.idx1cL = idx1cL;
+  u.idx2L  = idx2L;  u.idx3L  = idx3L;
+  u.idx1aR = idx1aR; u.idx1bR = idx1bR; u.idx1cR = idx1cR;
+  u.idx2R  = idx2R;  u.idx3R  = idx3R;
+  u.lpfL   = lpfL;   u.lpfR   = lpfR;
+  u.outLpL = outLpL; u.outLpR = outLpR;
+  u.lfoPhase  = lfoPhase;
+  u.curModExc = curModExc;
+  u.curMix    = curMix;
 }
 
-static inline void processReverbUnit(ReverbState &u, float &xL, float &xR) {
-  float wetL = 0.0f, wetR = 0.0f;
-  stepReverbTank(u, xL + masterVerbAuxBoostL, xR + masterVerbAuxBoostR, wetL, wetR);
-  const float dryG = 1.0f - 0.18f * u.curMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+static inline void stepReverbTank(ReverbState &u, float srcL, float srcR, float &wetL, float &wetR) {
+  wetL = srcL;
+  wetR = srcR;
+  processReverbBlock(u, &wetL, &wetR, 1, 2.0f, nullptr, 0.0f, true);
 }
 
 static bool isReverbEnabled() {
@@ -937,43 +1208,70 @@ FLASHMEM void setMasterReverb(uint8_t pct) {
   if (eff != verb.curPct || eff == 0) {
     configureReverbUnit(verb, eff);
   }
+  refreshPureInstAuxCache();
 }
 
-__attribute__((noinline)) static void processReverbSample(float &xL, float &xR) {
-  processReverbUnit(verb, xL, xR);
+static inline void processReverbSample(float &xL, float &xR) {
+  processReverbBlock(verb, &xL, &xR, 1, 2.0f, nullptr, 0.0f, false);
 }
 
 __attribute__((noinline)) static void processMasterReverbSample(float &xL, float &xR) {
-  const float mMix = masterVerbTargetMix;
-  const float tankMix = verb.curMix;
-  const float masterScale = (tankMix > 1e-5f)
-                                ? min(1.0f, mMix / tankMix)
-                                : ((mMix > 0.0f) ? 1.0f : 0.0f);
-  const float feedL = masterScale * xL + masterVerbAuxBoostL;
-  const float feedR = masterScale * xR + masterVerbAuxBoostR;
-  masterVerbAuxBoostL = 0.0f;
-  masterVerbAuxBoostR = 0.0f;
-  float wetL = 0.0f, wetR = 0.0f;
-  stepReverbTank(verb, feedL, feedR, wetL, wetR);
-  const float appliedMix = min(mMix, tankMix);
-  const float dryG = 1.0f - 0.18f * appliedMix;
-  xL = dryG * xL + wetL;
-  xR = dryG * xR + wetR;
+  processReverbBlock(verb, &xL, &xR, 1, masterVerbTargetMix, nullptr, 0.0f, false);
 }
 
 // ============================================================================
 // 4. Tape ("TAPE") — Head FIR + Low-End Bump -> Gentle Wow/Flutter -> Warm Sat -> 2-Pole Head LPF
 // ============================================================================
 
-static constexpr int TAPE_FIR_TAPS = 17;
-// Reversed 17-tap Core Tape Head IR in fast RAM1 (68 B total, shared by Master + all 8 Audio Tracks;
-// dry impulse tap k == 7 aligns at reversed index j == 9)
-static const float TAPE_FIR_REV[TAPE_FIR_TAPS] = {
-  0.02246044f, 0.03924405f, 0.04925077f, 0.03092099f, 0.03496643f,
-  0.05302899f, 0.03080625f, 0.07077847f, 0.10938368f, 0.10938368f,
-  0.10293065f, 0.06377593f, 0.06238867f, 0.04210958f, 0.02426576f,
-  0.02360345f, 0.01259891f
+static constexpr int TAPE_FIR_TAPS   = 17;
+static constexpr int TAPE_FIR_STRIDE = 36; // 2 * 17 mirrored circular taps + 2 pad (4-byte aligned)
+// Reversed 17-tap Core Tape Head IR quantized to Q15 (+ trailing 0 pad for 9x dual-MAC smlad);
+// dry impulse tap k == 7 aligns at reversed index j == 9.
+alignas(4) static const int16_t TAPE_FIR_Q15[18] = {
+  736, 1286, 1614, 1013, 1146, 1738, 1009, 2319,
+  3584, 3584, 3373, 2090, 2044, 1380, 795, 773,
+  413, 0
 };
+
+static inline float evalTapeFirMonoQ14(const int16_t *p) {
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1)
+  const uint32_t *w32 = reinterpret_cast<const uint32_t *>(TAPE_FIR_Q15);
+  int32_t acc = 0;
+  for (int k = 0; k < 9; k++) {
+    uint32_t s2;
+    memcpy(&s2, p + k * 2, sizeof(s2));
+    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(s2), "r"(w32[k]));
+  }
+  return (float)acc * (1.0f / 32768.0f);
+#else
+  int32_t acc = 0;
+  for (int j = 0; j < TAPE_FIR_TAPS; j++) {
+    acc += (int32_t)p[j] * (int32_t)TAPE_FIR_Q15[j];
+  }
+  return (float)acc * (1.0f / 32768.0f);
+#endif
+}
+
+static inline void evalTapeFirStereoQ14(const int16_t *pL, const int16_t *pR, float &outAccL, float &outAccR) {
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1)
+  const uint32_t *w32 = reinterpret_cast<const uint32_t *>(TAPE_FIR_Q15);
+  int32_t accL = 0;
+  int32_t accR = 0;
+  for (int k = 0; k < 9; k++) {
+    const uint32_t wk = w32[k];
+    uint32_t sL, sR;
+    memcpy(&sL, pL + k * 2, sizeof(sL));
+    memcpy(&sR, pR + k * 2, sizeof(sR));
+    __asm__("smlad %0, %1, %2, %0" : "+r"(accL) : "r"(sL), "r"(wk));
+    __asm__("smlad %0, %1, %2, %0" : "+r"(accR) : "r"(sR), "r"(wk));
+  }
+  outAccL = (float)accL * (1.0f / 32768.0f);
+  outAccR = (float)accR * (1.0f / 32768.0f);
+#else
+  outAccL = evalTapeFirMonoQ14(pL);
+  outAccR = evalTapeFirMonoQ14(pR);
+#endif
+}
 
 static constexpr int TAPE_WOW_DELAY_LEN     = 88; // max sweep = 1.0 + 85.0 = 86.0 samples at 44.1 kHz
 static constexpr int TAPE_FLUTTER_DELAY_LEN = 40; // max sweep = 1.0 + 36.0 = 37.0 samples at 44.1 kHz
@@ -985,7 +1283,7 @@ DMAMEM static int16_t tapeWowPoolDma[11][TAPE_WOW_DELAY_LEN];
 DMAMEM static int16_t tapeFlutPoolDma[11][TAPE_FLUTTER_DELAY_LEN];
 static int16_t tapeWowPoolRam1[3][TAPE_WOW_DELAY_LEN];
 static int16_t tapeFlutPoolRam1[3][TAPE_FLUTTER_DELAY_LEN];
-static int16_t tapeFirPool[TOTAL_TAPE_CHANNELS][TAPE_FIR_TAPS];
+alignas(4) static int16_t tapeFirPool[TOTAL_TAPE_CHANNELS][TAPE_FIR_STRIDE];
 
 struct TapeChanState {
   float subHpState = 0.0f;
@@ -1080,8 +1378,8 @@ static inline void runTapeDelayQ14(int16_t *bufL, int16_t *bufR, int bufLen, int
 }
 
 FLASHMEM static void clearTapeUnitBuffers(TapeUnit &u) {
-  if (u.firL)  memset(u.firL,  0, TAPE_FIR_TAPS * sizeof(int16_t));
-  if (u.firR)  memset(u.firR,  0, TAPE_FIR_TAPS * sizeof(int16_t));
+  if (u.firL)  memset(u.firL,  0, TAPE_FIR_STRIDE * sizeof(int16_t));
+  if (u.firR)  memset(u.firR,  0, TAPE_FIR_STRIDE * sizeof(int16_t));
   if (u.wowL)  memset(u.wowL,  0, TAPE_WOW_DELAY_LEN * sizeof(int16_t));
   if (u.wowR)  memset(u.wowR,  0, TAPE_WOW_DELAY_LEN * sizeof(int16_t));
   if (u.flutL) memset(u.flutL, 0, TAPE_FLUTTER_DELAY_LEN * sizeof(int16_t));
@@ -1163,7 +1461,7 @@ FLASHMEM static void configureTapeUnit(TapeUnit &u, uint8_t pct) {
   float dropDepth = 0.14f * t;
 
   // Post-saturation 2-pole tape head loss LPF: rolls off highs from 14 kHz (low %) down to 5.5 kHz (100%)
-  float fcBase = 14000.0f - 8500.0f * powf(t, 0.75f);
+  float fcBase = 14000.0f - 8500.0f * sqrtf(t * sqrtf(t));
   float baseAlpha = 1.0f - expf(-6.28318531f * fcBase / (float)SAMPLE_RATE_HZ);
 
   // Smooth non-folding oxide saturation drive (1.0x up to 2.50x = +8.0 dB) + warm 2nd-harmonic asymmetry
@@ -1197,132 +1495,185 @@ FLASHMEM static void configureTapeUnit(TapeUnit &u, uint8_t pct) {
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static void processTapeUnit(TapeUnit &u, float &xL, float &xR, bool stereo) {
+__attribute__((noinline)) static void processTapeBlock(TapeUnit &u, float *bufL, float *bufR, int n, bool stereo) {
+  if (n <= 0) return;
   const bool st = stereo && (u.firR != nullptr);
+  int16_t *__restrict__ firL = u.firL;
+  int16_t *__restrict__ firR = u.firR;
+  int16_t *__restrict__ wowL = u.wowL;
+  int16_t *__restrict__ wowR = u.wowR;
+  int16_t *__restrict__ flutL = u.flutL;
+  int16_t *__restrict__ flutR = u.flutR;
 
-  // 4a. 17-tap Core Tape Head Impulse Response FIR (dry tap aligned at reversed offset 9)
-  int fIdx = (int)u.firIdx - 1;
-  if (fIdx < 0) fIdx = TAPE_FIR_TAPS - 1;
-  u.firIdx = (int16_t)fIdx;
+  int fIdx = (int)u.firIdx;
+  int16_t wowIdx = u.wowIdx;
+  int16_t flutIdx = u.flutIdx;
+  uint8_t modSubPhase = u.modSubPhase;
+  float wowPhase = u.wowPhase;
+  float flutPhase = u.flutPhase;
+  float flutRandPrev = u.flutRandPrev;
+  float flutRandNext = u.flutRandNext;
+  float flutSmooth = u.flutSmooth;
+  float wowCur = u.wowCur;
+  float flutCur = u.flutCur;
 
-  u.firL[fIdx] = floatToQ14(softLimitQ14(xL));
-  if (st) {
-    u.firR[fIdx] = floatToQ14(softLimitQ14(xR));
-  }
   const float ir = u.irMix;
   const float dryIr = 1.0f - ir;
-  float accL = 0.0f, accR = 0.0f;
-  int rIdx = fIdx;
-#pragma GCC unroll 0
-  for (int j = 0; j < TAPE_FIR_TAPS; j++) {
-    float w = TAPE_FIR_REV[j];
-    accL += (float)u.firL[rIdx] * w;
-    if (st) accR += (float)u.firR[rIdx] * w;
-    if (++rIdx >= TAPE_FIR_TAPS) rIdx = 0;
-  }
-  int dryIdx = fIdx + 9;
-  if (dryIdx >= TAPE_FIR_TAPS) dryIdx -= TAPE_FIR_TAPS;
-  xL = (ir * accL + dryIr * (float)u.firL[dryIdx]) * (1.0f / 16384.0f);
-  if (st) {
-    xR = (ir * accR + dryIr * (float)u.firR[dryIdx]) * (1.0f / 16384.0f);
-  }
-
-  // 4b. Warm Tape Head Bump (~95 Hz resonant bass fullness + 30 Hz sub-rumble tightener)
-  TapeChanState *cs = u.chState;
   const float bumpG = u.headBumpGain;
-  cs[0].subHpState += 0.00427f * (xL - cs[0].subHpState);
-  float cleanL = xL - cs[0].subHpState;
-  cs[0].bumpLpState += 0.01344f * (cleanL - cs[0].bumpLpState);
-  xL = cleanL + bumpG * cs[0].bumpLpState;
-
-  if (st) {
-    cs[1].subHpState += 0.00427f * (xR - cs[1].subHpState);
-    float cleanR = xR - cs[1].subHpState;
-    cs[1].bumpLpState += 0.01344f * (cleanR - cs[1].bumpLpState);
-    xR = cleanR + bumpG * cs[1].bumpLpState;
-  }
-
-  // 4c. Gentle Wow (1.6 Hz sine) & Smoothed Flutter (11.5 Hz) fractional delay lines
-  u.wowCur += (u.wowTarget - u.wowCur) * 0.0005f;
-  u.flutCur += (u.flutTarget - u.flutCur) * 0.0005f;
-
-  u.wowPhase += (1.6f / (float)SAMPLE_RATE_HZ);
-  if (u.wowPhase >= 1.0f) u.wowPhase -= 1.0f;
-  float wowLfo = 0.5f * fastSin01(u.wowPhase) + 0.5f;
-  float wowDelay = 1.0f + u.wowCur * wowLfo;
-  runTapeDelayQ14(u.wowL, u.wowR, TAPE_WOW_DELAY_LEN, u.wowIdx, wowDelay, xL, xR, st);
-
-  u.flutPhase += (11.5f / (float)SAMPLE_RATE_HZ);
-  if (u.flutPhase >= 1.0f) {
-    u.flutPhase -= 1.0f;
-    u.flutRandPrev = u.flutRandNext;
-    u.flutRandNext = nextFxRandMinus1To1();
-  }
-  float rawFlut = u.flutRandPrev + u.flutPhase * (u.flutRandNext - u.flutRandPrev);
-  u.flutSmooth += 0.08f * (rawFlut - u.flutSmooth);
-  float flutLfo = 0.5f * u.flutSmooth + 0.5f;
-  float flutDelay = 1.0f + u.flutCur * flutLfo;
-  runTapeDelayQ14(u.flutL, u.flutR, TAPE_FLUTTER_DELAY_LEN, u.flutIdx, flutDelay, xL, xR, st);
-
-  // 4d. Smooth Monotonic Asymmetric Tape Oxide Saturation (runs BEFORE head-loss LPF)
+  const float wowTarget = u.wowTarget;
+  const float flutTarget = u.flutTarget;
   const float drive = u.satDrive;
   const float invNorm = u.invSatNorm;
   const float asym = u.satAsym;
   const float sMix = u.satMix;
+  const float drySat = 1.0f - sMix;
+  const float nPole = u.noisePole;
+  const float nMod = u.noiseModDepth;
+  const float baseAlpha = u.baseLpAlpha;
+  const float dropDepth = u.dropoutDepth;
 
-  float shapedL = warmAsymSaturate(xL, drive, invNorm, asym);
-  xL = (1.0f - sMix) * xL + sMix * shapedL;
-  if (st) {
-    float shapedR = warmAsymSaturate(xR, drive, invNorm, asym);
-    xR = (1.0f - sMix) * xR + sMix * shapedR;
-  }
-
-  // 4e. Post-Saturation 2-Pole Tape Head Loss LPF (14 kHz -> 5.5 kHz) + Smooth Brownian Drift & Dropouts
+  TapeChanState *__restrict__ cs = u.chState;
   const int nCh = st ? 2 : 1;
-  if ((u.modSubPhase++ & 7u) == 0u) {
-    constexpr float LWR_A0 = 0.0001117914f;
-    constexpr float LWR_A1 = 0.0002235828f;
-    constexpr float LWR_A2 = 0.0001117914f;
-    constexpr float LWR_B1 = -1.9788855f;
-    constexpr float LWR_B2 = 0.9793327f;
-    const float nPole = u.noisePole;
-    const float nMod = u.noiseModDepth;
-    const float baseAlpha = u.baseLpAlpha;
-    const float dropDepth = u.dropoutDepth;
 
-    for (int ch = 0; ch < nCh; ch++) {
-      TapeChanState &c = cs[ch];
-      float rw = constrain(nextFxRandMinus1To1() + c.rwState, -4.0f, 4.0f);
-      c.rwState = rw * nPole;
+  constexpr float WOW_INC = 1.6f / (float)SAMPLE_RATE_HZ;
+  constexpr float FLUT_INC = 11.5f / (float)SAMPLE_RATE_HZ;
+  float wowLfo0 = (n > 1) ? (0.5f * fastSin01(wowPhase) + 0.5f) : 0.0f;
 
-      float nz = LWR_A0 * rw + LWR_A1 * c.noiseX1 + LWR_A2 * c.noiseX2
-               - LWR_B1 * c.noiseY1 - LWR_B2 * c.noiseY2;
-      nz = constrain(nz, -4.0f, 4.0f);
-      c.noiseX2 = c.noiseX1;
-      c.noiseX1 = rw;
-      c.noiseY2 = c.noiseY1;
-      c.noiseY1 = nz;
-
-      float modVal = nMod * nz;
-      float modSq = (modVal * modVal) / (1.0f + modVal * modVal);
-      c.cachedAlpha = constrain(baseAlpha * (1.0f - 0.35f * modSq), 0.25f, 0.90f);
-      c.cachedDrop = 1.0f - dropDepth * modSq;
+  for (int base = 0; base < n; base += 8) {
+    const int chunk = min(8, n - base);
+    float nextWowPhase = wowPhase + WOW_INC * (float)chunk;
+    if (nextWowPhase >= 1.0f) nextWowPhase -= 1.0f;
+    const float wowLfo1 = 0.5f * fastSin01(nextWowPhase) + 0.5f;
+    float wowLfoStep;
+    if (chunk == 1) {
+      wowLfo0 = 0.0f;
+      wowLfoStep = wowLfo1;
+    } else {
+      const float invChunk = (chunk == 8) ? 0.125f : (1.0f / (float)chunk);
+      wowLfoStep = (wowLfo1 - wowLfo0) * invChunk;
     }
+
+    for (int k = 0; k < chunk; k++) {
+      const int i = base + k;
+      float xL = bufL[i];
+      float xR = st ? bufR[i] : xL;
+
+      if (--fIdx < 0) fIdx = TAPE_FIR_TAPS - 1;
+      const int16_t qL = floatToQ14(softLimitQ14(xL));
+      firL[fIdx] = qL;
+      firL[fIdx + TAPE_FIR_TAPS] = qL;
+
+      if (st) {
+        const int16_t qR = floatToQ14(softLimitQ14(xR));
+        firR[fIdx] = qR;
+        firR[fIdx + TAPE_FIR_TAPS] = qR;
+        float accL, accR;
+        evalTapeFirStereoQ14(firL + fIdx, firR + fIdx, accL, accR);
+        xL = (ir * accL + dryIr * (float)firL[fIdx + 9]) * (1.0f / 16384.0f);
+        xR = (ir * accR + dryIr * (float)firR[fIdx + 9]) * (1.0f / 16384.0f);
+      } else {
+        const float accL = evalTapeFirMonoQ14(firL + fIdx);
+        xL = (ir * accL + dryIr * (float)firL[fIdx + 9]) * (1.0f / 16384.0f);
+      }
+
+      cs[0].subHpState += 0.00427f * (xL - cs[0].subHpState);
+      const float cleanL = xL - cs[0].subHpState;
+      cs[0].bumpLpState += 0.01344f * (cleanL - cs[0].bumpLpState);
+      xL = cleanL + bumpG * cs[0].bumpLpState;
+
+      if (st) {
+        cs[1].subHpState += 0.00427f * (xR - cs[1].subHpState);
+        const float cleanR = xR - cs[1].subHpState;
+        cs[1].bumpLpState += 0.01344f * (cleanR - cs[1].bumpLpState);
+        xR = cleanR + bumpG * cs[1].bumpLpState;
+      }
+
+      wowCur += (wowTarget - wowCur) * 0.0005f;
+      flutCur += (flutTarget - flutCur) * 0.0005f;
+      wowLfo0 += wowLfoStep;
+      const float wowDelay = 1.0f + wowCur * wowLfo0;
+      runTapeDelayQ14(wowL, wowR, TAPE_WOW_DELAY_LEN, wowIdx, wowDelay, xL, xR, st);
+
+      flutPhase += FLUT_INC;
+      if (flutPhase >= 1.0f) {
+        flutPhase -= 1.0f;
+        flutRandPrev = flutRandNext;
+        flutRandNext = nextFxRandMinus1To1();
+      }
+      const float rawFlut = flutRandPrev + flutPhase * (flutRandNext - flutRandPrev);
+      flutSmooth += 0.08f * (rawFlut - flutSmooth);
+      const float flutDelay = 1.0f + flutCur * (0.5f * flutSmooth + 0.5f);
+      runTapeDelayQ14(flutL, flutR, TAPE_FLUTTER_DELAY_LEN, flutIdx, flutDelay, xL, xR, st);
+
+      const float shapedL = warmAsymSaturate(xL, drive, invNorm, asym);
+      xL = drySat * xL + sMix * shapedL;
+      if (st) {
+        const float shapedR = warmAsymSaturate(xR, drive, invNorm, asym);
+        xR = drySat * xR + sMix * shapedR;
+      }
+
+      if ((modSubPhase++ & 7u) == 0u) {
+        constexpr float LWR_A0 = 0.0001117914f;
+        constexpr float LWR_A1 = 0.0002235828f;
+        constexpr float LWR_A2 = 0.0001117914f;
+        constexpr float LWR_B1 = -1.9788855f;
+        constexpr float LWR_B2 = 0.9793327f;
+
+        for (int ch = 0; ch < nCh; ch++) {
+          TapeChanState &c = cs[ch];
+          float rw = constrain(nextFxRandMinus1To1() + c.rwState, -4.0f, 4.0f);
+          c.rwState = rw * nPole;
+          float nz = LWR_A0 * rw + LWR_A1 * c.noiseX1 + LWR_A2 * c.noiseX2
+                   - LWR_B1 * c.noiseY1 - LWR_B2 * c.noiseY2;
+          nz = constrain(nz, -4.0f, 4.0f);
+          c.noiseX2 = c.noiseX1;
+          c.noiseX1 = rw;
+          c.noiseY2 = c.noiseY1;
+          c.noiseY1 = nz;
+          float modVal = nMod * nz;
+          float m2 = modVal * modVal;
+          float modSq = m2 * (1.0f - m2);
+          c.cachedAlpha = constrain(baseAlpha * (1.0f - 0.35f * modSq), 0.25f, 0.90f);
+          c.cachedDrop = 1.0f - dropDepth * modSq;
+        }
+      }
+
+      cs[0].smoothDrop += 0.05f * (cs[0].cachedDrop - cs[0].smoothDrop);
+      cs[0].lpf1State += cs[0].cachedAlpha * (xL - cs[0].lpf1State);
+      cs[0].lpf2State += cs[0].cachedAlpha * (cs[0].lpf1State - cs[0].lpf2State);
+      xL = cs[0].lpf2State * cs[0].smoothDrop;
+
+      if (st) {
+        cs[1].smoothDrop += 0.05f * (cs[1].cachedDrop - cs[1].smoothDrop);
+        cs[1].lpf1State += cs[1].cachedAlpha * (xR - cs[1].lpf1State);
+        cs[1].lpf2State += cs[1].cachedAlpha * (cs[1].lpf1State - cs[1].lpf2State);
+        xR = cs[1].lpf2State * cs[1].smoothDrop;
+      } else {
+        xR = xL;
+      }
+
+      bufL[i] = xL;
+      if (stereo) bufR[i] = xR;
+    }
+    wowLfo0 = wowLfo1;
+    wowPhase = nextWowPhase;
   }
 
-  float chIn[2] = {xL, xR};
-  for (int ch = 0; ch < nCh; ch++) {
-    TapeChanState &c = cs[ch];
-    const float alpha = c.cachedAlpha;
-    c.smoothDrop += 0.05f * (c.cachedDrop - c.smoothDrop);
-    float s1 = c.lpf1State + alpha * (chIn[ch] - c.lpf1State);
-    float s2 = c.lpf2State + alpha * (s1 - c.lpf2State);
-    c.lpf1State = s1;
-    c.lpf2State = s2;
-    chIn[ch] = s2 * c.smoothDrop;
-  }
-  xL = chIn[0];
-  xR = st ? chIn[1] : chIn[0];
+  u.firIdx = (int16_t)fIdx;
+  u.wowIdx = wowIdx;
+  u.flutIdx = flutIdx;
+  u.modSubPhase = modSubPhase;
+  u.wowPhase = wowPhase;
+  u.flutPhase = flutPhase;
+  u.flutRandPrev = flutRandPrev;
+  u.flutRandNext = flutRandNext;
+  u.flutSmooth = flutSmooth;
+  u.wowCur = wowCur;
+  u.flutCur = flutCur;
+}
+
+static inline void processTapeUnit(TapeUnit &u, float &xL, float &xR, bool stereo) {
+  processTapeBlock(u, &xL, &xR, 1, stereo);
 }
 
 static bool isTapeEnabled() {
@@ -1337,7 +1688,7 @@ FLASHMEM void setMasterTape(uint8_t pct) {
   configureTapeUnit(masterTape, pct);
 }
 
-static void processTapeSample(float &xL, float &xR) {
+__attribute__((noinline)) static void processTapeSample(float &xL, float &xR) {
   processTapeUnit(masterTape, xL, xR, true);
 }
 
@@ -1452,68 +1803,15 @@ FLASHMEM static void configureCompUnit(CompUnit &u, uint8_t pct) {
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static void processCompUnit(CompUnit &u, float &xL, float &xR, bool stereo) {
+__attribute__((noinline)) static void processCompBlock(CompUnit &u, float *bufL, float *bufR, int n, bool stereo) {
+  if (n <= 0) return;
+  const bool st = stereo && (u.numCh > 1);
   const float aAtk = u.alphaAtk;
   const float aRel = u.alphaRel;
   const float cAmt = u.amount;
-  const bool st = stereo && (u.numCh > 1);
-  const int nCh = st ? 2 : 1;
-  CompChanState *cs = u.chState;
-  float inCh[2] = {xL, xR};
-  float hf[2] = {};
-
-  // 5a & 5b. Sidechain filtering (90 Hz HPF + HF silk pre-emphasis) + Mean-Square Detector
-  for (int ch = 0; ch < nCh; ch++) {
-    CompChanState &c = cs[ch];
-    float x = inCh[ch];
-    c.scHp += 0.01274f * (x - c.scHp);
-    float scHp = x - c.scHp;
-    c.silkLp += 0.52f * (x - c.silkLp);
-    float h = x - c.silkLp;
-    hf[ch] = h;
-    float det = scHp + 0.45f * h;
-    float x2 = det * det;
-    float a = (x2 > c.env) ? aAtk : aRel;
-    c.env = constrain(x2 + a * (c.env - x2), 0.0f, 2.0f);
-  }
-
-  // 5c. Soft-Knee Downward Compression (-18 dB threshold, 12 dB knee) + Bounded Body Lift (1/4 rate)
-  if ((u.subPhase++ & 3u) == 0u) {
-    float msAvg = st ? (0.5f * (cs[0].env + cs[1].env)) : cs[0].env;
-    float levelDb = (msAvg > 1e-10f) ? max(-96.0f, 3.01029995f * fastLog2f(msAvg)) : -96.0f;
-
-    const float slope = u.baseSlope;
-    float overDb = levelDb - (-18.0f);
-    float downGainDb = 0.0f;
-    if (overDb > -6.0f) {
-      if (overDb < 6.0f) {
-        float k = overDb + 6.0f;
-        downGainDb = -slope * (k * k) * (1.0f / 24.0f);
-      } else {
-        downGainDb = -slope * overDb;
-      }
-    }
-
-    float bodyLiftDb = 0.0f;
-    if (levelDb > -48.0f && levelDb < -14.0f) {
-      float norm = (levelDb + 31.0f) * (1.0f / 17.0f);
-      float win = 1.0f - norm * norm;
-      if (win > 0.0f) {
-        bodyLiftDb = u.bodyLiftMaxDb * (win * win);
-      }
-    }
-
-    float totalGainDb = downGainDb + bodyLiftDb;
-    u.targetGainLin = fastExp2f(totalGainDb * 0.16609640f) * u.makeupGain;
-    float grDb = -downGainDb;
-    u.silkTrim = min(0.62f, (0.20f + 0.32f * cAmt) + 0.022f * grDb);
-  }
-
-  u.gainSmooth += 0.008f * (u.targetGainLin - u.gainSmooth);
-
-  // 5d. Pre-saturation HF Silk Taming + Low-Mid Transformer Weight + 2-Stage Warm Vintage Tube Saturation
-  const float gSmooth = u.gainSmooth;
-  const float silkT = u.silkTrim;
+  const float slope = u.baseSlope;
+  const float bodyLiftMaxDb = u.bodyLiftMaxDb;
+  const float makeupGain = u.makeupGain;
   const float dryBody = 1.0f - 0.18f * cAmt;
   const float bodyWeight = 0.50f * cAmt;
   const float drive = u.satDrive;
@@ -1522,22 +1820,106 @@ __attribute__((noinline)) static void processCompUnit(CompUnit &u, float &xL, fl
   const float stage2Drive = 1.0f + 0.15f * cAmt;
   const float outAlpha = u.outLpAlpha;
   const float cMix = u.mix;
+  const float dryMix = 1.0f - cMix;
 
-  float outCh[2] = {xL, xR};
-  for (int ch = 0; ch < nCh; ch++) {
-    CompChanState &c = cs[ch];
-    float x = inCh[ch];
-    float comp = (x - silkT * hf[ch]) * gSmooth;
-    c.bodyLp += 0.0253f * (comp - c.bodyLp);
-    float preSat = dryBody * comp + bodyWeight * c.bodyLp;
-    float sat1 = warmAsymSaturate(preSat, drive, 1.0f, asym);
-    float sat2 = softTanhRational(sat1 * stage2Drive) * invNorm;
-    c.outLp1 += outAlpha * (sat2 - c.outLp1);
-    c.outLp2 += outAlpha * (c.outLp1 - c.outLp2);
-    outCh[ch] = (1.0f - cMix) * x + cMix * c.outLp2;
+  CompChanState c0 = u.chState[0];
+  CompChanState c1 = st ? u.chState[1] : CompChanState{};
+  float gainSmooth = u.gainSmooth;
+  float targetGainLin = u.targetGainLin;
+  float silkTrim = u.silkTrim;
+  uint8_t subPhase = u.subPhase;
+
+  for (int i = 0; i < n; i++) {
+    const float x0 = bufL[i];
+    c0.scHp += 0.01274f * (x0 - c0.scHp);
+    const float scHp0 = x0 - c0.scHp;
+    c0.silkLp += 0.52f * (x0 - c0.silkLp);
+    const float hf0 = x0 - c0.silkLp;
+    const float det0 = scHp0 + 0.45f * hf0;
+    const float x2_0 = det0 * det0;
+    const float a0 = (x2_0 > c0.env) ? aAtk : aRel;
+    c0.env = constrain(x2_0 + a0 * (c0.env - x2_0), 0.0f, 2.0f);
+
+    float x1 = x0;
+    float hf1 = 0.0f;
+    if (st) {
+      x1 = bufR[i];
+      c1.scHp += 0.01274f * (x1 - c1.scHp);
+      const float scHp1 = x1 - c1.scHp;
+      c1.silkLp += 0.52f * (x1 - c1.silkLp);
+      hf1 = x1 - c1.silkLp;
+      const float det1 = scHp1 + 0.45f * hf1;
+      const float x2_1 = det1 * det1;
+      const float a1 = (x2_1 > c1.env) ? aAtk : aRel;
+      c1.env = constrain(x2_1 + a1 * (c1.env - x2_1), 0.0f, 2.0f);
+    }
+
+    if ((subPhase++ & 3u) == 0u) {
+      const float msAvg = st ? (0.5f * (c0.env + c1.env)) : c0.env;
+      const float levelDb = (msAvg > 1e-10f) ? max(-96.0f, 3.01029995f * fastLog2f(msAvg)) : -96.0f;
+
+      const float overDb = levelDb - (-18.0f);
+      float downGainDb = 0.0f;
+      if (overDb > -6.0f) {
+        if (overDb < 6.0f) {
+          const float k = overDb + 6.0f;
+          downGainDb = -slope * (k * k) * (1.0f / 24.0f);
+        } else {
+          downGainDb = -slope * overDb;
+        }
+      }
+
+      float bodyLiftDb = 0.0f;
+      if (levelDb > -48.0f && levelDb < -14.0f) {
+        const float norm = (levelDb + 31.0f) * (1.0f / 17.0f);
+        const float win = 1.0f - norm * norm;
+        if (win > 0.0f) {
+          bodyLiftDb = bodyLiftMaxDb * (win * win);
+        }
+      }
+
+      const float totalGainDb = downGainDb + bodyLiftDb;
+      targetGainLin = fastExp2f(totalGainDb * 0.16609640f) * makeupGain;
+      const float grDb = -downGainDb;
+      silkTrim = min(0.62f, (0.20f + 0.32f * cAmt) + 0.022f * grDb);
+    }
+
+    gainSmooth += 0.008f * (targetGainLin - gainSmooth);
+
+    const float comp0 = (x0 - silkTrim * hf0) * gainSmooth;
+    c0.bodyLp += 0.0253f * (comp0 - c0.bodyLp);
+    const float preSat0 = dryBody * comp0 + bodyWeight * c0.bodyLp;
+    const float sat1_0 = warmAsymSaturate(preSat0, drive, 1.0f, asym);
+    const float sat2_0 = softTanhRational(sat1_0 * stage2Drive) * invNorm;
+    c0.outLp1 += outAlpha * (sat2_0 - c0.outLp1);
+    c0.outLp2 += outAlpha * (c0.outLp1 - c0.outLp2);
+    const float out0 = dryMix * x0 + cMix * c0.outLp2;
+    bufL[i] = out0;
+
+    if (st) {
+      const float comp1 = (x1 - silkTrim * hf1) * gainSmooth;
+      c1.bodyLp += 0.0253f * (comp1 - c1.bodyLp);
+      const float preSat1 = dryBody * comp1 + bodyWeight * c1.bodyLp;
+      const float sat1_1 = warmAsymSaturate(preSat1, drive, 1.0f, asym);
+      const float sat2_1 = softTanhRational(sat1_1 * stage2Drive) * invNorm;
+      c1.outLp1 += outAlpha * (sat2_1 - c1.outLp1);
+      c1.outLp2 += outAlpha * (c1.outLp1 - c1.outLp2);
+      bufR[i] = dryMix * x1 + cMix * c1.outLp2;
+    } else if (stereo) {
+      bufR[i] = out0;
+    }
   }
-  xL = outCh[0];
-  xR = st ? outCh[1] : outCh[0];
+
+  u.chState[0] = c0;
+  if (st) u.chState[1] = c1;
+  u.gainSmooth = gainSmooth;
+  u.targetGainLin = targetGainLin;
+  u.silkTrim = silkTrim;
+  u.subPhase = subPhase;
+}
+
+static inline void processCompUnit(CompUnit &u, float &xL, float &xR, bool stereo) {
+  processCompBlock(u, &xL, &xR, 1, stereo);
 }
 
 static bool isCompEnabled() {
@@ -1552,7 +1934,7 @@ FLASHMEM void setMasterComp(uint8_t pct) {
   configureCompUnit(masterComp, pct);
 }
 
-static void processCompSample(float &xL, float &xR) {
+__attribute__((noinline)) static void processCompSample(float &xL, float &xR) {
   processCompUnit(masterComp, xL, xR, true);
 }
 
@@ -1715,7 +2097,7 @@ FLASHMEM static void computeMasterEqBandTarget(int bIdx, const MasterEqParams &p
       return;
     }
     const float db = 0.5f * (float)p.lowHalfDb;
-    const float A = powf(10.0f, db * 0.025f);
+    const float A = expf(db * 0.0575646273f);
     outG = eqPrewarpTan(PI_OVER_FS * hz) / sqrtf(A);
     outK = INV_Q_SHELF;
     outM0 = 1.0f;
@@ -1738,7 +2120,7 @@ FLASHMEM static void computeMasterEqBandTarget(int bIdx, const MasterEqParams &p
       return;
     }
     const float db = 0.5f * (float)p.midHalfDb;
-    const float A = powf(10.0f, db * 0.025f);
+    const float A = expf(db * 0.0575646273f);
     outG = g;
     outK = INV_Q_BELL / A;
     outM0 = 1.0f;
@@ -1759,7 +2141,7 @@ FLASHMEM static void computeMasterEqBandTarget(int bIdx, const MasterEqParams &p
     return;
   }
   const float db = 0.5f * (float)p.highHalfDb;
-  const float A = powf(10.0f, db * 0.025f);
+  const float A = expf(db * 0.0575646273f);
   const float A2 = A * A;
   outG = eqPrewarpTan(PI_OVER_FS * hz) * sqrtf(A);
   outK = INV_Q_SHELF;
@@ -1981,42 +2363,45 @@ FLASHMEM __attribute__((noinline)) static void stepMasterEqSmoothingSlow() {
   masterEq.active = anyBandOn;
 }
 
-static void processMasterEqSample(float &xL, float &xR) {
-  if (masterEq.smoothing && ((masterEq.subPhase++ & 7u) == 0u)) {
-    stepMasterEqSmoothingSlow();
-    if (!masterEq.active) return;
-  }
-
+__attribute__((noinline)) static void processMasterEqBlock(float *bufL, float *bufR, int n) {
+  if (n <= 0) return;
+  for (int i = 0; i < n; i++) {
+    if (masterEq.smoothing && ((masterEq.subPhase++ & 7u) == 0u)) {
+      stepMasterEqSmoothingSlow();
+      if (!masterEq.active) return;
+    }
+    float xL = bufL[i];
+    float xR = bufR[i];
 #pragma GCC unroll 0
-  for (int b = 0; b < 3; b++) {
-    MasterEqBandState &bs = masterEq.band[b];
-    if (!bs.bandOn) continue;
+    for (int b = 0; b < 3; b++) {
+      MasterEqBandState &bs = masterEq.band[b];
+      if (!bs.bandOn) continue;
+      const float a1 = bs.a1, a2 = bs.a2, a3 = bs.a3;
+      const float m0 = bs.curM0, m1 = bs.curM1, m2 = bs.curM2;
 
-    const float a1 = bs.a1;
-    const float a2 = bs.a2;
-    const float a3 = bs.a3;
-    const float m0 = bs.curM0;
-    const float m1 = bs.curM1;
-    const float m2 = bs.curM2;
+      float s1L = bs.s1[0], s2L = bs.s2[0];
+      float v3L = xL - s2L;
+      float v1L = a1 * s1L + a2 * v3L;
+      float v2L = s2L + a2 * s1L + a3 * v3L;
+      bs.s1[0] = v1L + v1L - s1L;
+      bs.s2[0] = v2L + v2L - s2L;
+      xL = m0 * xL + m1 * v1L + m2 * v2L;
 
-    float s1L = bs.s1[0];
-    float s2L = bs.s2[0];
-    float v3L = xL - s2L;
-    float v1L = a1 * s1L + a2 * v3L;
-    float v2L = s2L + a2 * s1L + a3 * v3L;
-    bs.s1[0] = v1L + v1L - s1L;
-    bs.s2[0] = v2L + v2L - s2L;
-    xL = m0 * xL + m1 * v1L + m2 * v2L;
-
-    float s1R = bs.s1[1];
-    float s2R = bs.s2[1];
-    float v3R = xR - s2R;
-    float v1R = a1 * s1R + a2 * v3R;
-    float v2R = s2R + a2 * s1R + a3 * v3R;
-    bs.s1[1] = v1R + v1R - s1R;
-    bs.s2[1] = v2R + v2R - s2R;
-    xR = m0 * xR + m1 * v1R + m2 * v2R;
+      float s1R = bs.s1[1], s2R = bs.s2[1];
+      float v3R = xR - s2R;
+      float v1R = a1 * s1R + a2 * v3R;
+      float v2R = s2R + a2 * s1R + a3 * v3R;
+      bs.s1[1] = v1R + v1R - s1R;
+      bs.s2[1] = v2R + v2R - s2R;
+      xR = m0 * xR + m1 * v1R + m2 * v2R;
+    }
+    bufL[i] = xL;
+    bufR[i] = xR;
   }
+}
+
+__attribute__((noinline)) static void processMasterEqSample(float &xL, float &xR) {
+  processMasterEqBlock(&xL, &xR, 1);
 }
 
 // ============================================================================
@@ -2087,6 +2472,7 @@ struct DriveCoeffs {
 constexpr int INST_DRIVE_STATE_SLOTS = NUM_INSTRUMENTS * 2;
 static DriveChanState instDriveCh[INST_DRIVE_STATE_SLOTS][2];
 static DriveCoeffs instDriveCoeffs[NUM_INSTRUMENTS];
+static uint16_t instDriveStereoDirtyMask = 0;
 
 static constexpr int TRACK_DRIVE_CHANNELS = NUM_STEREO_AUDIO_TRACKS * 2 + NUM_MONO_AUDIO_TRACKS; // 12
 static DriveChanState trackDrivePool[TRACK_DRIVE_CHANNELS];
@@ -2123,7 +2509,7 @@ FLASHMEM __attribute__((noinline)) static void configureDriveCoeffs(DriveCoeffs 
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static float stepDriveChannel(DriveChanState &st, const DriveCoeffs &c, float x) {
+static inline float stepDriveChannelInline(DriveChanState &st, const DriveCoeffs &c, float x) {
   st.hpState += 0.0050f * (x - st.hpState);
   float clean = x - st.hpState;
   st.bodyLp += 0.0308f * (clean - st.bodyLp);
@@ -2140,6 +2526,10 @@ __attribute__((noinline)) static float stepDriveChannel(DriveChanState &st, cons
   return (1.0f - mix) * x + mix * st.postLp2;
 }
 
+__attribute__((noinline)) static float stepDriveChannel(DriveChanState &st, const DriveCoeffs &c, float x) {
+  return stepDriveChannelInline(st, c, x);
+}
+
 FLASHMEM void resetInstDriveState(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   int capSlot = NUM_INSTRUMENTS + instIdx;
@@ -2149,7 +2539,41 @@ FLASHMEM void resetInstDriveState(int instIdx) {
   instDriveCoeffs[instIdx] = DriveCoeffs{};
   instDriveCh[capSlot][0] = DriveChanState{};
   instDriveCh[capSlot][1] = DriveChanState{};
+  instDriveStereoDirtyMask &= (uint16_t)~((1u << instIdx) | (1u << capSlot));
   restoreIrq(irq);
+}
+
+static bool cachedPureInstHasAux = false;
+static float cachedPureInstChorSend = 0.0f;
+static float cachedPureInstDlySend = 0.0f;
+static float cachedPureInstVerbSend = 0.0f;
+
+FLASHMEM static void refreshPureInstAuxCache() {
+  cachedPureInstHasAux = false;
+  cachedPureInstChorSend = 0.0f;
+  cachedPureInstDlySend = 0.0f;
+  cachedPureInstVerbSend = 0.0f;
+  const float ic = (instChorPct > 0 && masterChorPct > 0) ? ((float)instChorPct * 0.01f) : 0.0f;
+  const float id = (instDlyPct  > 0 && masterDlyPct  > 0) ? ((float)instDlyPct  * 0.01f) : 0.0f;
+  const float iv = (instVerbPct > 0 && masterVerbPct > 0) ? computeReverbMix(instVerbPct) : 0.0f;
+  const float icEff = (ic > 0.0f) ? max(0.0f, ic - (float)masterChorPct * 0.01f) : 0.0f;
+  const float idEff = (id > 0.0f) ? max(0.0f, id - (float)masterDlyPct  * 0.01f) : 0.0f;
+  const float ivEff = (iv > 0.0f) ? max(0.0f, iv - masterVerbTargetMix) : 0.0f;
+  if (icEff > 0.0f || idEff > 0.0f || ivEff > 0.0f) {
+    const uint8_t effChor = max(masterChorPct, instChorPct);
+    const uint8_t effDly  = max(masterDlyPct,  instDlyPct);
+    const uint8_t effVerb = max(masterVerbPct, instVerbPct);
+    cachedPureInstHasAux = true;
+    if (icEff > 0.0f && effChor > 0) {
+      cachedPureInstChorSend = icEff / ((float)effChor * 0.01f);
+    }
+    if (idEff > 0.0f && effDly > 0) {
+      cachedPureInstDlySend = (idEff * (1.0f - 0.25f * icEff)) / ((float)effDly * 0.01f);
+    }
+    if (ivEff > 0.0f && effVerb > 0) {
+      cachedPureInstVerbSend = (ivEff * (1.0f - 0.25f * icEff) * (1.0f - 0.12f * idEff)) / computeReverbMix(effVerb);
+    }
+  }
 }
 
 FLASHMEM static void syncSharedAuxTanksSlow() {
@@ -2171,11 +2595,12 @@ FLASHMEM static void syncSharedAuxTanksSlow() {
   if (effVerb != verb.curPct || effVerb == 0) {
     configureReverbUnit(verb, effVerb, effVerb == 0);
   }
+  refreshPureInstAuxCache();
 }
 
 static int16_t instWowPoolRam1[2][TAPE_WOW_DELAY_LEN];
 static int16_t instFlutPoolRam1[2][TAPE_FLUTTER_DELAY_LEN];
-static int16_t instFirPool[2][TAPE_FIR_TAPS];
+alignas(4) static int16_t instFirPool[2][TAPE_FIR_STRIDE];
 static TapeChanState instTapeChanPool[2];
 static CompChanState instCompChanPool[2];
 static TapeUnit instTape = {
@@ -2198,6 +2623,7 @@ FLASHMEM void resetInstFxState() {
   for (int i = 0; i < NUM_INSTRUMENTS; i++) {
     instDriveCoeffs[i] = DriveCoeffs{};
   }
+  instDriveStereoDirtyMask = 0;
   instChorPct = 0;
   instDlyPct = 0;
   instDfbPct = 0;
@@ -2228,6 +2654,56 @@ float processInstDriveChannelSample(int instIdx, int ch, uint8_t drivePct, float
 
 float processInstDriveSample(int instIdx, uint8_t drivePct, float x) {
   return processInstDriveChannelSample(instIdx, 0, drivePct, x);
+}
+
+void processInstDriveBlock(int instIdx, uint8_t drivePct, int32_t *bufL, int32_t *bufR, int numFrames) {
+  if (drivePct == 0 || instIdx < 0 || instIdx >= INST_DRIVE_STATE_SLOTS || numFrames <= 0) {
+    return;
+  }
+  DriveCoeffs &c = instDriveCoeffs[instIdx & (NUM_INSTRUMENTS - 1)];
+  if (c.cachedPct != drivePct) {
+    configureDriveCoeffs(c, drivePct);
+  }
+  bool allMono = true;
+  for (int i = 0; i < numFrames; i++) {
+    if (bufL[i] != bufR[i]) {
+      allMono = false;
+      break;
+    }
+  }
+  const uint16_t slotBit = (uint16_t)(1u << instIdx);
+  DriveChanState &stL = instDriveCh[instIdx][0];
+  DriveChanState &stR = instDriveCh[instIdx][1];
+  if (allMono && (instDriveStereoDirtyMask & slotBit) == 0u) {
+    const DriveCoeffs coeff = c;
+    DriveChanState sL = stL;
+    for (int i = 0; i < numFrames; i++) {
+      float xL = (float)bufL[i] * (1.0f / 32768.0f);
+      int32_t outS = (int32_t)(stepDriveChannelInline(sL, coeff, xL) * 32768.0f);
+      bufL[i] = outS;
+      bufR[i] = outS;
+    }
+    stL = sL;
+    stR = sL;
+    return;
+  }
+  const DriveCoeffs coeff = c;
+  DriveChanState sL = stL;
+  DriveChanState sR = stR;
+  for (int i = 0; i < numFrames; i++) {
+    float xL = (float)bufL[i] * (1.0f / 32768.0f);
+    float xR = (float)bufR[i] * (1.0f / 32768.0f);
+    bufL[i] = (int32_t)(stepDriveChannelInline(sL, coeff, xL) * 32768.0f);
+    bufR[i] = (int32_t)(stepDriveChannelInline(sR, coeff, xR) * 32768.0f);
+  }
+  stL = sL;
+  stR = sR;
+  if (!allMono) {
+    instDriveStereoDirtyMask |= slotBit;
+  } else if (fabsf(stL.postLp2 - stR.postLp2) < 1e-5f && fabsf(stL.hpState - stR.hpState) < 1e-5f) {
+    stR = stL;
+    instDriveStereoDirtyMask &= (uint16_t)~slotBit;
+  }
 }
 
 FLASHMEM __attribute__((noinline)) static void applyInstFxParamsSlow(
@@ -2304,38 +2780,55 @@ bool isInstFxChainEnabled() {
          (instCompBusPct > 0 && instComp.enabled);
 }
 
-FLASHMEM bool instNeedsSharedAuxSend() {
+bool instNeedsSharedAuxSend() {
   const bool chorDeferred = (instChorPct > 0) &&
-                            !(masterChorPct == 0 && trackChorPct == 0 && inChorPct == 0 && chor.enabled);
+                            !(masterChorPct == 0 && trackChorPct == 0 && inChorPct == 0 && chor.enabled) &&
+                            (masterChorPct == 0 || instChorPct > masterChorPct);
   const bool dlyDeferred  = (instDlyPct > 0) &&
-                            !(masterDlyPct == 0 && trackDlyPct == 0 && inDlyPct == 0 && dly.enabled);
-  const bool verbDeferred = (instVerbPct > 0) && !isInstReverbBusActive();
+                            !(masterDlyPct == 0 && trackDlyPct == 0 && inDlyPct == 0 && dly.enabled) &&
+                            (masterDlyPct == 0 || instDlyPct > masterDlyPct);
+  const bool verbDeferred = (instVerbPct > 0) && !isInstReverbBusActive() &&
+                            (masterVerbPct == 0 || instVerbPct > masterVerbPct);
   return chorDeferred || dlyDeferred || verbDeferred;
+}
+
+void processInstFxBlock(float *xL, float *xR, int numFrames,
+                        float *outPureAuxWetL,
+                        float *outPureAuxWetR,
+                        float *outAuxDryTrim) {
+  if (numFrames <= 0) return;
+  if (outPureAuxWetL) memcpy(outPureAuxWetL, xL, (size_t)numFrames * sizeof(float));
+  if (outPureAuxWetR) memcpy(outPureAuxWetR, xR, (size_t)numFrames * sizeof(float));
+
+  float dryTrim = 1.0f;
+  if (instChorPct > 0 && masterChorPct == 0 && trackChorPct == 0 && inChorPct == 0 && chor.enabled) {
+    dryTrim *= (1.0f - 0.25f * chor.curWetMix);
+    processChorusBlock(chor, xL, xR, numFrames, 2.0f, nullptr, 0.0f, false);
+  }
+  if (instDlyPct  > 0 && masterDlyPct  == 0 && trackDlyPct  == 0 && inDlyPct  == 0 && dly.enabled) {
+    dryTrim *= (1.0f - 0.12f * dly.curWetMix);
+    processDelayBlock(dly, xL, xR, numFrames, 2.0f, nullptr, 0.0f, false);
+  }
+  if (isInstReverbBusActive()) {
+    dryTrim *= (1.0f - 0.18f * verb.curMix);
+    processReverbBlock(verb, xL, xR, numFrames, 2.0f, nullptr, 0.0f, false);
+  }
+  if (outPureAuxWetL) {
+    for (int i = 0; i < numFrames; i++) outPureAuxWetL[i] = xL[i] - dryTrim * outPureAuxWetL[i];
+  }
+  if (outPureAuxWetR) {
+    for (int i = 0; i < numFrames; i++) outPureAuxWetR[i] = xR[i] - dryTrim * outPureAuxWetR[i];
+  }
+  if (outAuxDryTrim) *outAuxDryTrim = dryTrim;
+  if (instTapeBusPct > 0 && instTape.enabled) processTapeBlock(instTape, xL, xR, numFrames, true);
+  if (instCompBusPct > 0 && instComp.enabled) processCompBlock(instComp, xL, xR, numFrames, true);
 }
 
 void processInstFxSample(float &xL, float &xR,
                          float *outPureAuxWetL,
                          float *outPureAuxWetR,
                          float *outAuxDryTrim) {
-  const float preL = xL, preR = xR;
-  float dryTrim = 1.0f;
-  if (instChorPct > 0 && masterChorPct == 0 && trackChorPct == 0 && inChorPct == 0 && chor.enabled) {
-    dryTrim *= (1.0f - 0.25f * chor.curWetMix);
-    processChorusSample(xL, xR);
-  }
-  if (instDlyPct  > 0 && masterDlyPct  == 0 && trackDlyPct  == 0 && inDlyPct  == 0 && dly.enabled) {
-    dryTrim *= (1.0f - 0.12f * dly.curWetMix);
-    processDelaySample(xL, xR);
-  }
-  if (isInstReverbBusActive()) {
-    dryTrim *= (1.0f - 0.18f * verb.curMix);
-    processReverbSample(xL, xR);
-  }
-  if (outPureAuxWetL) *outPureAuxWetL = xL - dryTrim * preL;
-  if (outPureAuxWetR) *outPureAuxWetR = xR - dryTrim * preR;
-  if (outAuxDryTrim)  *outAuxDryTrim  = dryTrim;
-  if (instTapeBusPct > 0 && instTape.enabled) processTapeUnit(instTape, xL, xR, true);
-  if (instCompBusPct > 0 && instComp.enabled) processCompUnit(instComp, xL, xR, true);
+  processInstFxBlock(&xL, &xR, 1, outPureAuxWetL, outPureAuxWetR, outAuxDryTrim);
 }
 
 // ============================================================================
@@ -2349,7 +2842,7 @@ DMAMEM static int16_t inputWowPoolDma[2][TAPE_WOW_DELAY_LEN];
 DMAMEM static int16_t inputFlutPoolDma[2][TAPE_FLUTTER_DELAY_LEN];
 static int16_t inputWowPoolRam1[2][TAPE_WOW_DELAY_LEN];
 static int16_t inputFlutPoolRam1[2][TAPE_FLUTTER_DELAY_LEN];
-static int16_t inputFirPool[4][TAPE_FIR_TAPS];
+alignas(4) static int16_t inputFirPool[4][TAPE_FIR_STRIDE];
 static TapeChanState inputTapeChanPool[4];
 static CompChanState inputCompChanPool[4];
 
@@ -2458,7 +2951,7 @@ static inline int16_t floatToClippedInt16(float x) {
   return (int16_t)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
 }
 
-FLASHMEM __attribute__((noinline)) static void processAudioInputFxBlockSlow(
+__attribute__((noinline)) static void processAudioInputFxBlockSlow(
     AudioInputFxBlockCtx &inCtx,
     const AudioTrackFxParams &fx, float tgtGain,
     bool hasInsert, bool hasOutGain, bool anyInlineTank,
@@ -2534,34 +3027,50 @@ FLASHMEM __attribute__((noinline)) static void processAudioInputFxBlockSlow(
   }
 
   auto runStrip = [&](int stripIdx, bool runTank, bool stereoPacked, bool packedActive,
-                      int16_t *bL, int16_t *bR, uint32_t *uFrames) FLASHMEM -> float {
+                      int16_t *bL, int16_t *bR, uint32_t *uFrames) -> float {
     constexpr float IN_GAIN_GLIDE = 1.0f - __builtin_expf(-1000.0f / (5.0f * (float)SAMPLE_RATE_HZ));
     float g = inputOutCurGain[stripIdx];
     const bool applyGain = (g != 1.0f || tgtGain != 1.0f);
     DriveChanState *drv = &inputDrivePool[stripIdx * 2];
     TapeUnit &tapeU = inputTape[stripIdx];
     CompUnit &compU = inputComp[stripIdx];
+    float xBufL[AUDIO_BLOCK_SAMPLES];
+    float xBufR[AUDIO_BLOCK_SAMPLES];
+    if (fx.drive > 0) {
+      const DriveCoeffs coeff = inputDriveCoeffs;
+      DriveChanState stL = drv[0];
+      DriveChanState stR = drv[1];
+      for (int i = 0; i < (int)AUDIO_BLOCK_SAMPLES; i++) {
+        int16_t inL0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] & 0xFFFF) : 0) : bL[i];
+        int16_t inR0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] >> 16) : 0) : bR[i];
+        xBufL[i] = stepDriveChannelInline(stL, coeff, (float)inL0 * (1.0f / 32768.0f));
+        xBufR[i] = stepDriveChannelInline(stR, coeff, (float)inR0 * (1.0f / 32768.0f));
+      }
+      drv[0] = stL;
+      drv[1] = stR;
+    } else {
+      for (int i = 0; i < (int)AUDIO_BLOCK_SAMPLES; i++) {
+        int16_t inL0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] & 0xFFFF) : 0) : bL[i];
+        int16_t inR0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] >> 16) : 0) : bR[i];
+        xBufL[i] = (float)inL0 * (1.0f / 32768.0f);
+        xBufR[i] = (float)inR0 * (1.0f / 32768.0f);
+      }
+    }
+    if (runTank) {
+      if (inCtx.inlineChor) processChorusBlock(chor, xBufL, xBufR, AUDIO_BLOCK_SAMPLES, 2.0f, nullptr, 0.0f, false);
+      if (inCtx.inlineDly)  processDelayBlock(dly, xBufL, xBufR, AUDIO_BLOCK_SAMPLES, 2.0f, nullptr, 0.0f, false);
+      if (inCtx.inlineVerb) processReverbBlock(verb, xBufL, xBufR, AUDIO_BLOCK_SAMPLES, 2.0f, nullptr, 0.0f, false);
+    }
+    if (fx.tape > 0 && tapeU.enabled) {
+      processTapeBlock(tapeU, xBufL, xBufR, AUDIO_BLOCK_SAMPLES, true);
+    }
+    if (fx.comp > 0 && compU.enabled) {
+      processCompBlock(compU, xBufL, xBufR, AUDIO_BLOCK_SAMPLES, true);
+    }
     float outPeak = 0.0f;
     for (int i = 0; i < (int)AUDIO_BLOCK_SAMPLES; i++) {
-      int16_t inL0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] & 0xFFFF) : 0) : bL[i];
-      int16_t inR0 = stereoPacked ? (packedActive ? (int16_t)(uFrames[i] >> 16) : 0) : bR[i];
-      float xL = (float)inL0 * (1.0f / 32768.0f);
-      float xR = (float)inR0 * (1.0f / 32768.0f);
-      if (fx.drive > 0) {
-        xL = stepDriveChannel(drv[0], inputDriveCoeffs, xL);
-        xR = stepDriveChannel(drv[1], inputDriveCoeffs, xR);
-      }
-      if (runTank) {
-        if (inCtx.inlineChor) processChorusSample(xL, xR);
-        if (inCtx.inlineDly)  processDelaySample(xL, xR);
-        if (inCtx.inlineVerb) processReverbSample(xL, xR);
-      }
-      if (fx.tape > 0 && tapeU.enabled) {
-        processTapeUnit(tapeU, xL, xR, true);
-      }
-      if (fx.comp > 0 && compU.enabled) {
-        processCompUnit(compU, xL, xR, true);
-      }
+      float xL = xBufL[i];
+      float xR = xBufR[i];
       if (applyGain) {
         g += (tgtGain - g) * IN_GAIN_GLIDE;
         xL *= g;
@@ -2754,9 +3263,10 @@ FLASHMEM __attribute__((noinline)) static void updateTrackAuxTankTargets(uint8_t
   syncSharedAuxTanksSlow();
 }
 
-FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint8_t audibleTrackMask) {
+__attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint8_t audibleTrackMask) {
   uint8_t maxChor = 0, maxDly = 0, maxDfb = 0, maxVerb = 0;
   bool anyCfgChor = false, anyCfgDly = false, anyCfgVerb = false;
+#pragma GCC unroll 1
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     const AudioTrackFxParams &fx = trackFxCfg[t];
     if (fx.chorus > 0) anyCfgChor = true;
@@ -2830,7 +3340,7 @@ void syncAudioTrackAuxTargets(uint8_t audibleTrackMask) {
   syncAudioTrackAuxTargetsSlow(audibleTrackMask);
 }
 
-FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
+__attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
     AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask,
     uint8_t audibleTrackMask, bool instAuxAvailable,
     AudioInputFxBlockCtx *inCtx) {
@@ -2841,6 +3351,7 @@ FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
   }
 
   uint8_t maxChor = 0, maxDly = 0, maxDfb = 0, maxVerb = 0;
+#pragma GCC unroll 1
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     ctx.dryTrim[t] = 1.0f;
     const AudioTrackFxParams &fx = trackFxCfg[t];
@@ -2906,6 +3417,7 @@ FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
   float sumC = 0.0f, sumD = 0.0f;
   float sumCD = 0.0f, sumCV = 0.0f, sumDV = 0.0f;
 
+#pragma GCC unroll 1
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     if ((ctx.auxSendMask & (uint8_t)(1u << t)) == 0) continue;
     const AudioTrackFxParams &fx = trackFxCfg[t];
@@ -3019,45 +3531,87 @@ FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
 void prepareAudioTrackFxBlock(AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask,
                               uint8_t audibleTrackMask, bool instAuxAvailable,
                               AudioInputFxBlockCtx *inCtx) {
-  if (!trackFxAnyConfigured && !instAuxAvailable &&
+  if (!trackFxAnyConfigured &&
       (trackChorPct | trackDlyPct | trackDfbPct | trackVerbPct |
        inChorPct | inDlyPct | inVerbPct) == 0 &&
       trackChorTailSamples <= 0 && trackDlyTailSamples <= 0 && trackVerbTailSamples <= 0 &&
       !(verb.enabled && verbOwner == VERB_OWNER_TRACK)) {
-    ctx = AudioTrackFxBlockCtx{};
+    memset(&ctx, 0, sizeof(ctx));
     if (inCtx) {
-      *inCtx = AudioInputFxBlockCtx{};
+      memset(inCtx, 0, sizeof(*inCtx));
       inCtx->dryTrim = 1.0f;
+    }
+    if (instAuxAvailable && cachedPureInstHasAux) {
+      ctx.hasInstAux   = true;
+      ctx.instChorSend = cachedPureInstChorSend;
+      ctx.instDlySend  = cachedPureInstDlySend;
+      ctx.instVerbSend = cachedPureInstVerbSend;
     }
     return;
   }
   prepareAudioTrackFxBlockSlow(ctx, processTrackMask, audibleTrackMask, instAuxAvailable, inCtx);
 }
 
-void processAudioTrackInsertSample(int trackIdx, bool stereo, float &sl, float &sr) {
-  if (trackIdx < 0 || trackIdx >= NUM_AUDIO_TRACKS) return;
+void processAudioTrackInsertBlock(int trackIdx, bool stereo, float *sl, float *sr, int numFrames) {
+  if (trackIdx < 0 || trackIdx >= NUM_AUDIO_TRACKS || numFrames <= 0) return;
   const AudioTrackFxParams &fx = trackFxCfg[trackIdx];
-  float xL = sl * (1.0f / 32768.0f);
-  float xR = sr * (1.0f / 32768.0f);
-
   if (fx.drive > 0) {
-    DriveCoeffs &c = trackDriveCoeffs[trackIdx];
-    if (c.cachedPct != fx.drive) {
-      configureDriveCoeffs(c, fx.drive);
+    DriveCoeffs &cRef = trackDriveCoeffs[trackIdx];
+    if (cRef.cachedPct != fx.drive) {
+      configureDriveCoeffs(cRef, fx.drive);
     }
-    int baseCh = trackDriveBaseChan(trackIdx);
-    xL = stepDriveChannel(trackDrivePool[baseCh], c, xL);
-    xR = stereo ? stepDriveChannel(trackDrivePool[baseCh + 1], c, xR) : xL;
+    const DriveCoeffs coeff = cRef;
+    const int baseCh = trackDriveBaseChan(trackIdx);
+    DriveChanState stL = trackDrivePool[baseCh];
+    if (stereo) {
+      DriveChanState stR = trackDrivePool[baseCh + 1];
+      for (int i = 0; i < numFrames; i++) {
+        sl[i] = stepDriveChannelInline(stL, coeff, sl[i] * (1.0f / 32768.0f));
+        sr[i] = stepDriveChannelInline(stR, coeff, sr[i] * (1.0f / 32768.0f));
+      }
+      trackDrivePool[baseCh + 1] = stR;
+    } else {
+      for (int i = 0; i < numFrames; i++) {
+        float y = stepDriveChannelInline(stL, coeff, sl[i] * (1.0f / 32768.0f));
+        sl[i] = y;
+        sr[i] = y;
+      }
+    }
+    trackDrivePool[baseCh] = stL;
+  } else if (stereo) {
+    for (int i = 0; i < numFrames; i++) {
+      sl[i] *= (1.0f / 32768.0f);
+      sr[i] *= (1.0f / 32768.0f);
+    }
+  } else {
+    for (int i = 0; i < numFrames; i++) {
+      sl[i] *= (1.0f / 32768.0f);
+    }
   }
+
   if (fx.tape > 0 && trackTape[trackIdx].enabled) {
-    processTapeUnit(trackTape[trackIdx], xL, xR, stereo);
+    processTapeBlock(trackTape[trackIdx], sl, sr, numFrames, stereo);
   }
   if (fx.comp > 0 && trackComp[trackIdx].enabled) {
-    processCompUnit(trackComp[trackIdx], xL, xR, stereo);
+    processCompBlock(trackComp[trackIdx], sl, sr, numFrames, stereo);
   }
 
-  sl = xL * 32768.0f;
-  sr = xR * 32768.0f;
+  if (stereo) {
+    for (int i = 0; i < numFrames; i++) {
+      sl[i] *= 32768.0f;
+      sr[i] *= 32768.0f;
+    }
+  } else {
+    for (int i = 0; i < numFrames; i++) {
+      float y = sl[i] * 32768.0f;
+      sl[i] = y;
+      sr[i] = y;
+    }
+  }
+}
+
+void processAudioTrackInsertSample(int trackIdx, bool stereo, float &sl, float &sr) {
+  processAudioTrackInsertBlock(trackIdx, stereo, &sl, &sr, 1);
 }
 
 void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPackedSample,
@@ -3065,6 +3619,29 @@ void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPa
                                 float dlyInL, float dlyInR,
                                 float verbInL, float verbInR,
                                 float &wetOutL, float &wetOutR) {
+  if (!ctx.runChorAux && !ctx.runDlyAux && !ctx.runVerbAux && ctx.auxSendMask == 0 &&
+      chorInL == 0.0f && chorInR == 0.0f &&
+      dlyInL == 0.0f && dlyInR == 0.0f &&
+      verbInL == 0.0f && verbInR == 0.0f) {
+    if (ctx.hasInstAux && instPackedSample != 0u) {
+      constexpr float INST_BUS_SCALE = (2.0f * 0.70794578f / 32768.0f);
+      float iL = (float)(int16_t)(instPackedSample & 0xFFFF) * INST_BUS_SCALE;
+      float iR = (float)(int16_t)(instPackedSample >> 16) * INST_BUS_SCALE;
+      masterChorAuxBoostL = ctx.instChorSend * iL;
+      masterChorAuxBoostR = ctx.instChorSend * iR;
+      masterDlyAuxBoostL  = ctx.instDlySend  * iL;
+      masterDlyAuxBoostR  = ctx.instDlySend  * iR;
+      masterVerbAuxBoostL = ctx.instVerbSend * iL;
+      masterVerbAuxBoostR = ctx.instVerbSend * iR;
+    } else {
+      masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
+      masterDlyAuxBoostL  = masterDlyAuxBoostR  = 0.0f;
+      masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
+    }
+    wetOutL = 0.0f;
+    wetOutR = 0.0f;
+    return;
+  }
   if (ctx.hasInstAux) {
     constexpr float INST_BUS_SCALE = (2.0f * 0.70794578f / 32768.0f); // unpacks +6 dB >>1 aux bus into -3 dB mix scale
     float iL = (float)(int16_t)(instPackedSample & 0xFFFF) * INST_BUS_SCALE;
@@ -3124,6 +3701,58 @@ void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPa
   wetOutR = wR * 32768.0f;
 }
 
+void processMasterFxBlock(float *mixL, float *mixR, int numFrames,
+                          const uint32_t *instAuxPacked,
+                          float instChorSend, float instDlySend, float instVerbSend) {
+  if (numFrames <= 0) return;
+  const bool doChor = (masterChorPct > 0) && chor.enabled;
+  const bool doDlay = (masterDlyPct  > 0) && dly.enabled;
+  const bool doVerb = isMasterReverbBusActive();
+  const bool doTape = masterTape.enabled;
+  const bool doComp = masterComp.enabled;
+  const bool doEq   = masterEq.active;
+  if (!doChor && !doDlay && !doVerb && !doTape && !doComp && !doEq) {
+    masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
+    masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
+    masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
+    return;
+  }
+
+  for (int i = 0; i < numFrames; i++) {
+    mixL[i] *= (1.0f / 32768.0f);
+    mixR[i] *= (1.0f / 32768.0f);
+  }
+
+  constexpr float INST_BUS_SCALE = (2.0f * 0.70794578f / 32768.0f);
+  if (doChor) {
+    const bool hasAux = (instAuxPacked != nullptr) && (instChorSend > 0.0f);
+    processChorusBlock(chor, mixL, mixR, numFrames, (float)masterChorPct * 0.01f,
+                       hasAux ? instAuxPacked : nullptr, instChorSend * INST_BUS_SCALE, false);
+  }
+  if (doDlay) {
+    const bool hasAux = (instAuxPacked != nullptr) && (instDlySend > 0.0f);
+    processDelayBlock(dly, mixL, mixR, numFrames, (float)masterDlyPct * 0.01f,
+                      hasAux ? instAuxPacked : nullptr, instDlySend * INST_BUS_SCALE, false);
+  }
+  if (doVerb) {
+    const bool hasAux = (instAuxPacked != nullptr) && (instVerbSend > 0.0f);
+    processReverbBlock(verb, mixL, mixR, numFrames, masterVerbTargetMix,
+                       hasAux ? instAuxPacked : nullptr, instVerbSend * INST_BUS_SCALE, false);
+  }
+  if (doTape) processTapeBlock(masterTape, mixL, mixR, numFrames, true);
+  if (doComp) processCompBlock(masterComp, mixL, mixR, numFrames, true);
+  if (doEq)   processMasterEqBlock(mixL, mixR, numFrames);
+
+  masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
+  masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
+  masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
+
+  for (int i = 0; i < numFrames; i++) {
+    mixL[i] *= 32768.0f;
+    mixR[i] *= 32768.0f;
+  }
+}
+
 void processMasterFx(float &mixL, float &mixR) {
   const bool doChor = (masterChorPct > 0) && chor.enabled;
   const bool doDlay = (masterDlyPct  > 0) && dly.enabled;
@@ -3138,11 +3767,9 @@ void processMasterFx(float &mixL, float &mixR) {
     return;
   }
 
-  // Normalize 16-bit full-scale mix bus to [-1.0f, +1.0f]
   float xL = mixL * (1.0f / 32768.0f);
   float xR = mixR * (1.0f / 32768.0f);
 
-  // Signal chain: Chorus -> Delay -> Reverb -> Tape -> Comp -> 3-Band EQ
   if (doChor) processMasterChorusSample(xL, xR);
   if (doDlay) processMasterDelaySample(xL, xR);
   if (doVerb) processMasterReverbSample(xL, xR);

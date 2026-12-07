@@ -228,13 +228,13 @@ static Sf2PreRollMeta sf2PreRollInfo[SF2_PREROLL_SLOTS];
 DMAMEM Sf2Zone sf2ZonePool[SF2_MAX_ZONES];
 DMAMEM static uint8_t sf2InstZoneIds[NUM_INSTRUMENTS][SF2_MAX_ZONES_PER_INST];
 DMAMEM static uint8_t sf2ZoneModGroup[SF2_MAX_ZONES];
-DMAMEM static Sf2ModRule sf2ModPool[SF2_MAX_MOD_POOL];
+static Sf2ModRule sf2ModPool[SF2_MAX_MOD_POOL];
 DMAMEM static uint8_t sf2InstModIds[NUM_INSTRUMENTS][SF2_MAX_MOD_RULES_PER_INST];
 DMAMEM static char sf2SlotFile[NUM_INSTRUMENTS][SAMPLER_FILE_MAX];
 
 static char sf2SlotDir[NUM_INSTRUMENTS][SAMPLER_DIR_MAX];
 static Sf2SlotMeta sf2Slots[NUM_INSTRUMENTS];
-static Sf2ZoneAux sf2ZoneAux[SF2_MAX_ZONES];
+DMAMEM static Sf2ZoneAux sf2ZoneAux[SF2_MAX_ZONES];
 static uint8_t sf2CcVal[NUM_INSTRUMENTS][128];
 static uint32_t sf2UsedCcMask[NUM_INSTRUMENTS][4] = {};
 static uint16_t sf2PitchWheel14[NUM_INSTRUMENTS] = {};
@@ -889,7 +889,7 @@ FLASHMEM static void applySf2GenRecord(Sf2GenState &st, uint16_t oper, int16_t a
 
 FLASHMEM static uint8_t sf2TimecentsToAttack127(int32_t tc) {
   if (tc <= -11500) return 0;
-  float sec = powf(2.0f, constrain((float)tc, -12000.0f, 4000.0f) * (1.0f / 1200.0f));
+  float sec = expf(constrain((float)tc, -12000.0f, 4000.0f) * (0.693147181f / 1200.0f));
   float norm = sqrtf(constrain((sec - 0.0008f) * (1.0f / 4.9992f), 0.0f, 1.0f));
   return (uint8_t)constrain((int)(norm * 127.0f + 0.5f), 0, 127);
 }
@@ -1574,7 +1574,7 @@ static inline float sf2ShapeCurve01(float u, uint8_t curveType) {
   return u;
 }
 
-FLASHMEM static float sf2EvalModSource(int instIdx, uint16_t oper, uint8_t note, uint8_t velocity) {
+static float sf2EvalModSource(int instIdx, uint16_t oper, uint8_t note, uint8_t velocity) {
   if (oper == 0u) return 1.0f; // SF2 No-Controller = 1.0 unity
   const uint8_t idx = (uint8_t)(oper & 0x7Fu);
   const bool isCc = (oper & 0x0080u) != 0;
@@ -1694,7 +1694,7 @@ FLASHMEM static void sf2AccumulateVoiceMods(int instIdx, uint8_t voiceModGroup,
   }
 }
 
-FLASHMEM static void sf2ApplyVoiceMods(FmVoice &v, Sf2VoiceRuntime &sv, const Sf2Zone &z,
+static void sf2ApplyVoiceMods(FmVoice &v, Sf2VoiceRuntime &sv, const Sf2Zone &z,
                                        const FmPatch &p, uint8_t defOvrMask, bool isNoteOn) {
   Sf2EvalMods mods;
   sf2AccumulateVoiceMods((int)v.instIdx, sv.modGroup, v.note, v.velocity, mods);
@@ -2314,7 +2314,7 @@ FLASHMEM static bool loadSf2PresetForSlot(int instIdx, FsFile &f,
       // SF2 initialAttenuation: 0.04 dB per centibel (matches FluidSynth / E-MU real-world balance)
       int32_t attenCb = max(0L, (int32_t)iZone.attenCb + (int32_t)pZone.attenCb);
       float attenDb = (float)attenCb * 0.04f;
-      float linGain = (attenDb >= 72.0f) ? 0.0f : powf(10.0f, -attenDb * (1.0f / 20.0f));
+      float linGain = (attenDb >= 72.0f) ? 0.0f : expf(-attenDb * 0.115129255f);
       uint8_t gainQ7 = (uint8_t)constrain((int)(linGain * 128.0f + 0.5f), 1, 180);
 
       int32_t dlyVolTc = (int32_t)iZone.delayVolTc + (int32_t)pZone.delayVolTc;
@@ -2355,7 +2355,7 @@ FLASHMEM static bool loadSf2PresetForSlot(int instIdx, FsFile &f,
         lfoFreqC = -535; // Default ~6.0 Hz natural vibrato rate when live CC1 Mod Wheel is raised
       }
 
-      float susLin = (susCb >= 960) ? 0.0f : powf(10.0f, -(float)susCb * (1.0f / 200.0f));
+      float susLin = (susCb >= 960) ? 0.0f : expf(-(float)susCb * 0.0115129255f);
 
       uint8_t atk127  = sf2TimecentsToAttack127(atkTc);
       uint8_t hold127 = sf2TimecentsToHold127(holdTc);
@@ -2906,28 +2906,9 @@ FLASHMEM int sf2MatchNoteZones(int instIdx, uint8_t note, uint8_t velocity, uint
   return matched;
 }
 
-FLASHMEM bool sf2PrepareZoneVoiceOn(int instIdx, uint8_t zonePoolIdx, bool allowSdIo,
-                                    uint8_t &outEvStreamTag, uint16_t &outEvStreamGen) {
-  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || zonePoolIdx >= SF2_MAX_ZONES) return false;
-  const Sf2SlotMeta &meta = sf2Slots[instIdx];
-  if (!meta.valid) return false;
-  const Sf2Zone &z = sf2ZonePool[zonePoolIdx];
-  const uint32_t totalF = z.totalFrames;
-  if (totalF == 0) return false;
-
-  // Fast Path (< 1 us, 0 SD I/O — works directly in 250 us MIDI ISR & 2.9 ms Audio ISR!):
-  // Zone has its initial 640 frames cached in uncached RAM1 sf2PreRoll.
-  if (z.preRollSlot < SF2_PREROLL_SLOTS) {
-    outEvStreamTag = zonePoolIdx;
-    outEvStreamGen = 0u; // 0 = Pre-Roll Immediate Mode
-    return true;
-  }
-
-  // Fallback for 33rd+ uncached zone in large chromatic / drum SoundFonts: defer to loop() when in ISR
-  if (!allowSdIo) {
-    return false;
-  }
-
+FLASHMEM __attribute__((noinline)) static bool sf2PrepareZoneVoiceOnSdSlow(
+    int instIdx, uint8_t zonePoolIdx, const Sf2SlotMeta &meta, const Sf2Zone &z, uint32_t totalF,
+    uint8_t &outEvStreamTag, uint16_t &outEvStreamGen) {
   char fullPath[SAMPLER_PATH_MAX];
   resolveSf2FullPath(instIdx, fullPath, sizeof(fullPath));
   const FmPatch &p = fmSynthPatch(instIdx);
@@ -2956,7 +2937,31 @@ FLASHMEM bool sf2PrepareZoneVoiceOn(int instIdx, uint8_t zonePoolIdx, bool allow
   return true;
 }
 
-FLASHMEM void sf2InitVoiceInIsr(int voiceIdx, FmVoice &v, const FmPatch &p,
+bool sf2PrepareZoneVoiceOn(int instIdx, uint8_t zonePoolIdx, bool allowSdIo,
+                                    uint8_t &outEvStreamTag, uint16_t &outEvStreamGen) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || zonePoolIdx >= SF2_MAX_ZONES) return false;
+  const Sf2SlotMeta &meta = sf2Slots[instIdx];
+  if (!meta.valid) return false;
+  const Sf2Zone &z = sf2ZonePool[zonePoolIdx];
+  const uint32_t totalF = z.totalFrames;
+  if (totalF == 0) return false;
+
+  // Fast Path (< 1 us, 0 SD I/O — works directly in 250 us MIDI ISR & 2.9 ms Audio ISR!):
+  // Zone has its initial 640 frames cached in uncached RAM1 sf2PreRoll.
+  if (z.preRollSlot < SF2_PREROLL_SLOTS) {
+    outEvStreamTag = zonePoolIdx;
+    outEvStreamGen = 0u; // 0 = Pre-Roll Immediate Mode
+    return true;
+  }
+
+  // Fallback for 33rd+ uncached zone in large chromatic / drum SoundFonts: defer to loop() when in ISR
+  if (!allowSdIo) {
+    return false;
+  }
+  return sf2PrepareZoneVoiceOnSdSlow(instIdx, zonePoolIdx, meta, z, totalF, outEvStreamTag, outEvStreamGen);
+}
+
+void sf2InitVoiceInIsr(int voiceIdx, FmVoice &v, const FmPatch &p,
                                 uint8_t evStreamTag, uint16_t evStreamGen,
                                 bool wasActiveSf2) {
   if (voiceIdx < 0 || voiceIdx >= NUM_FM_VOICES || evStreamTag >= SF2_MAX_ZONES) {

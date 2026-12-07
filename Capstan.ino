@@ -29,6 +29,7 @@
 #include "src/midi_in.h"
 #include "src/midi_usb.h"
 #include "src/midi_seq.h"
+#include "src/midi_perf.h"
 
 AudioInputI2S        i2sIn;
 LooperEngine         engine;
@@ -191,6 +192,16 @@ FLASHMEM static void updateSpeakerFromHeadphones() {
 }
 
 FLASHMEM void setup() {
+  // Enable Cortex-M7 FPU Flush-to-Zero (FZ, bit 24) & Default-NaN (DN, bit 25)
+  // in both SCB_FPDSCR (inherited by every hardware ISR entry) and thread-mode FPSCR
+  // so decaying IIR filter/envelope tails never trigger FPU subnormal microcode traps.
+  *(volatile uint32_t *)0xE000EF3Cu |= 0x03000000u;
+  {
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    fpscr |= 0x03000000u;
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+  }
   Serial.begin(115200);
   if (CrashReport) Serial.print(CrashReport);
   AudioMemory(10);
@@ -259,7 +270,10 @@ FLASHMEM void setup() {
   uiForceRedraw();
 }
 
-void loop() {
+static uint32_t cardCheckAt = 0;
+static uint32_t loadAt = 0;
+
+FLASHMEM void loop() {
   board.chargeGuard();
   loopCount++;
 #if CAPSTAN_DEBUG
@@ -268,7 +282,6 @@ void loop() {
   handlePowerButton(true);
 
   // Hot-swap SD card check when transport is stopped
-  static uint32_t cardCheckAt = 0;
   if (transport.mode == TransportMode::Stopped && recording.mode == Recording::Idle && millis() - cardCheckAt >= 500) {
     cardCheckAt = millis();
 #if CAPSTAN_DEBUG
@@ -294,10 +307,10 @@ void loop() {
   debugStage = "MIDI in & seq";
 #endif
   midiInService();
+  midiPerfService();
   midiSeqService(bpm, midiSeqFocusedTrack(), songSettings().midiThru);
 
   if (LOG_ENGINE_LOAD) {
-    static uint32_t loadAt = 0;
     if (millis() - loadAt >= 5000) {
       loadAt = millis();
       float avg, most;

@@ -21,7 +21,7 @@
 namespace looper {
 
 // 1024-point sine lookup table in cached RAM2 (DMAMEM) — initialized once in fmSynthInit()
-DMAMEM static float sinLut[INST_LUT_SIZE];
+DMAMEM float sinLut[INST_LUT_SIZE];
 
 // Post-Drive Instrument Output Level table (0..100, unity 80, 0.3 dB/step, +6.0 dB at 100) in PROGMEM
 PROGMEM static const float INST_LEVEL_LUT[VOLUME_MAX + 1] = {
@@ -97,16 +97,16 @@ static bool clipboardValid = false;
 static FmInstRuntime instRt[NUM_INSTRUMENTS];
 static float instCurLevel[NUM_INSTRUMENTS];
 static float instFxCurOutLvl = 1.0f;
-DMAMEM static FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
+FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
 
 // 32-voice polyphonic pool: 8 voices max per instrument slot (I01..I08)
 static FmVoice voices[NUM_FM_VOICES];
 static uint32_t voiceCounter = 0;
-static uint32_t noiseRng = 0x9E3779B9u;
+uint32_t instNoiseRng = 0x9E3779B9u;
 static int32_t instFxTailFrames = 0;
 static int32_t instFxSilentBlocks = 0;
 static int32_t instLimTailFrames = 0;
-static int8_t lastFxInst = -1;
+static uint8_t tailFxInstMask = 0;
 static int8_t lastFxMidiTrack = -1;
 static float lastCapFxShare = 0.0f;
 static bool lastInstWantCap = false;
@@ -115,8 +115,10 @@ DMAMEM static float instCapDelayL[LookaheadMonitorLimiter::LOOKAHEAD];
 DMAMEM static float instCapDelayR[LookaheadMonitorLimiter::LOOKAHEAD];
 
 // Audition auto-note-off & Noise Drone Latch/Auto state
+static constexpr int MAX_AUDITION_NOTES = 8;
 static int auditionInst = -1;
-static uint8_t auditionNote = 60;
+static uint8_t auditionNotes[MAX_AUDITION_NOTES] = {};
+static uint8_t auditionCount = 0;
 static uint32_t auditionOffMs = 0;
 static uint8_t latchedDroneMask = 0;
 static uint8_t autoDroneMask = 0;
@@ -193,14 +195,11 @@ FLASHMEM InstType instTypeAt(int typeIdx) {
   return ops ? ops->type : InstType::Fm2Op;
 }
 
+static const InstEngineOps *instEngineLut[NUM_INST_TYPES + 1] = {};
+
 const InstEngineOps *instEngineForType(InstType type) {
-  for (int i = 0; i < NUM_INST_TYPES; i++) {
-    const InstEngineOps *ops = instEngineAt(i);
-    if (ops && ops->type == type) {
-      return ops;
-    }
-  }
-  return nullptr;
+  const uint8_t idx = (uint8_t)type;
+  return (idx <= (uint8_t)NUM_INST_TYPES) ? instEngineLut[idx] : nullptr;
 }
 
 FLASHMEM const char *instTypeName(InstType type) {
@@ -211,154 +210,13 @@ FLASHMEM const char *instTypeName(InstType type) {
 // ============================================================================
 // Shared DSP Utilities for Instrument Engines
 // ============================================================================
-const FmInstEnvRates &instCachedEnvRates(int instIdx) {
-  return instEnvRates[constrain(instIdx, 0, NUM_INSTRUMENTS - 1)];
-}
-
-float instSinLutAt(uint32_t idx) {
-  return sinLut[idx & INST_LUT_MASK];
-}
-
-float instNextWhiteNoise() {
-  uint32_t x = noiseRng;
-  x ^= x << 13;
-  x ^= x >> 17;
-  x ^= x << 5;
-  noiseRng = x;
-  return ((float)(int32_t)x) * (1.0f / 2147483648.0f);
-}
-
-void instAdvanceEnvelope(EnvStage &stage, float &env, float atkInc, float decMul, float susLvl, float relMul) {
-  switch (stage) {
-    case EnvStage::Attack:
-      env += atkInc;
-      if (env >= 1.0f) {
-        env = 1.0f;
-        stage = EnvStage::Decay;
-      }
-      break;
-    case EnvStage::Decay:
-      env = susLvl + (env - susLvl) * decMul;
-      if (fabsf(env - susLvl) < 0.0005f) {
-        env = susLvl;
-        stage = EnvStage::Sustain;
-      }
-      break;
-    case EnvStage::Sustain:
-      env = susLvl;
-      break;
-    case EnvStage::Release:
-      env *= relMul;
-      if (env < 0.0008f) {
-        env = 0.0f;
-        stage = EnvStage::Idle;
-      }
-      break;
-    default:
-      env = 0.0f;
-      break;
-  }
-}
-
-bool instAdvanceVoiceEnvelopes(FmVoice &v) {
-  const FmInstEnvRates &er = instEnvRates[constrain((int)v.instIdx, 0, NUM_INSTRUMENTS - 1)];
-  v.fltAmt = er.fltAmt;
-  instAdvanceEnvelope(v.fltStage, v.fltEnv,
-                      er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
-  instAdvanceEnvelope(v.ampStage, v.ampEnv,
-                      er.ampAtkInc, er.ampDecMul, er.ampSusLvl, er.ampRelMul);
-  if (v.ampStage == EnvStage::Idle ||
-      er.ampAmt <= 0.0001f ||
-      (v.ampStage == EnvStage::Sustain && v.ampEnv <= 0.0005f && !v.gate)) {
-    v.active = false;
-    return false;
-  }
-  return true;
-}
-
-static inline void updateVoiceSvfCoeffs(FmVoice &v, const FmInstEnvRates &er) {
-  if ((v.svfSubPhase++ & 3u) == 0u) {
-    float fltMod = constrain(er.fltAmt * v.fltEnv, 0.0f, 1.0f);
-    if (fltMod < 0.995f) {
-      float m2 = fltMod * fltMod;
-      v.svfAlpha = 0.028f + m2 * (0.22f + 0.752f * m2);
-      v.svfFbG = 0.20f * (1.0f - 0.5f * fltMod);
-    } else {
-      v.svfAlpha = 1.0f;
-      v.svfFbG = 0.0f;
-    }
-  }
-}
-
-// Smooth C1 soft-knee guard for per-voice SVF input (exact unity on [-1.8, +1.8], asymptotic to +/-2.5)
-static inline float softLimitVoiceSvf(float x) {
-  if (x >= -1.8f && x <= 1.8f) return x;
+// Out-of-line slow knee for softLimitVoiceSvf(x) (inlined in instruments.h)
+__attribute__((noinline)) float softLimitVoiceSvfSlow(float x) {
   float ax = fabsf(x);
   constexpr float W = 0.7f;
   float u = ax - 1.8f;
   float y = 1.8f + (W * u) / (W + u);
   return (x >= 0.0f) ? y : -y;
-}
-
-float instApplyVoiceFilterAndAmp(FmVoice &v, float rawSample, float voiceGain) {
-  const FmInstEnvRates &er = instEnvRates[constrain((int)v.instIdx, 0, NUM_INSTRUMENTS - 1)];
-  // General Filter Envelope (FLT: AMT, Attack, Decay, Sustain, Release in 0..127)
-  // Drives a warm 2-pole resonant low-pass filter from ~200 Hz (0) to wide-open (~22 kHz at 127)
-  updateVoiceSvfCoeffs(v, er);
-  float filtered = rawSample;
-  if (v.svfAlpha < 0.999f) {
-    const float alpha = v.svfAlpha;
-    float fb = v.svfFbG * (v.fltLp1 - v.fltLp2);
-    float in = softLimitVoiceSvf(rawSample + fb);
-    v.fltLp1 += alpha * (in - v.fltLp1);
-    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
-    filtered = v.fltLp2;
-  } else {
-    v.fltLp1 = rawSample;
-    v.fltLp2 = rawSample;
-  }
-
-  // General Amplitude Envelope (AMP: AMT, Attack, Decay, Sustain, Release in 0..127)
-  return filtered * (er.ampAmt * v.ampEnv) * voiceGain;
-}
-
-void instApplyVoiceStereoFilterAndAmp(FmVoice &v, float rawL, float rawR, float voiceGain,
-                                      float &outL, float &outR) {
-  const FmInstEnvRates &er = instEnvRates[constrain((int)v.instIdx, 0, NUM_INSTRUMENTS - 1)];
-  updateVoiceSvfCoeffs(v, er);
-  float filtL = rawL;
-  float filtR = rawR;
-  if (v.svfAlpha < 0.999f) {
-    const float alpha = v.svfAlpha;
-    const float fbG = v.svfFbG;
-
-    float fbL = fbG * (v.fltLp1 - v.fltLp2);
-    float inL = softLimitVoiceSvf(rawL + fbL);
-    v.fltLp1 += alpha * (inL - v.fltLp1);
-    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
-    filtL = v.fltLp2;
-
-    if (rawR == rawL) {
-      v.opPrev[0] = v.fltLp1;
-      v.opPrev[1] = v.fltLp2;
-      filtR = filtL;
-    } else {
-      float fbR = fbG * (v.opPrev[0] - v.opPrev[1]);
-      float inR = softLimitVoiceSvf(rawR + fbR);
-      v.opPrev[0] += alpha * (inR - v.opPrev[0]);
-      v.opPrev[1] += alpha * (v.opPrev[0] - v.opPrev[1]);
-      filtR = v.opPrev[1];
-    }
-  } else {
-    v.fltLp1 = rawL;
-    v.fltLp2 = rawL;
-    v.opPrev[0] = rawR;
-    v.opPrev[1] = rawR;
-  }
-
-  float g = (er.ampAmt * v.ampEnv) * voiceGain;
-  outL = filtL * g;
-  outR = filtR * g;
 }
 
 const FmVoice *fmSynthVoiceAt(int voiceIdx) {
@@ -460,6 +318,7 @@ FLASHMEM void fmSynthResetToDefault(int instIdx, bool keepName) {
   }
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
+  tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   syncInstCurLevel(instIdx);
 }
@@ -467,6 +326,7 @@ FLASHMEM void fmSynthResetToDefault(int instIdx, bool keepName) {
 FLASHMEM void fmSynthCreateInSlot(int instIdx, InstType type) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   fmSynthSilenceInst(instIdx);
+  tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   samplerClearSlot(instIdx);
   sf2ClearSlot(instIdx);
@@ -490,6 +350,7 @@ FLASHMEM void fmSynthCreateInSlot(int instIdx, InstType type) {
 FLASHMEM void fmSynthDeleteSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   fmSynthSilenceInst(instIdx);
+  tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   samplerClearSlot(instIdx);
   sf2ClearSlot(instIdx);
@@ -565,7 +426,7 @@ FLASHMEM void fmSynthResetAll() {
   instFxTailFrames = 0;
   instFxSilentBlocks = 0;
   instLimTailFrames = 0;
-  lastFxInst = -1;
+  tailFxInstMask = 0;
   lastFxMidiTrack = -1;
   lastInstWantCap = false;
   instFxCurOutLvl = 1.0f;
@@ -590,9 +451,25 @@ FLASHMEM void fmSynthResetAll() {
   }
 }
 
+FLASHMEM static float exactUnitTurnSin(float turn) {
+  float t = turn - floorf(turn + 0.5f);
+  if (t > 0.25f) t = 0.5f - t;
+  else if (t < -0.25f) t = -0.5f - t;
+  float u = t * 6.28318530718f;
+  float u2 = u * u;
+  return u * (1.0f + u2 * (-0.1666666664f + u2 * (0.0083333315f + u2 * (-0.0001984090f + 0.0000027526f * u2))));
+}
+
 FLASHMEM void fmSynthInit() {
+  instEngineLut[0] = nullptr;
+  for (int i = 0; i < NUM_INST_TYPES; i++) {
+    const InstEngineOps *ops = instEngineAt(i);
+    if (ops && (uint8_t)ops->type <= (uint8_t)NUM_INST_TYPES) {
+      instEngineLut[(uint8_t)ops->type] = ops;
+    }
+  }
   for (uint32_t i = 0; i < INST_LUT_SIZE; i++) {
-    sinLut[i] = sinf(2.0f * (float)M_PI * (float)i / (float)INST_LUT_SIZE);
+    sinLut[i] = exactUnitTurnSin((float)i * (1.0f / (float)INST_LUT_SIZE));
   }
   sf2Init();
   fmSynthResetAll();
@@ -710,7 +587,7 @@ static inline bool enqueueSynthEvent(SynthEvType type, uint8_t packedInstTrack, 
   return true;
 }
 
-static void applySilenceInstInIsr(int instIdx) {
+FLASHMEM static void applySilenceInstInIsr(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   latchedDroneMask &= ~(uint8_t)(1u << instIdx);
   autoDroneMask &= ~(uint8_t)(1u << instIdx);
@@ -731,7 +608,7 @@ static void applySilenceInstInIsr(int instIdx) {
   sf2SilenceInst(instIdx);
 }
 
-static void applySilenceMidiTrackInIsr(int midiTrack) {
+FLASHMEM static void applySilenceMidiTrackInIsr(int midiTrack) {
   if (midiTrack < 0 || midiTrack >= NUM_MIDI_TRACKS) return;
   for (int i = 0; i < NUM_FM_VOICES; i++) {
     if (voices[i].active && voices[i].midiTrack == (uint8_t)midiTrack) {
@@ -741,6 +618,44 @@ static void applySilenceMidiTrackInIsr(int midiTrack) {
       voices[i].fltStage = EnvStage::Release;
     }
   }
+}
+
+FLASHMEM __attribute__((noinline)) static bool handleNoiseDroneLatchOrAutoNoteOnSlow(
+    int instIdx, uint8_t note, uint8_t velocity, uint32_t bStep, float vScale,
+    bool isDroneLatch, uint8_t midiTrack) {
+  int gatedIdx = -1;
+  for (int i = 0; i < NUM_FM_VOICES; i++) {
+    if (voices[i].active && voices[i].instIdx == (uint8_t)instIdx && voices[i].gate) {
+      gatedIdx = i;
+      break;
+    }
+  }
+  if (gatedIdx >= 0) {
+    FmVoice &gv = voices[gatedIdx];
+    if (isDroneLatch && gv.note == note) {
+      gv.gate = false;
+      gv.sustained = false;
+      gv.ampStage = EnvStage::Release;
+      gv.fltStage = EnvStage::Release;
+      latchedDroneMask &= ~(uint8_t)(1u << instIdx);
+      return true;
+    }
+    gv.note = note;
+    gv.velocity = velocity;
+    gv.baseStep = bStep;
+    gv.velScale = vScale;
+    if (midiTrack < NUM_MIDI_TRACKS) {
+      gv.midiTrack = midiTrack;
+    }
+    if (isDroneLatch) {
+      latchedDroneMask |= (uint8_t)(1u << instIdx);
+    }
+    return true;
+  }
+  if (isDroneLatch) {
+    latchedDroneMask |= (uint8_t)(1u << instIdx);
+  }
+  return false;
 }
 
 static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
@@ -767,39 +682,10 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
   // In Noise Drone LATCH or AUTO mode, manage the continuous drone voice cleanly:
   //   - LATCH: pressing the same active gated note toggles the drone off; pressing a new note retunes it.
   //   - AUTO:  incoming MIDI notes retune an already-gated transport drone without retriggering envelopes.
-  if (isDroneLatch || isDroneAuto) {
-    int gatedIdx = -1;
-    for (int i = 0; i < NUM_FM_VOICES; i++) {
-      if (voices[i].active && voices[i].instIdx == (uint8_t)instIdx && voices[i].gate) {
-        gatedIdx = i;
-        break;
-      }
-    }
-    if (gatedIdx >= 0) {
-      FmVoice &gv = voices[gatedIdx];
-      if (isDroneLatch && gv.note == note) {
-        gv.gate = false;
-        gv.sustained = false;
-        gv.ampStage = EnvStage::Release;
-        gv.fltStage = EnvStage::Release;
-        latchedDroneMask &= ~(uint8_t)(1u << instIdx);
-        return;
-      }
-      gv.note = note;
-      gv.velocity = velocity;
-      gv.baseStep = bStep;
-      gv.velScale = vScale;
-      if (midiTrack < NUM_MIDI_TRACKS) {
-        gv.midiTrack = midiTrack;
-      }
-      if (isDroneLatch) {
-        latchedDroneMask |= (uint8_t)(1u << instIdx);
-      }
+  if (__builtin_expect(isDroneLatch || isDroneAuto, 0)) {
+    if (handleNoiseDroneLatchOrAutoNoteOnSlow(instIdx, note, velocity, bStep, vScale, isDroneLatch, midiTrack)) {
       return;
     }
-  }
-  if (isDroneLatch) {
-    latchedDroneMask |= (uint8_t)(1u << instIdx);
   }
 
   int chosen = -1;
@@ -1052,6 +938,41 @@ static void fmSynthProcessQueuedEvents() {
   }
 }
 
+__attribute__((noinline)) static bool fmSynthNoteOnSoundFontSlow(
+    int instIdx, const FmPatch &p, uint8_t note, uint8_t velocity,
+    uint8_t sampleOffset, bool allowSdIo, uint8_t midiTrack) {
+  uint8_t zoneIds[2] = {};
+  int nZones = sf2MatchNoteZones(instIdx, note & 0x7Fu, velocity & 0x7Fu, zoneIds);
+  if (nZones <= 0) {
+    return true;
+  }
+  uint8_t evTags[2] = {};
+  uint16_t evGens[2] = {};
+  int readyCount = 0;
+  for (int k = 0; k < nZones; k++) {
+    if (!sf2PrepareZoneVoiceOn(instIdx, zoneIds[k], allowSdIo, evTags[readyCount], evGens[readyCount])) {
+      if (!allowSdIo) {
+        return false; // ISR uncached 41st+ drum zone: defer cleanly to loop()
+      }
+      continue;
+    }
+    readyCount++;
+  }
+  if (readyCount <= 0) {
+    return true;
+  }
+  if (allowSdIo) {
+    refreshInstEnvelopeRates(instIdx, p);
+  }
+  const uint8_t packedDest = packSynthInstTrack(instIdx, midiTrack);
+  for (int k = 0; k < readyCount; k++) {
+    enqueueSynthEvent(SynthEvType::NoteOn, packedDest,
+                      note & 0x7Fu, velocity & 0x7Fu,
+                      sampleOffset, evTags[k], evGens[k]);
+  }
+  return true;
+}
+
 bool fmSynthNoteOn(int instIdx, uint8_t note, uint8_t velocity, uint8_t sampleOffset,
                             bool allowSdIo, uint8_t midiTrack) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return true;
@@ -1067,36 +988,7 @@ bool fmSynthNoteOn(int instIdx, uint8_t note, uint8_t velocity, uint8_t sampleOf
   }
 
   if (iType == InstType::SoundFont) {
-    uint8_t zoneIds[2] = {};
-    int nZones = sf2MatchNoteZones(instIdx, note & 0x7Fu, velocity & 0x7Fu, zoneIds);
-    if (nZones <= 0) {
-      return true;
-    }
-    uint8_t evTags[2] = {};
-    uint16_t evGens[2] = {};
-    int readyCount = 0;
-    for (int k = 0; k < nZones; k++) {
-      if (!sf2PrepareZoneVoiceOn(instIdx, zoneIds[k], allowSdIo, evTags[readyCount], evGens[readyCount])) {
-        if (!allowSdIo) {
-          return false; // ISR uncached 41st+ drum zone: defer cleanly to loop()
-        }
-        continue;
-      }
-      readyCount++;
-    }
-    if (readyCount <= 0) {
-      return true;
-    }
-    if (allowSdIo) {
-      refreshInstEnvelopeRates(instIdx, p);
-    }
-    const uint8_t packedDest = packSynthInstTrack(instIdx, midiTrack);
-    for (int k = 0; k < readyCount; k++) {
-      enqueueSynthEvent(SynthEvType::NoteOn, packedDest,
-                        note & 0x7Fu, velocity & 0x7Fu,
-                        sampleOffset, evTags[k], evGens[k]);
-    }
-    return true;
+    return fmSynthNoteOnSoundFontSlow(instIdx, p, note, velocity, sampleOffset, allowSdIo, midiTrack);
   }
 
   uint32_t samplerStreamIdx = 0xFFu;
@@ -1216,24 +1108,55 @@ FLASHMEM void fmSynthAllNotesOff() {
   sf2StopAllStreams();
   interrupts();
   auditionInst = -1;
+  auditionCount = 0;
+}
+
+FLASHMEM static void releaseActiveAuditionNotes() {
+  if (auditionInst < 0) return;
+  int aInst = auditionInst;
+  uint8_t aCnt = auditionCount;
+  auditionInst = -1;
+  auditionCount = 0;
+  const FmPatch &ap = patches[constrain(aInst, 0, NUM_INSTRUMENTS - 1)];
+  if ((InstType)ap.type == InstType::NoiseDrone &&
+      ap.algorithm == (uint8_t)NdTrigMode::Auto &&
+      transport.mode != TransportMode::Running) {
+    fmSynthSilenceInst(aInst);
+  } else {
+    for (uint8_t i = 0; i < aCnt && i < MAX_AUDITION_NOTES; i++) {
+      fmSynthNoteOff(aInst, auditionNotes[i]);
+    }
+  }
+}
+
+FLASHMEM void fmSynthAuditionNotes(int instIdx, const uint8_t *notes, int count,
+                                   uint8_t velocity, uint32_t durationMs) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || !notes || count <= 0) return;
+  if (fmSynthIsSlotEmpty(instIdx)) return;
+  const FmPatch &p = patches[instIdx];
+  const bool isDrone = ((InstType)p.type == InstType::NoiseDrone);
+  if (isDrone && p.algorithm == (uint8_t)NdTrigMode::Latch) {
+    // In Latch mode, pressing EDIT toggles the latched drone ON or OFF without auto-note-off
+    fmSynthNoteOn(instIdx, notes[0] & 0x7Fu, velocity);
+    return;
+  }
+
+  releaseActiveAuditionNotes();
+
+  int nCnt = (isDrone && p.algorithm == (uint8_t)NdTrigMode::Auto)
+                 ? 1
+                 : min(count, MAX_AUDITION_NOTES);
+  auditionInst = instIdx;
+  auditionCount = (uint8_t)nCnt;
+  auditionOffMs = millis() + durationMs;
+  for (int i = 0; i < nCnt; i++) {
+    auditionNotes[i] = notes[i] & 0x7Fu;
+    fmSynthNoteOn(instIdx, auditionNotes[i], velocity);
+  }
 }
 
 FLASHMEM void fmSynthAudition(int instIdx, uint8_t note, uint8_t velocity, uint32_t durationMs) {
-  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
-  if (fmSynthIsSlotEmpty(instIdx)) return;
-  const FmPatch &p = patches[instIdx];
-  if ((InstType)p.type == InstType::NoiseDrone && p.algorithm == (uint8_t)NdTrigMode::Latch) {
-    // In Latch mode, pressing EDIT toggles the latched drone ON or OFF without auto-note-off
-    fmSynthNoteOn(instIdx, note, velocity);
-    return;
-  }
-  if (auditionInst >= 0) {
-    fmSynthNoteOff(auditionInst, auditionNote);
-  }
-  auditionInst = instIdx;
-  auditionNote = note;
-  auditionOffMs = millis() + durationMs;
-  fmSynthNoteOn(instIdx, note, velocity);
+  fmSynthAuditionNotes(instIdx, &note, 1, velocity, durationMs);
 }
 
 FLASHMEM static bool isInstAudibleOnMidiTracks(int instIdx) {
@@ -1286,17 +1209,7 @@ FLASHMEM void fmSynthService() {
   instMidiMapFlushRoutedCc();
 
   if (auditionInst >= 0 && (int32_t)(millis() - auditionOffMs) >= 0) {
-    int aInst = auditionInst;
-    uint8_t aNote = auditionNote;
-    auditionInst = -1;
-    const FmPatch &ap = patches[constrain(aInst, 0, NUM_INSTRUMENTS - 1)];
-    if ((InstType)ap.type == InstType::NoiseDrone &&
-        ap.algorithm == (uint8_t)NdTrigMode::Auto &&
-        transport.mode != TransportMode::Running) {
-      fmSynthSilenceInst(aInst);
-    } else {
-      fmSynthNoteOff(aInst, aNote);
-    }
+    releaseActiveAuditionNotes();
   }
 
   if (instPreviewPlayReleasePending && !instPreviewPlayHeld &&
@@ -1371,25 +1284,45 @@ FLASHMEM void fmSynthService() {
   samplerServiceStreams();
 }
 
-// ============================================================================
-// Audio ISR Block Renderer — Dispatches Active Voices + General FX Bus
-// ============================================================================
-__attribute__((noinline)) static void applyInstDriveBlock(int drvSlot, uint8_t drive,
-                                                          int32_t *bufL, int32_t *bufR, int numFrames) {
+FLASHMEM __attribute__((noinline)) static void runInstBusLimiterWithCapSlow(
+    int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR, int numFrames) {
   for (int i = 0; i < numFrames; i++) {
-    float xL = (float)bufL[i] * (1.0f / 32768.0f);
-    float drvL = processInstDriveChannelSample(drvSlot, 0, drive, xL);
-    int32_t sL = (int32_t)(drvL * 32768.0f);
-    if (bufR[i] == bufL[i]) {
-      (void)processInstDriveChannelSample(drvSlot, 1, drive, xL);
-      bufL[i] = sL;
-      bufR[i] = sL;
-    } else {
-      float xR = (float)bufR[i] * (1.0f / 32768.0f);
-      bufL[i] = sL;
-      bufR[i] = (int32_t)(processInstDriveChannelSample(drvSlot, 1, drive, xR) * 32768.0f);
+    const uint32_t p = instBusLimiter.pos;
+    const float inL = (float)outL[i];
+    const float inR = (float)outR[i];
+    float dL = instBusLimiter.delayL[p];
+    float dR = instBusLimiter.delayR[p];
+    instBusLimiter.delayL[p] = inL;
+    instBusLimiter.delayR[p] = inR;
+
+    const float cInL = (float)capOutL[i];
+    const float cInR = (float)capOutR[i];
+    float dCapL = instCapDelayL[p];
+    float dCapR = instCapDelayR[p];
+    instCapDelayL[p] = cInL;
+    instCapDelayR[p] = cInR;
+
+    const float pk = max(max(fabsf(inL), fabsf(inR)), max(fabsf(cInL), fabsf(cInR)));
+    const float g = instBusLimiter.stepGain(pk);
+    if (g < 1.0f) {
+      dL *= g;
+      dR *= g;
+      dCapL *= g;
+      dCapR *= g;
     }
+    if (fabsf(dL) > instBusLimiter.knee) dL = softKneeClip(dL, instBusLimiter.knee, instBusLimiter.ceil);
+    if (fabsf(dR) > instBusLimiter.knee) dR = softKneeClip(dR, instBusLimiter.knee, instBusLimiter.ceil);
+    if (fabsf(dCapL) > instBusLimiter.knee) dCapL = softKneeClip(dCapL, instBusLimiter.knee, instBusLimiter.ceil);
+    if (fabsf(dCapR) > instBusLimiter.knee) dCapR = softKneeClip(dCapR, instBusLimiter.knee, instBusLimiter.ceil);
+    outL[i] = (int32_t)dL;
+    outR[i] = (int32_t)dR;
+    capOutL[i] = (int32_t)dCapL;
+    capOutR[i] = (int32_t)dCapR;
   }
+}
+static inline void applyInstDriveBlock(int drvSlot, uint8_t drive,
+                                       int32_t *bufL, int32_t *bufR, int numFrames) {
+  processInstDriveBlock(drvSlot, drive, bufL, bufR, numFrames);
 }
 
 __attribute__((noinline)) static void scaleInstLevelBlock(int32_t *bufL, int32_t *bufR, int numFrames,
@@ -1440,7 +1373,9 @@ __attribute__((noinline)) static void noteInstFxTailSend(
     int inst, const InstFxParams &fx, uint8_t tapePct, uint8_t compPct, int numFrames,
     uint8_t &maxChor, uint8_t &maxDly, uint8_t &maxDfb, uint8_t &maxVerb,
     uint8_t &maxTape, uint8_t &maxComp) {
-  lastFxInst = (int8_t)inst;
+  if (inst >= 0 && inst < NUM_INSTRUMENTS) {
+    tailFxInstMask |= (uint8_t)(1u << inst);
+  }
   if (fx.chorus > maxChor) maxChor = fx.chorus;
   if (fx.delay > maxDly) maxDly = fx.delay;
   if (fx.delayFeedback > maxDfb) maxDfb = fx.delayFeedback;
@@ -1483,6 +1418,7 @@ __attribute__((noinline)) static void finishInstFxTailBlock(int numFrames, float
   }
   if (instFxTailFrames == 0) {
     instFxSilentBlocks = 0;
+    tailFxInstMask = 0;
     lastFxMidiTrack = -1;
     lastCapFxShare = 0.0f;
     setInstFxParams(0, 0, 0, 0, 0, 0);
@@ -1506,10 +1442,15 @@ __attribute__((noinline)) static bool computeInstFxMaxOutLvl(
     bool anyActive, int tunerInst, bool tunerMuteInst, float &outMaxLvl) {
   float maxLvl = 0.0f;
   bool anyFxBus = false;
-  if (instFxTailFrames > 0 && lastFxInst >= 0 && lastFxInst < NUM_INSTRUMENTS &&
-      patches[lastFxInst].type != (uint8_t)InstType::None) {
-    maxLvl = INST_LEVEL_LUT[constrain(instPatchLevel(patches[lastFxInst]), 0, (int)VOLUME_MAX)];
-    anyFxBus = true;
+  if (instFxTailFrames > 0 && tailFxInstMask != 0u) {
+    for (int ti = 0; ti < NUM_INSTRUMENTS; ti++) {
+      if ((tailFxInstMask & (uint8_t)(1u << ti)) == 0u) continue;
+      if (patches[ti].type == (uint8_t)InstType::None) continue;
+      if (ti == tunerInst && tunerMuteInst) continue;
+      float tgt = INST_LEVEL_LUT[constrain(instPatchLevel(patches[ti]), 0, (int)VOLUME_MAX)];
+      if (tgt > maxLvl) maxLvl = tgt;
+      anyFxBus = true;
+    }
   }
   if (anyActive) {
     uint8_t activeInstMask = 0;
@@ -1534,28 +1475,13 @@ __attribute__((noinline)) static bool computeInstFxMaxOutLvl(
   return anyFxBus;
 }
 
-FLASHMEM __attribute__((noinline)) static void runInstFxBusBlock(
-    bool anyFxSend, bool wantCap, int captureMidiTrack,
-    bool capUsedFxSend, bool otherUsedFxSend, int numFrames,
-    uint8_t maxChor, uint8_t maxDly, uint8_t maxDfb, uint8_t maxVerb,
-    uint8_t maxTape, uint8_t maxComp,
-    float fxOutStart, float fxOutTarget, float invFrames,
-    int32_t *fxSendL, int32_t *fxSendR,
-    const int32_t *capDryFxL, const int32_t *capDryFxR,
-    int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR,
-    uint32_t *instAuxOut, bool *outHasInstAux) {
-  if (anyFxSend) {
-    lastFxMidiTrack = (capUsedFxSend && !otherUsedFxSend) ? (int8_t)captureMidiTrack : (int8_t)-1;
-  }
-  const bool routeFxToCap = wantCap &&
-                            ((capUsedFxSend && !otherUsedFxSend) ||
-                             (!anyFxSend && lastFxMidiTrack == (int8_t)captureMidiTrack));
-  const bool routeDryFxToCap = wantCap && capUsedFxSend && otherUsedFxSend;
-
+FLASHMEM __attribute__((noinline)) static float computeInstCapFxShareSlow(
+    bool anyFxSend, bool routeFxToCap, bool capUsedFxSend, bool otherUsedFxSend,
+    int numFrames, float fxOutStart, float fxOutTarget,
+    const int32_t *fxSendL, const int32_t *fxSendR,
+    const int32_t *capDryFxL, const int32_t *capDryFxR) {
   float capShare = 0.0f;
-  if (!wantCap) {
-    lastCapFxShare = 0.0f;
-  } else if (routeFxToCap) {
+  if (routeFxToCap) {
     capShare = 1.0f;
     lastCapFxShare = 1.0f;
   } else if (anyFxSend) {
@@ -1583,17 +1509,94 @@ FLASHMEM __attribute__((noinline)) static void runInstFxBusBlock(
   } else if (instFxTailFrames > 0) {
     capShare = lastCapFxShare;
   }
+  return capShare;
+}
+
+FLASHMEM __attribute__((noinline)) static float runInstFxSharedCapSlow(
+    bool anyFxSend, bool capUsedFxSend, float capShare,
+    int numFrames, bool scaleFxOut, float fxOutStart, float fxGStep,
+    float *xBufL, float *xBufR,
+    int32_t *fxSendL, int32_t *fxSendR,
+    const int32_t *capDryFxL, const int32_t *capDryFxR,
+    int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR) {
+  float pureWetL[AUDIO_BLOCK_SAMPLES];
+  float pureWetR[AUDIO_BLOCK_SAMPLES];
+  float auxDryTrim = 1.0f;
+  processInstFxBlock(xBufL, xBufR, numFrames, pureWetL, pureWetR, &auxDryTrim);
+  float fxG = fxOutStart;
+  float tailPeak = 0.0f;
+  for (int i = 0; i < numFrames; i++) {
+    const float preL = anyFxSend ? ((float)fxSendL[i] * (1.0f / 32768.0f)) : 0.0f;
+    const float preR = anyFxSend ? ((float)fxSendR[i] * (1.0f / 32768.0f)) : 0.0f;
+    float xL = xBufL[i];
+    float xR = xBufR[i];
+    float absSum = fabsf(xL) + fabsf(xR);
+    if (absSum > tailPeak) tailPeak = absSum;
+    float curFxG = 1.0f;
+    if (scaleFxOut) {
+      fxG += fxGStep;
+      curFxG = fxG;
+      xL *= curFxG;
+      xR *= curFxG;
+    }
+    int32_t wetL = (int32_t)(xL * 32768.0f);
+    int32_t wetR = (int32_t)(xR * 32768.0f);
+    fxSendL[i] = wetL;
+    fxSendR[i] = wetR;
+    outL[i] += wetL;
+    outR[i] += wetR;
+    const float dryC_L = (capUsedFxSend ? (float)capDryFxL[i] : 0.0f) * auxDryTrim;
+    const float dryC_R = (capUsedFxSend ? (float)capDryFxR[i] : 0.0f) * auxDryTrim;
+    const float tcDeltaL = xL - (auxDryTrim * preL + pureWetL[i]) * curFxG;
+    const float tcDeltaR = xR - (auxDryTrim * preR + pureWetR[i]) * curFxG;
+    const float capWetL = (pureWetL[i] * curFxG + tcDeltaL) * capShare * 32768.0f;
+    const float capWetR = (pureWetR[i] * curFxG + tcDeltaR) * capShare * 32768.0f;
+    capOutL[i] += (int32_t)(dryC_L + capWetL);
+    capOutR[i] += (int32_t)(dryC_R + capWetR);
+  }
+  return tailPeak;
+}
+
+__attribute__((noinline)) static void runInstFxBusBlock(
+    bool anyFxSend, bool wantCap, int captureMidiTrack,
+    bool capUsedFxSend, bool otherUsedFxSend, int numFrames,
+    uint8_t maxChor, uint8_t maxDly, uint8_t maxDfb, uint8_t maxVerb,
+    uint8_t maxTape, uint8_t maxComp,
+    float fxOutStart, float fxOutTarget, float invFrames,
+    int32_t *fxSendL, int32_t *fxSendR,
+    const int32_t *capDryFxL, const int32_t *capDryFxR,
+    int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR,
+    uint32_t *instAuxOut, bool *outHasInstAux) {
+  if (anyFxSend) {
+    lastFxMidiTrack = (capUsedFxSend && !otherUsedFxSend) ? (int8_t)captureMidiTrack : (int8_t)-1;
+  }
+  const bool routeFxToCap = wantCap &&
+                            ((capUsedFxSend && !otherUsedFxSend) ||
+                             (!anyFxSend && lastFxMidiTrack == (int8_t)captureMidiTrack));
+  const bool routeDryFxToCap = wantCap && capUsedFxSend && otherUsedFxSend;
+
+  float capShare = 0.0f;
+  if (!__builtin_expect(wantCap, 0)) {
+    lastCapFxShare = 0.0f;
+  } else {
+    capShare = computeInstCapFxShareSlow(anyFxSend, routeFxToCap, capUsedFxSend, otherUsedFxSend,
+                                         numFrames, fxOutStart, fxOutTarget,
+                                         fxSendL, fxSendR, capDryFxL, capDryFxR);
+  }
   const bool routeSharedCap = wantCap && !routeFxToCap && (capUsedFxSend || capShare > 1e-4f);
 
-  if (instFxTailFrames > 0 && lastFxInst >= 0 && lastFxInst < NUM_INSTRUMENTS &&
-      patches[lastFxInst].type != (uint8_t)InstType::None) {
-    const InstFxParams &tfx = patches[lastFxInst].fx;
-    if (tfx.chorus > maxChor) maxChor = tfx.chorus;
-    if (tfx.delay > maxDly) maxDly = tfx.delay;
-    if (tfx.delayFeedback > maxDfb) maxDfb = tfx.delayFeedback;
-    if (tfx.reverb > maxVerb) maxVerb = tfx.reverb;
-    if (instTapePct[lastFxInst] > maxTape) maxTape = instTapePct[lastFxInst];
-    if (instCompPct[lastFxInst] > maxComp) maxComp = instCompPct[lastFxInst];
+  if (instFxTailFrames > 0 && tailFxInstMask != 0u) {
+    for (int ti = 0; ti < NUM_INSTRUMENTS; ti++) {
+      if ((tailFxInstMask & (uint8_t)(1u << ti)) == 0u) continue;
+      if (patches[ti].type == (uint8_t)InstType::None) continue;
+      const InstFxParams &tfx = patches[ti].fx;
+      if (tfx.chorus > maxChor) maxChor = tfx.chorus;
+      if (tfx.delay > maxDly) maxDly = tfx.delay;
+      if (tfx.delayFeedback > maxDfb) maxDfb = tfx.delayFeedback;
+      if (tfx.reverb > maxVerb) maxVerb = tfx.reverb;
+      if (instTapePct[ti] > maxTape) maxTape = instTapePct[ti];
+      if (instCompPct[ti] > maxComp) maxComp = instCompPct[ti];
+    }
   }
   setInstFxParams(maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp);
 
@@ -1627,40 +1630,45 @@ FLASHMEM __attribute__((noinline)) static void runInstFxBusBlock(
       }
     }
   } else {
-    for (int i = 0; i < numFrames; i++) {
-      const float preL = anyFxSend ? ((float)fxSendL[i] * (1.0f / 32768.0f)) : 0.0f;
-      const float preR = anyFxSend ? ((float)fxSendR[i] * (1.0f / 32768.0f)) : 0.0f;
-      float xL = preL;
-      float xR = preR;
-      float pureWetL = 0.0f, pureWetR = 0.0f, auxDryTrim = 1.0f;
-      processInstFxSample(xL, xR, &pureWetL, &pureWetR, &auxDryTrim);
-      float absSum = fabsf(xL) + fabsf(xR);
-      if (absSum > tailPeak) tailPeak = absSum;
-      float curFxG = 1.0f;
-      if (scaleFxOut) {
-        fxG += fxGStep;
-        curFxG = fxG;
-        xL *= curFxG;
-        xR *= curFxG;
+    float xBufL[AUDIO_BLOCK_SAMPLES];
+    float xBufR[AUDIO_BLOCK_SAMPLES];
+    if (anyFxSend) {
+      for (int i = 0; i < numFrames; i++) {
+        xBufL[i] = (float)fxSendL[i] * (1.0f / 32768.0f);
+        xBufR[i] = (float)fxSendR[i] * (1.0f / 32768.0f);
       }
-      int32_t wetL = (int32_t)(xL * 32768.0f);
-      int32_t wetR = (int32_t)(xR * 32768.0f);
-      fxSendL[i] = wetL;
-      fxSendR[i] = wetR;
-      outL[i] += wetL;
-      outR[i] += wetR;
-      if (routeFxToCap) {
-        capOutL[i] += wetL;
-        capOutR[i] += wetR;
-      } else if (routeSharedCap) {
-        const float dryC_L = (capUsedFxSend ? (float)capDryFxL[i] : 0.0f) * auxDryTrim;
-        const float dryC_R = (capUsedFxSend ? (float)capDryFxR[i] : 0.0f) * auxDryTrim;
-        const float tcDeltaL = xL - (auxDryTrim * preL + pureWetL) * curFxG;
-        const float tcDeltaR = xR - (auxDryTrim * preR + pureWetR) * curFxG;
-        const float capWetL = (pureWetL * curFxG + tcDeltaL) * capShare * 32768.0f;
-        const float capWetR = (pureWetR * curFxG + tcDeltaR) * capShare * 32768.0f;
-        capOutL[i] += (int32_t)(dryC_L + capWetL);
-        capOutR[i] += (int32_t)(dryC_R + capWetR);
+    } else {
+      memset(xBufL, 0, (size_t)numFrames * sizeof(float));
+      memset(xBufR, 0, (size_t)numFrames * sizeof(float));
+    }
+
+    if (__builtin_expect(routeSharedCap, 0)) {
+      tailPeak = runInstFxSharedCapSlow(anyFxSend, capUsedFxSend, capShare,
+                                        numFrames, scaleFxOut, fxOutStart, fxGStep,
+                                        xBufL, xBufR, fxSendL, fxSendR,
+                                        capDryFxL, capDryFxR, outL, outR, capOutL, capOutR);
+    } else {
+      processInstFxBlock(xBufL, xBufR, numFrames, nullptr, nullptr, nullptr);
+      for (int i = 0; i < numFrames; i++) {
+        float xL = xBufL[i];
+        float xR = xBufR[i];
+        float absSum = fabsf(xL) + fabsf(xR);
+        if (absSum > tailPeak) tailPeak = absSum;
+        if (scaleFxOut) {
+          fxG += fxGStep;
+          xL *= fxG;
+          xR *= fxG;
+        }
+        int32_t wetL = (int32_t)(xL * 32768.0f);
+        int32_t wetR = (int32_t)(xR * 32768.0f);
+        fxSendL[i] = wetL;
+        fxSendR[i] = wetR;
+        outL[i] += wetL;
+        outR[i] += wetR;
+        if (routeFxToCap) {
+          capOutL[i] += wetL;
+          capOutR[i] += wetR;
+        }
       }
     }
     if (needSharedAux) {
@@ -1898,46 +1906,30 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
     instLimTailFrames = max((int32_t)0, instLimTailFrames - (int32_t)numFrames);
   }
 
-  for (int i = 0; i < numFrames; i++) {
-    const uint32_t p = instBusLimiter.pos;
-    const float inL = (float)outL[i];
-    const float inR = (float)outR[i];
-    float dL = instBusLimiter.delayL[p];
-    float dR = instBusLimiter.delayR[p];
-    instBusLimiter.delayL[p] = inL;
-    instBusLimiter.delayR[p] = inR;
+  if (__builtin_expect(wantCap, 0)) {
+    runInstBusLimiterWithCapSlow(outL, outR, capOutL, capOutR, numFrames);
+  } else {
+    const float limKnee = instBusLimiter.knee;
+    const float limCeil = instBusLimiter.ceil;
+    for (int i = 0; i < numFrames; i++) {
+      const uint32_t p = instBusLimiter.pos;
+      const float inL = (float)outL[i];
+      const float inR = (float)outR[i];
+      float dL = instBusLimiter.delayL[p];
+      float dR = instBusLimiter.delayR[p];
+      instBusLimiter.delayL[p] = inL;
+      instBusLimiter.delayR[p] = inR;
 
-    float pk = max(fabsf(inL), fabsf(inR));
-    float dCapL = 0.0f, dCapR = 0.0f;
-    if (wantCap) {
-      const float cInL = (float)capOutL[i];
-      const float cInR = (float)capOutR[i];
-      dCapL = instCapDelayL[p];
-      dCapR = instCapDelayR[p];
-      instCapDelayL[p] = cInL;
-      instCapDelayR[p] = cInR;
-      pk = max(pk, max(fabsf(cInL), fabsf(cInR)));
-    }
-
-    const float g = instBusLimiter.stepGain(pk);
-    if (g < 1.0f) {
-      dL *= g;
-      dR *= g;
-    }
-    if (fabsf(dL) > instBusLimiter.knee) dL = softKneeClip(dL, instBusLimiter.knee, instBusLimiter.ceil);
-    if (fabsf(dR) > instBusLimiter.knee) dR = softKneeClip(dR, instBusLimiter.knee, instBusLimiter.ceil);
-    outL[i] = (int32_t)dL;
-    outR[i] = (int32_t)dR;
-
-    if (wantCap) {
+      const float pk = max(fabsf(inL), fabsf(inR));
+      const float g = instBusLimiter.stepGain(pk);
       if (g < 1.0f) {
-        dCapL *= g;
-        dCapR *= g;
+        dL *= g;
+        dR *= g;
       }
-      if (fabsf(dCapL) > instBusLimiter.knee) dCapL = softKneeClip(dCapL, instBusLimiter.knee, instBusLimiter.ceil);
-      if (fabsf(dCapR) > instBusLimiter.knee) dCapR = softKneeClip(dCapR, instBusLimiter.knee, instBusLimiter.ceil);
-      capOutL[i] = (int32_t)dCapL;
-      capOutR[i] = (int32_t)dCapR;
+      if (fabsf(dL) > limKnee) dL = softKneeClip(dL, limKnee, limCeil);
+      if (fabsf(dR) > limKnee) dR = softKneeClip(dR, limKnee, limCeil);
+      outL[i] = (int32_t)dL;
+      outR[i] = (int32_t)dR;
     }
   }
   lastInstWantCap = wantCap;

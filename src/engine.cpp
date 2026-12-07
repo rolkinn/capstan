@@ -12,6 +12,7 @@ namespace looper {
 constexpr uint32_t TOTAL_RING_WORDS =
     (NUM_STEREO_AUDIO_TRACKS * RING_FRAMES) + (NUM_MONO_AUDIO_TRACKS * (RING_FRAMES / 2));
 DMAMEM static uint32_t rings[TOTAL_RING_WORDS];
+DMAMEM static uint8_t wavePeakPool[NUM_AUDIO_TRACKS][WAVE_PEAK_BYTES];
 uint32_t inputRing[INPUT_FRAMES];
 
 Track tracks[NUM_AUDIO_TRACKS];
@@ -35,10 +36,12 @@ int16_t *(*usbAudioWrite)() = nullptr;
 void (*usbAudioWritten)() = nullptr;
 
 FLASHMEM void engineInitRings() {
+  memset(wavePeakPool, 0, sizeof(wavePeakPool));
   uint32_t *ptr = rings;
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     tracks[t].ring = ptr;
     ptr += isAudioTrackMono(t) ? (RING_FRAMES / 2) : RING_FRAMES;
+    tracks[t].wavePeaks = wavePeakPool[t];
   }
 }
 
@@ -66,11 +69,15 @@ uint32_t framesToMidiTicks(uint32_t frames, float bpm) {
   return (uint32_t)(num / 220500ULL);
 }
 
-uint32_t midiTicksToFrames(uint32_t ticks, float bpm) {
+FLASHMEM uint32_t midiTicksToFrames(uint32_t ticks, float bpm) {
   uint32_t bpmTenths = (uint32_t)constrain((int)(bpm * 10.0f + 0.5f), (int)(MIN_BPM * 10.0f), (int)(MAX_BPM * 10.0f));
   uint64_t den = (uint64_t)bpmTenths * 4ULL;
   uint64_t f = ((uint64_t)ticks * 220500ULL + (den >> 1)) / den;
   return (uint32_t)min(f, (uint64_t)MAX_REC_FRAMES);
+}
+
+static inline float dbToLinearGain(float db) {
+  return expf(db * 0.115129255f); // 10^(db / 20)
 }
 
 // ---- Track Volume and Panning (Balance)
@@ -78,7 +85,7 @@ FLASHMEM static float trackVolumeGain(int volStep) {
   if (volStep <= 0) return 0.0f;
   if (volStep == VOLUME_UNITY) return 1.0f;
   float db = (volStep - VOLUME_UNITY) * VOLUME_STEP_DB;
-  return powf(10.0f, db / 20.0f);
+  return dbToLinearGain(db);
 }
 
 static inline void computeStereoBalanceMix(float gain, int balance, int maxBal,
@@ -269,8 +276,8 @@ FLASHMEM static void recomputeHybridMasterGain() {
       hpVolInt = constrain(SGTL_HP_UNITY_VOL_INT + halfDbFromUnity, 1, SGTL_HP_MAX_VOL_INT);
       const float anaDb = 0.5f * (float)(hpVolInt - SGTL_HP_UNITY_VOL_INT);
       const float remDb = totalDb - anaDb;
-      g = (fabsf(remDb) <= 0.0005f) ? 1.0f : powf(10.0f, remDb / 20.0f);
-      mScale = (anaDb == 0.0f) ? 1.0f : powf(10.0f, anaDb / 20.0f);
+      g = (fabsf(remDb) <= 0.0005f) ? 1.0f : dbToLinearGain(remDb);
+      mScale = (anaDb == 0.0f) ? 1.0f : dbToLinearGain(anaDb);
     } else {
       mScale = 0.0f;
     }
@@ -280,11 +287,11 @@ FLASHMEM static void recomputeHybridMasterGain() {
       if (masterStep <= MASTER_VOLUME_UNITY) {
         g = (masterStep == MASTER_VOLUME_UNITY)
                 ? 1.0f
-                : powf(10.0f, masterStepDb(masterStep) / 20.0f);
+                : dbToLinearGain(masterStepDb(masterStep));
       } else {
         g = (masterStep >= MASTER_VOLUME_MAX)
                 ? MASTER_TOP_GAIN
-                : powf(10.0f, masterStepDb(masterStep) / 20.0f);
+                : dbToLinearGain(masterStepDb(masterStep));
       }
     }
   }
@@ -572,10 +579,13 @@ int midiOutTakeUsbTicks(uint32_t now, int max) {
 static constexpr float GLIDE = 1.0f - __builtin_expf(-1000.0f / (GAIN_GLIDE_MS * AUDIO_SAMPLE_RATE_EXACT));
 static constexpr float MASTER_GLIDE = 1.0f - __builtin_expf(-1000.0f / (MASTER_GLIDE_MS * AUDIO_SAMPLE_RATE_EXACT));
 
-static inline int16_t softClipToInt16(int32_t x) {
-  if (x >= -30000 && x <= 30000) return (int16_t)x;
+__attribute__((noinline)) static int16_t softClipToInt16Slow(int32_t x) {
   float y = softKneeClip((float)x, 30000.0f, 32766.0f);
   return (int16_t)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
+}
+
+static inline int16_t softClipToInt16(int32_t x) {
+  return __builtin_expect((uint32_t)(x + 30000) <= 60000u, 1) ? (int16_t)x : softClipToInt16Slow(x);
 }
 
 // 32-sample (0.73 ms) zero-overshoot lookahead linear limiters:
@@ -593,7 +603,7 @@ FLASHMEM void resetPostFxLimiter() {
   restoreIrq(irq);
 }
 
-__attribute__((noinline)) static void pushTunerInputBlock(
+FLASHMEM __attribute__((noinline)) static void pushTunerInputBlock(
     TunerSource tSrc, const int16_t *lineBufL, const int16_t *lineBufR,
     bool usbIn, const uint32_t *usbFrames) {
   if (tSrc == TunerSource::LineIn) {
@@ -608,6 +618,57 @@ __attribute__((noinline)) static void pushTunerInputBlock(
     if (!tunerInstPushedThisBlock) {
       tunerPushSilenceBlock(AUDIO_BLOCK_SAMPLES);
     }
+  }
+}
+
+FLASHMEM __attribute__((noinline)) static void stepCountInSample(
+    uint32_t spb, TransportMode &tMode, int &tickInBeat, uint32_t &nextTickAt) {
+  if (transport.sampleInBeat == 0) {
+    if (transport.countInRemainingBeats <= 0) {
+      uint32_t curTf = transport.tapeFrame;
+      uint32_t safeSpb = max(1u, spb);
+      tMode = TransportMode::Running;
+      transport.mode = TransportMode::Running;
+      transport.running = true;
+      transport.beat = (int32_t)(curTf / safeSpb);
+      transport.sampleInBeat = curTf % safeSpb;
+      tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+      nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
+      midiSendNow(0xFA);
+    } else {
+      startClick(((transport.countInTotalBeats - transport.countInRemainingBeats) % BEATS_PER_BAR) == 0);
+      transport.countInRemainingBeats = transport.countInRemainingBeats - 1;
+    }
+  }
+  if (tMode == TransportMode::CountIn) {
+    if (++transport.sampleInBeat >= spb) {
+      transport.sampleInBeat = 0;
+    }
+  }
+}
+
+FLASHMEM __attribute__((noinline)) static void checkResampleWaitThresholdSample(
+    AudioRecSrc targetSrc, bool recTrackIsMono, MonoInput recMonoIn,
+    float preFxL, float preFxR, float postFxL, float postFxR,
+    uint32_t spb, TransportMode &tMode, int &tickInBeat, uint32_t &nextTickAt) {
+  float rL = (targetSrc == AudioRecSrc::ResamplePost) ? postFxL : preFxL;
+  float rR = (targetSrc == AudioRecSrc::ResamplePost) ? postFxR : preFxR;
+  float rPk = recTrackIsMono
+                  ? ((recMonoIn == MonoInput::Left)  ? fabsf(rL)
+                   : (recMonoIn == MonoInput::Right) ? fabsf(rR)
+                                                     : fabsf(0.5f * (rL + rR)))
+                  : max(fabsf(rL), fabsf(rR));
+  if (rPk >= transport.audioThreshLinear * 32768.0f) {
+    uint32_t curTf = transport.tapeFrame;
+    uint32_t safeSpb = max(1u, spb);
+    tMode = TransportMode::Running;
+    transport.mode = TransportMode::Running;
+    transport.running = true;
+    transport.beat = (int32_t)(curTf / safeSpb);
+    transport.sampleInBeat = curTf % safeSpb;
+    tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+    nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
+    midiSendNow(0xFA);
   }
 }
 
@@ -662,6 +723,212 @@ FLASHMEM __attribute__((noinline)) static void checkWaitThresholdInputBlock(
   }
 }
 
+FLASHMEM __attribute__((noinline)) static void syncEngineTempoAndClockGridSlow(
+    int &tickInBeat, uint32_t &nextTickAt) {
+  if (transport.pendingSpb) {
+    uint32_t newSpb = transport.pendingSpb;
+    transport.sampleInBeat = (uint64_t)transport.sampleInBeat * newSpb / max(1u, transport.spb);
+    transport.spb = newSpb;
+    transport.pendingSpb = 0;
+    nextTickAt = (uint32_t)tickInBeat * newSpb / 24u;
+  }
+  if (transport.clockGridDirty) {
+    transport.clockGridDirty = false;
+    uint32_t safeSpb = max(1u, (uint32_t)transport.spb);
+    tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+    nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
+  }
+}
+
+FLASHMEM __attribute__((noinline)) static void handleForwardLoopWrapSlow(
+    uint32_t at, uint32_t spb, int &tickInBeat, uint32_t &nextTickAt) {
+  if (recording.activeInWindow) {
+    recording.activeInWindow = false;
+    recording.mode = Recording::Finishing;
+    recording.endNow = at + 1;
+    recording.windowExited = true;
+  } else if (recording.mode == Recording::Armed) {
+    recording.mode = Recording::Finishing;
+    recording.endNow = at + 1;
+    recording.windowExited = true;
+  }
+  uint32_t nextTf = transport.punchInFrame;
+  transport.tapeFrame = nextTf;
+  transport.loopWrapCount = transport.loopWrapCount + 1;
+  uint32_t safeSpb = max(1u, spb);
+  transport.beat = (int32_t)(nextTf / safeSpb);
+  transport.sampleInBeat = nextTf % safeSpb;
+  tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+  nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
+}
+
+FLASHMEM __attribute__((noinline)) static void handleReverseWrapOrStopSlow(
+    bool wrapLoop, uint32_t at, uint32_t spb, TransportMode &tMode,
+    int &tickInBeat, uint32_t &nextTickAt) {
+  if (wrapLoop) {
+    if (recording.activeInWindow) {
+      recording.activeInWindow = false;
+      recording.mode = Recording::Finishing;
+      recording.endNow = at + 1;
+      recording.windowExited = true;
+    } else if (recording.mode == Recording::Armed) {
+      recording.mode = Recording::Finishing;
+      recording.endNow = at + 1;
+      recording.windowExited = true;
+    }
+    uint32_t nextTf = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
+    transport.tapeFrame = nextTf;
+    transport.loopWrapCount = transport.loopWrapCount + 1;
+    uint32_t safeSpb = max(1u, spb);
+    transport.beat = (int32_t)(nextTf / safeSpb);
+    transport.sampleInBeat = nextTf % safeSpb;
+    tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+    nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
+  } else {
+    transport.tapeFrame = 0;
+    tMode = TransportMode::Stopped;
+    transport.mode = TransportMode::Stopped;
+    transport.running = false;
+    if (recording.activeInWindow) {
+      recording.activeInWindow = false;
+      recording.mode = Recording::Finishing;
+      recording.endNow = at + 1;
+      recording.windowExited = true;
+    }
+    midiSendNow(0xFC);
+  }
+}
+
+FLASHMEM __attribute__((noinline)) static void handleForwardTapeLimitStopSlow(
+    uint32_t at, TransportMode &tMode) {
+  tMode = TransportMode::Stopped;
+  transport.mode = TransportMode::Stopped;
+  transport.running = false;
+  if (recording.activeInWindow) {
+    recording.activeInWindow = false;
+    recording.mode = Recording::Finishing;
+    recording.endNow = at;
+    recording.windowExited = true;
+  }
+  midiSendNow(0xFC);
+}
+
+__attribute__((noinline)) static uint32_t packRecordingInputSample(
+    bool smpRec, int16_t recSmpL, int16_t recSmpR,
+    AudioRecSrc targetSrc, bool allowRecLine, bool allowRecUsb,
+    bool srcLineGetsAuxWet, float srcLineAuxL, float srcLineAuxR,
+    int32_t lineL, int32_t lineR, int32_t uL, int32_t uR,
+    int32_t midiL, int32_t midiR, float srcAudioL, float srcAudioR,
+    float preFxL, float preFxR, float postFxL, float postFxR,
+    bool recTrackIsMono, MonoInput recMonoIn,
+    bool addOverdub, float recTrackSl, float recTrackSr) {
+  int16_t capL = 0, capR = 0;
+  if (smpRec) {
+    capL = recSmpL;
+    capR = recSmpR;
+  } else {
+    int32_t rawSrcL = 0, rawSrcR = 0;
+    switch (targetSrc) {
+      case AudioRecSrc::Off:
+      default:
+        break;
+      case AudioRecSrc::Line:
+        if (allowRecLine) {
+          rawSrcL = srcLineGetsAuxWet ? (int32_t)srcLineAuxL : lineL;
+          rawSrcR = srcLineGetsAuxWet ? (int32_t)srcLineAuxR : lineR;
+        }
+        break;
+      case AudioRecSrc::Usb:
+        if (allowRecUsb) {
+          rawSrcL = uL;
+          rawSrcR = uR;
+        }
+        break;
+      case AudioRecSrc::Midi1:
+      case AudioRecSrc::Midi2:
+      case AudioRecSrc::Midi3:
+      case AudioRecSrc::Midi4:
+      case AudioRecSrc::Midi5:
+      case AudioRecSrc::Midi6:
+      case AudioRecSrc::Midi7:
+      case AudioRecSrc::Midi8:
+        rawSrcL = midiL;
+        rawSrcR = midiR;
+        break;
+      case AudioRecSrc::Audio1:
+      case AudioRecSrc::Audio2:
+      case AudioRecSrc::Audio3:
+      case AudioRecSrc::Audio4:
+      case AudioRecSrc::Audio5:
+      case AudioRecSrc::Audio6:
+      case AudioRecSrc::Audio7:
+      case AudioRecSrc::Audio8:
+        rawSrcL = (int32_t)srcAudioL;
+        rawSrcR = (int32_t)srcAudioR;
+        break;
+      case AudioRecSrc::ResamplePre:
+        rawSrcL = (int32_t)preFxL;
+        rawSrcR = (int32_t)preFxR;
+        break;
+      case AudioRecSrc::ResamplePost:
+        rawSrcL = (int32_t)postFxL;
+        rawSrcR = (int32_t)postFxR;
+        break;
+    }
+    int16_t sL = softClipToInt16(rawSrcL);
+    int16_t sR = softClipToInt16(rawSrcR);
+    if (recTrackIsMono) {
+      int16_t mIn = (recMonoIn == MonoInput::Left)  ? sL
+                  : (recMonoIn == MonoInput::Right) ? sR
+                                                    : (int16_t)(((int32_t)sL + (int32_t)sR) >> 1);
+      capL = mIn;
+      capR = mIn;
+    } else {
+      capL = sL;
+      capR = sR;
+    }
+  }
+  if (addOverdub) {
+    int32_t sumL = (int32_t)capL + (int32_t)recTrackSl;
+    int32_t sumR = (int32_t)capR + (int32_t)recTrackSr;
+    capL = softClipToInt16(sumL);
+    capR = softClipToInt16(sumR);
+  }
+  return (uint16_t)capL | ((uint32_t)(uint16_t)capR << 16);
+}
+
+__attribute__((noinline)) static bool evaluateRecordingWindowSample(
+    int recTrk, int8_t sq, bool rev, bool loopOn, uint32_t tf, uint32_t at) {
+  bool wantRecHere = false;
+  if (recTrk >= 0 && recTrk < NUM_AUDIO_TRACKS &&
+      (sq == DEFAULT_SPEED_QUARTER || sq == REVERSE_1X_SPEED_QUARTER) &&
+      (recording.mode == Recording::Armed || recording.mode == Recording::Active)) {
+    if (transport.punchEnabled) {
+      wantRecHere = (tf >= transport.punchInFrame && tf < transport.punchOutFrame);
+    } else if (loopOn) {
+      wantRecHere = !rev ? (tf >= recording.startTapeFrame && tf < transport.punchOutFrame)
+                         : (tf <= recording.startTapeFrame && tf >= transport.punchInFrame);
+    } else {
+      wantRecHere = !rev ? (tf >= recording.startTapeFrame)
+                         : (tf <= recording.startTapeFrame);
+    }
+  }
+  if (wantRecHere && !recording.activeInWindow) {
+    recording.activeInWindow = true;
+    recording.mode = Recording::Active;
+    recording.reverse = rev;
+    recording.startNow = at;
+    recording.startTapeFrame = tf;
+    recording.windowEntered = true;
+  } else if (!wantRecHere && recording.activeInWindow) {
+    recording.activeInWindow = false;
+    recording.mode = Recording::Finishing;
+    recording.endNow = at;
+    recording.windowExited = true;
+  }
+  return (recTrk >= 0 && recording.activeInWindow);
+}
+
 void LooperEngine::onBeat() {
   int32_t beat = transport.beat;
   tickInBeat_ = 0;
@@ -675,6 +942,15 @@ void LooperEngine::update() {
 #if defined(ARM_DWT_CYCCNT)
   const uint32_t cyclesAt = ARM_DWT_CYCCNT;
 #endif
+  // Guarantee FPU Flush-to-Zero (FZ) & Default-NaN (DN) inside the 44.1 kHz Audio ISR
+  {
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    if ((fpscr & 0x03000000u) != 0x03000000u) {
+      fpscr |= 0x03000000u;
+      __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+    }
+  }
   audio_block_t *inL = receiveReadOnly(0), *inR = receiveReadOnly(1);
   audio_block_t *outL = allocate(), *outR = allocate();
   if (!outL || !outR) {
@@ -745,20 +1021,10 @@ void LooperEngine::update() {
   const bool inputBusOn  = !masterExportActive && (lineWanted || usbWanted);
 
   // Apply pending tempo changes and seek/start clock-grid realignment before transport/Aux arbitration
-  if (transport.pendingSpb) {
-    uint32_t newSpb = transport.pendingSpb;
-    transport.sampleInBeat = (uint64_t)transport.sampleInBeat * newSpb / max(1u, transport.spb);
-    transport.spb = newSpb;
-    transport.pendingSpb = 0;
-    nextTickAt_ = (uint64_t)tickInBeat_ * newSpb / 24;
+  if (__builtin_expect(transport.pendingSpb != 0 || transport.clockGridDirty, 0)) {
+    syncEngineTempoAndClockGridSlow(tickInBeat_, nextTickAt_);
   }
   uint32_t spb = transport.spb;
-  if (transport.clockGridDirty) {
-    transport.clockGridDirty = false;
-    uint32_t safeSpb = max(1u, spb);
-    tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-    nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
-  }
 
   TransportMode tMode = transport.mode;
   const bool anyAudioSolo = anyTrackSolo();
@@ -889,13 +1155,18 @@ void LooperEngine::update() {
       uint32_t safeSpb = max(1u, spb);
       transport.beat = (int32_t)(curTf / safeSpb);
       transport.sampleInBeat = curTf % safeSpb;
-      tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-      nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
+      tickInBeat_ = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
+      nextTickAt_ = (uint32_t)tickInBeat_ * safeSpb / 24u;
     }
   }
 
-  const bool runAnyTrackAux = fxCtx.runChorAux || fxCtx.runDlyAux || fxCtx.runVerbAux ||
-                              fxCtx.auxSendMask != 0 || fxCtx.hasInstAux || inFxCtx.hasAuxSend;
+  const bool runTrackOrInAux = fxCtx.runChorAux || fxCtx.runDlyAux || fxCtx.runVerbAux ||
+                               fxCtx.auxSendMask != 0 || inFxCtx.hasAuxSend;
+  const bool batchMasterFx = (targetSrc != AudioRecSrc::ResamplePost) &&
+                             !(tMode == TransportMode::WaitThreshold && transport.waitAudioThresh &&
+                               targetSrc == AudioRecSrc::ResamplePre) &&
+                             !runTrackOrInAux;
+  const bool runAnyTrackAux = runTrackOrInAux || (!batchMasterFx && fxCtx.hasInstAux);
   const bool srcAudioGetsAuxWet = (srcAudioTrkBlock >= 0) &&
                                   !fxCtx.hasInstAux && !inFxCtx.hasAuxSend &&
                                   (fxCtx.auxSendMask == (uint8_t)(1u << srcAudioTrkBlock));
@@ -904,6 +1175,13 @@ void LooperEngine::update() {
                                  !fxCtx.hasInstAux && (fxCtx.auxSendMask == 0);
 
   int16_t tunerAudioMono[AUDIO_BLOCK_SAMPLES];
+  float mixBufL[AUDIO_BLOCK_SAMPLES];
+  float mixBufR[AUDIO_BLOCK_SAMPLES];
+  float limBufL[AUDIO_BLOCK_SAMPLES];
+  float limBufR[AUDIO_BLOCK_SAMPLES];
+  float clickBuf[AUDIO_BLOCK_SAMPLES];
+  const uint32_t blockStartNow = transport.now;
+  const bool expOutBlock = masterExportActive;
 
   const float outGain = outputGain;
   const float mtrScale = outputMeterScale;
@@ -915,7 +1193,382 @@ void LooperEngine::update() {
   float blockPeak = 0.0f;
   float outPeakL = 0.0f, outPeakR = 0.0f;
 
-  for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+  if (fxCtx.insertMask != 0u && tMode == TransportMode::Running) {
+    auto runBatchedTrackInserts = [&]() __attribute__((noinline)) {
+    uint32_t tfSeq[AUDIO_BLOCK_SAMPLES];
+    uint8_t stepSeq[AUDIO_BLOCK_SAMPLES];
+    uint8_t recActSeq[AUDIO_BLOCK_SAMPLES];
+    float recTrackBufL[AUDIO_BLOCK_SAMPLES];
+    float recTrackBufR[AUDIO_BLOCK_SAMPLES];
+    float srcAudioBufL[AUDIO_BLOCK_SAMPLES];
+    float srcAudioBufR[AUDIO_BLOCK_SAMPLES];
+    float auxChorBufL[AUDIO_BLOCK_SAMPLES];
+    float auxChorBufR[AUDIO_BLOCK_SAMPLES];
+    float auxDlyBufL[AUDIO_BLOCK_SAMPLES];
+    float auxDlyBufR[AUDIO_BLOCK_SAMPLES];
+    float auxVerbBufL[AUDIO_BLOCK_SAMPLES];
+    float auxVerbBufR[AUDIO_BLOCK_SAMPLES];
+
+    const bool autoMuteRec = recording.autoMute;
+    const bool expOut = expOutBlock;
+    const int recTrkNow = recording.track;
+    const bool overdubNow = recording.overdub;
+    const int8_t sqNow = transport.speedQuarter;
+    const bool revNow = (sqNow < 0);
+    const uint32_t absQNow = (uint32_t)(revNow ? -sqNow : sqNow);
+
+    for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+      const uint32_t at = blockStartNow + (uint32_t)i;
+      const int32_t lineL = lineBufL[i];
+      const int32_t lineR = lineBufR[i];
+      const int32_t synL = hasFm ? fmL[i] : 0;
+      const int32_t synR = hasFm ? fmR[i] : 0;
+
+      float aChorL = 0.0f, aChorR = 0.0f;
+      float aDlyL = 0.0f, aDlyR = 0.0f;
+      float aVerbL = 0.0f, aVerbR = 0.0f;
+      float lineMonL = (monLine && !expOut) ? (float)lineL : 0.0f;
+      float lineMonR = (monLine && !expOut) ? (float)lineR : 0.0f;
+      if (inFxCtx.hasAuxSend && monLine && !expOut) {
+        const float inNorm = masterGain * (1.0f / 32768.0f);
+        const float sL = lineMonL * inNorm;
+        const float sR = lineMonR * inNorm;
+        aChorL = inFxCtx.chorSend * sL;
+        aChorR = inFxCtx.chorSend * sR;
+        aDlyL  = inFxCtx.dlySend  * sL;
+        aDlyR  = inFxCtx.dlySend  * sR;
+        aVerbL = inFxCtx.verbSend * sL;
+        aVerbR = inFxCtx.verbSend * sR;
+        lineMonL *= inFxCtx.dryTrim;
+        lineMonR *= inFxCtx.dryTrim;
+      }
+      if (runAnyTrackAux) {
+        auxChorBufL[i] = aChorL;
+        auxChorBufR[i] = aChorR;
+        auxDlyBufL[i]  = aDlyL;
+        auxDlyBufR[i]  = aDlyR;
+        auxVerbBufL[i] = aVerbL;
+        auxVerbBufR[i] = aVerbR;
+      }
+      mixBufL[i] = (lineMonL + (float)synL) * masterGain;
+      mixBufR[i] = (lineMonR + (float)synR) * masterGain;
+      if (recTrkNow >= 0) {
+        recTrackBufL[i] = 0.0f;
+        recTrackBufR[i] = 0.0f;
+      }
+      if (srcAudioTrkBlock >= 0) {
+        srcAudioBufL[i] = 0.0f;
+        srcAudioBufR[i] = 0.0f;
+      }
+      if (tunerAudioTrk >= 0) {
+        tunerAudioMono[i] = 0;
+      }
+
+      if (tMode != TransportMode::Running) {
+        tfSeq[i] = transport.tapeFrame;
+        stepSeq[i] = 0xFFu;
+        recActSeq[i] = 0u;
+      } else {
+        uint32_t tf = transport.tapeFrame;
+        const bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
+        if (loopOn) {
+          if (!revNow && tf >= transport.punchOutFrame) {
+            tf = transport.punchInFrame;
+            transport.tapeFrame = tf;
+          } else if (revNow && (tf < transport.punchInFrame || tf >= transport.punchOutFrame)) {
+            tf = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
+            transport.tapeFrame = tf;
+          }
+        }
+        if (__builtin_expect(!revNow && tf >= MAX_REC_FRAMES, 0)) {
+          handleForwardTapeLimitStopSlow(at, tMode);
+          tfSeq[i] = tf;
+          stepSeq[i] = 0xFFu;
+          recActSeq[i] = 0u;
+        } else {
+          uint32_t stepFrames = 0;
+          if (absQNow > 0) {
+            uint32_t sub = (uint32_t)transport.subFrame + absQNow;
+            stepFrames = sub >> 2;
+            transport.subFrame = (uint8_t)(sub & 3u);
+            if (!revNow) {
+              uint32_t maxStep = (loopOn && tf < transport.punchOutFrame)
+                                     ? (transport.punchOutFrame - tf)
+                                     : (MAX_REC_FRAMES - tf);
+              if (stepFrames > maxStep) stepFrames = maxStep;
+            } else {
+              uint32_t maxStep = (loopOn && tf >= transport.punchInFrame)
+                                     ? ((tf - transport.punchInFrame) + 1u)
+                                     : (tf + 1u);
+              if (stepFrames > maxStep) stepFrames = maxStep;
+            }
+          } else {
+            transport.subFrame = 0;
+          }
+
+          if (stepFrames > 0) {
+            if (transport.sampleInBeat == 0) {
+              onBeat();
+            }
+            while (tickInBeat_ < 24 && transport.sampleInBeat >= nextTickAt_) {
+              queueTick(blockMicros + (uint32_t)((i + AUDIO_BLOCK_SAMPLES) * usPerSample));
+              tickInBeat_++;
+              nextTickAt_ = (uint32_t)tickInBeat_ * spb / 24u;
+            }
+          }
+
+          const bool recHere = evaluateRecordingWindowSample(recTrkNow, sqNow, revNow, loopOn, tf, at);
+          tfSeq[i] = tf;
+          stepSeq[i] = (uint8_t)stepFrames;
+          recActSeq[i] = recHere ? 1u : 0u;
+
+          if (absQNow > 0 && stepFrames > 0) {
+            if (!revNow) {
+              uint32_t nextTf = tf + stepFrames;
+              if (__builtin_expect(loopOn && nextTf >= transport.punchOutFrame, 0)) {
+                handleForwardLoopWrapSlow(at, spb, tickInBeat_, nextTickAt_);
+              } else {
+                transport.tapeFrame = nextTf;
+                uint32_t nextSib = transport.sampleInBeat + stepFrames;
+                if (nextSib >= spb) {
+                  uint32_t safeSpb = max(1u, spb);
+                  transport.beat = transport.beat + (int32_t)(nextSib / safeSpb);
+                  transport.sampleInBeat = nextSib % safeSpb;
+                  if (transport.sampleInBeat > 0) {
+                    onBeat();
+                  }
+                } else {
+                  transport.sampleInBeat = nextSib;
+                }
+              }
+            } else {
+              bool wrapLoop = loopOn && (tf >= transport.punchInFrame) &&
+                              (tf - transport.punchInFrame < stepFrames);
+              bool hitZero = !loopOn && (tf < stepFrames);
+              if (__builtin_expect(wrapLoop || hitZero, 0)) {
+                handleReverseWrapOrStopSlow(wrapLoop, at, spb, tMode, tickInBeat_, nextTickAt_);
+              } else {
+                uint32_t nextTf = tf - stepFrames;
+                transport.tapeFrame = nextTf;
+                uint32_t nextSib = transport.sampleInBeat + stepFrames;
+                if (nextSib >= spb) {
+                  uint32_t safeSpb = max(1u, spb);
+                  transport.beat = max((int32_t)0, transport.beat - (int32_t)(nextSib / safeSpb));
+                  transport.sampleInBeat = nextSib % safeSpb;
+                  if (transport.sampleInBeat > 0) {
+                    onBeat();
+                  }
+                } else {
+                  transport.sampleInBeat = nextSib;
+                }
+              }
+            }
+          }
+        }
+      }
+      clickBuf[i] = clickSample();
+      transport.now = at + 1;
+    }
+
+    float trL[AUDIO_BLOCK_SAMPLES];
+    float trR[AUDIO_BLOCK_SAMPLES];
+    for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
+      const int t = activeTracks[aIdx];
+      Track &tr = tracks[t];
+      const bool trMono = isAudioTrackMono(t);
+      const bool trLive = tr.live;
+      const uint32_t recFrames = tr.recordedFrames;
+      const uint32_t head = tr.head;
+      uint32_t tail = tr.tail;
+      uint32_t rIdx = ringReadIdx[t];
+      const uint32_t *ring32 = tr.ring;
+      const int16_t *ring16 = reinterpret_cast<const int16_t *>(ring32);
+
+      for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+        const uint8_t stp = stepSeq[i];
+        if (stp == 0xFFu) {
+          trL[i] = 0.0f;
+          trR[i] = 0.0f;
+          continue;
+        }
+        float sl = 0.0f, sr = 0.0f;
+        const uint32_t tf = tfSeq[i];
+        if (trLive && absQNow > 0 && tf < recFrames) {
+          int32_t avail = (int32_t)(head - tail);
+          if (avail >= 1) {
+            if (trMono) {
+              int16_t sm = ring16[rIdx];
+              sl = (float)sm;
+              sr = (float)sm;
+            } else {
+              uint32_t packed = ring32[rIdx];
+              sl = (float)(int16_t)(packed & 0xFFFF);
+              sr = (float)(int16_t)(packed >> 16);
+            }
+            if (stp > 0) {
+              uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
+              uint32_t adv = min((uint32_t)avail, ringStep);
+              tail += adv;
+              rIdx += adv;
+              if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
+            }
+          }
+        } else if (trLive && stp > 0) {
+          int32_t avail = (int32_t)(head - tail);
+          if (avail >= 1) {
+            uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
+            uint32_t adv = min((uint32_t)avail, ringStep);
+            tail += adv;
+            rIdx += adv;
+            if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
+          }
+        }
+
+        if (t == tunerAudioTrk) {
+          int32_t mSum = ((int32_t)sl + (int32_t)sr) >> 1;
+          tunerAudioMono[i] = (int16_t)constrain(mSum, -32768, 32767);
+        }
+        if (t == recTrkNow && recActSeq[i] != 0u) {
+          recTrackBufL[i] = sl;
+          recTrackBufR[i] = sr;
+          if (!overdubNow || autoMuteRec) {
+            sl = 0.0f;
+            sr = 0.0f;
+          }
+        } else if (t == recTrkNow && autoMuteRec) {
+          sl = 0.0f;
+          sr = 0.0f;
+        }
+        trL[i] = sl;
+        trR[i] = sr;
+      }
+      tr.tail = tail;
+      ringReadIdx[t] = rIdx;
+
+      const uint8_t trBit = (uint8_t)(1u << t);
+      if (fxCtx.insertMask & trBit) {
+        processAudioTrackInsertBlock(t, !trMono, trL, trR, AUDIO_BLOCK_SAMPLES);
+      }
+
+      const float m0 = mix[t][0], m1 = mix[t][1], m2 = mix[t][2], m3 = mix[t][3];
+      float c0 = tr.curMix[0], c1 = tr.curMix[1], c2 = tr.curMix[2], c3 = tr.curMix[3];
+      float pkL = peakL[t], pkR = peakR[t];
+      const bool hasTrAux = (fxCtx.auxSendMask & trBit) != 0u;
+      const float cSend = fxCtx.chorSend[t];
+      const float dSend = fxCtx.dlySend[t];
+      const float vSend = fxCtx.verbSend[t];
+      const float dTrim = fxCtx.dryTrim[t];
+      const float normScale = masterGain * (1.0f / 32768.0f);
+
+      for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+        if (stepSeq[i] == 0xFFu) continue;
+        c0 += (m0 - c0) * GLIDE;
+        c1 += (m1 - c1) * GLIDE;
+        c2 += (m2 - c2) * GLIDE;
+        c3 += (m3 - c3) * GLIDE;
+        const float sl = trL[i];
+        const float sr = trR[i];
+        float ol = c0 * sl + c1 * sr;
+        float orr = c2 * sl + c3 * sr;
+        const float aL = fabsf(ol);
+        const float aR = fabsf(orr);
+        if (aL > pkL) pkL = aL;
+        if (aR > pkR) pkR = aR;
+        if (hasTrAux) {
+          const float sL = ol * normScale;
+          const float sR = orr * normScale;
+          auxChorBufL[i] += cSend * sL;
+          auxChorBufR[i] += cSend * sR;
+          auxDlyBufL[i]  += dSend * sL;
+          auxDlyBufR[i]  += dSend * sR;
+          auxVerbBufL[i] += vSend * sL;
+          auxVerbBufR[i] += vSend * sR;
+          ol *= dTrim;
+          orr *= dTrim;
+        }
+        if (t == srcAudioTrkBlock) {
+          srcAudioBufL[i] = ol;
+          srcAudioBufR[i] = orr;
+        }
+        mixBufL[i] += ol * masterGain;
+        mixBufR[i] += orr * masterGain;
+      }
+      tr.curMix[0] = c0;
+      tr.curMix[1] = c1;
+      tr.curMix[2] = c2;
+      tr.curMix[3] = c3;
+      peakL[t] = pkL;
+      peakR[t] = pkR;
+    }
+
+    for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+      const uint32_t at = blockStartNow + (uint32_t)i;
+      const int32_t lineL = lineBufL[i];
+      const int32_t lineR = lineBufR[i];
+      const int32_t uL = usbEffective ? (int16_t)(usbFrames[i] & 0xFFFF) : 0;
+      const int32_t uR = usbEffective ? (int16_t)(usbFrames[i] >> 16) : 0;
+      float mixL = mixBufL[i];
+      float mixR = mixBufR[i];
+      float srcAudioL = (srcAudioTrkBlock >= 0) ? srcAudioBufL[i] : 0.0f;
+      float srcAudioR = (srcAudioTrkBlock >= 0) ? srcAudioBufR[i] : 0.0f;
+      float srcLineAuxL = 0.0f, srcLineAuxR = 0.0f;
+
+      if (runAnyTrackAux) {
+        float auxWetL = 0.0f, auxWetR = 0.0f;
+        processAudioTrackAuxSample(fxCtx, fxCtx.hasInstAux ? instAuxPacked[i] : 0u,
+                                   auxChorBufL[i], auxChorBufR[i],
+                                   auxDlyBufL[i], auxDlyBufR[i],
+                                   auxVerbBufL[i], auxVerbBufR[i],
+                                   auxWetL, auxWetR);
+        mixL += auxWetL;
+        mixR += auxWetR;
+        if (srcAudioGetsAuxWet) {
+          const float invMg = 1.0f / masterGain;
+          srcAudioL += auxWetL * invMg;
+          srcAudioR += auxWetR * invMg;
+        }
+        if (srcLineGetsAuxWet) {
+          const float invMg = 1.0f / masterGain;
+          srcLineAuxL = (float)lineL * inFxCtx.dryTrim + auxWetL * invMg;
+          srcLineAuxR = (float)lineR * inFxCtx.dryTrim + auxWetR * invMg;
+        }
+      }
+
+      const float preFxL = mixL;
+      const float preFxR = mixR;
+      float postFxL = 0.0f, postFxR = 0.0f;
+      if (batchMasterFx) {
+        mixBufL[i] = mixL;
+        mixBufR[i] = mixR;
+      } else {
+        processMasterFx(mixL, mixR);
+        mixBufL[i] = mixL;
+        mixBufR[i] = mixR;
+        postFxLimiter.run(mixL, mixR, postFxL, postFxR);
+        limBufL[i] = postFxL;
+        limBufR[i] = postFxR;
+      }
+
+      const bool recActiveHere = (recActSeq[i] != 0u);
+      if (!smpRec && targetSrc == AudioRecSrc::Off && !(recActiveHere && overdubNow)) {
+        inputRing[at % INPUT_FRAMES] = 0u;
+      } else {
+        inputRing[at % INPUT_FRAMES] = packRecordingInputSample(
+            smpRec, recSampleL[i], recSampleR[i],
+            targetSrc, allowRecLine, allowRecUsb,
+            srcLineGetsAuxWet, srcLineAuxL, srcLineAuxR,
+            lineL, lineR, uL, uR,
+            (capMidiTrk >= 0) ? midiCapL[i] : 0, (capMidiTrk >= 0) ? midiCapR[i] : 0,
+            srcAudioL, srcAudioR, preFxL, preFxR, postFxL, postFxR,
+            recTrackIsMono, recMonoIn,
+            recActiveHere && overdubNow,
+            recActiveHere ? recTrackBufL[i] : 0.0f,
+            recActiveHere ? recTrackBufR[i] : 0.0f);
+      }
+    }
+    };
+    runBatchedTrackInserts();
+  } else for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
     int32_t lineL = lineBufL[i];
     int32_t lineR = lineBufR[i];
     int32_t uL = usbEffective ? (int16_t)(usbFrames[i] & 0xFFFF) : 0;
@@ -955,32 +1608,10 @@ void LooperEngine::update() {
     const float monL = (lineMonL + (float)synL) * masterGain;
     const float monR = (lineMonR + (float)synR) * masterGain;
     float mixL = 0.0f, mixR = 0.0f;
-    int16_t *usbFrame = usbOutBuf ? usbOutBuf + i * USB_OUT_CHANNELS : nullptr;
 
     // Handle Count-In mode: click metronome for countInRemainingBeats before starting tape
     if (tMode == TransportMode::CountIn) {
-      if (transport.sampleInBeat == 0) {
-        if (transport.countInRemainingBeats <= 0) {
-          uint32_t curTf = transport.tapeFrame;
-          uint32_t safeSpb = max(1u, spb);
-          tMode = TransportMode::Running;
-          transport.mode = TransportMode::Running;
-          transport.running = true;
-          transport.beat = (int32_t)(curTf / safeSpb);
-          transport.sampleInBeat = curTf % safeSpb;
-          tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-          nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
-          midiSendNow(0xFA);
-        } else {
-          startClick(((transport.countInTotalBeats - transport.countInRemainingBeats) % BEATS_PER_BAR) == 0);
-          transport.countInRemainingBeats = transport.countInRemainingBeats - 1;
-        }
-      }
-      if (tMode == TransportMode::CountIn) {
-        if (++transport.sampleInBeat >= spb) {
-          transport.sampleInBeat = 0;
-        }
-      }
+      stepCountInSample(spb, tMode, tickInBeat_, nextTickAt_);
     }
 
     uint32_t runningTf = 0;
@@ -1004,18 +1635,9 @@ void LooperEngine::update() {
           transport.tapeFrame = tf;
         }
       }
-      if (!rev && tf >= MAX_REC_FRAMES) {
+      if (__builtin_expect(!rev && tf >= MAX_REC_FRAMES, 0)) {
         // End of 666-second tape reached
-        tMode = TransportMode::Stopped;
-        transport.mode = TransportMode::Stopped;
-        transport.running = false;
-        if (recording.activeInWindow) {
-          recording.activeInWindow = false;
-          recording.mode = Recording::Finishing;
-          recording.endNow = at;
-          recording.windowExited = true;
-        }
-        midiSendNow(0xFC);
+        handleForwardTapeLimitStopSlow(at, tMode);
       } else {
         runningTf = tf;
         runningStep = (absQ > 0);
@@ -1050,41 +1672,13 @@ void LooperEngine::update() {
           while (tickInBeat_ < 24 && transport.sampleInBeat >= nextTickAt_) {
             queueTick(blockMicros + (uint32_t)((i + AUDIO_BLOCK_SAMPLES) * usPerSample));
             tickInBeat_++;
-            nextTickAt_ = (uint64_t)tickInBeat_ * spb / 24;
+            nextTickAt_ = (uint32_t)tickInBeat_ * spb / 24u;
           }
         }
 
         // Determine whether audio recording is active at this exact tapeFrame (allowed at +1.00x or -1.00x)
         int recTrk = recording.track;
-        bool wantRecHere = false;
-        if (recTrk >= 0 && recTrk < NUM_AUDIO_TRACKS &&
-            (sq == DEFAULT_SPEED_QUARTER || sq == REVERSE_1X_SPEED_QUARTER) &&
-            (recording.mode == Recording::Armed || recording.mode == Recording::Active)) {
-          if (transport.punchEnabled) {
-            wantRecHere = (tf >= transport.punchInFrame && tf < transport.punchOutFrame);
-          } else if (loopOn) {
-            wantRecHere = !rev ? (tf >= recording.startTapeFrame && tf < transport.punchOutFrame)
-                               : (tf <= recording.startTapeFrame && tf >= transport.punchInFrame);
-          } else {
-            wantRecHere = !rev ? (tf >= recording.startTapeFrame)
-                               : (tf <= recording.startTapeFrame);
-          }
-        }
-
-        if (wantRecHere && !recording.activeInWindow) {
-          recording.activeInWindow = true;
-          recording.mode = Recording::Active;
-          recording.reverse = rev;
-          recording.startNow = at;
-          recording.startTapeFrame = tf;
-          recording.windowEntered = true;
-        } else if (!wantRecHere && recording.activeInWindow) {
-          recording.activeInWindow = false;
-          recording.mode = Recording::Finishing;
-          recording.endNow = at;
-          recording.windowExited = true;
-        }
-        recActiveHere = (recTrk >= 0 && recording.activeInWindow);
+        recActiveHere = evaluateRecordingWindowSample(recTrk, sq, rev, loopOn, tf, at);
 
         // Process active audio tracks (0..3 Stereo, 4..7 Mono)
         for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
@@ -1211,134 +1805,47 @@ void LooperEngine::update() {
     }
     const float preFxL = mixL;
     const float preFxR = mixR;
-    processMasterFx(mixL, mixR);
-    const float rawPostFxL = mixL;
-    const float rawPostFxR = mixR;
     float postFxL = 0.0f, postFxR = 0.0f;
-    postFxLimiter.run(rawPostFxL, rawPostFxR, postFxL, postFxR);
+    if (batchMasterFx) {
+      mixBufL[i] = mixL;
+      mixBufR[i] = mixR;
+    } else {
+      processMasterFx(mixL, mixR);
+      mixBufL[i] = mixL;
+      mixBufR[i] = mixR;
+      postFxLimiter.run(mixL, mixR, postFxL, postFxR);
+      limBufL[i] = postFxL;
+      limBufR[i] = postFxR;
 
-    if (tMode == TransportMode::WaitThreshold && transport.waitAudioThresh &&
-        (targetSrc == AudioRecSrc::ResamplePre || targetSrc == AudioRecSrc::ResamplePost)) {
-      float rL = (targetSrc == AudioRecSrc::ResamplePost) ? postFxL : preFxL;
-      float rR = (targetSrc == AudioRecSrc::ResamplePost) ? postFxR : preFxR;
-      float rPk = recTrackIsMono
-                      ? ((recMonoIn == MonoInput::Left)  ? fabsf(rL)
-                       : (recMonoIn == MonoInput::Right) ? fabsf(rR)
-                                                         : fabsf(0.5f * (rL + rR)))
-                      : max(fabsf(rL), fabsf(rR));
-      if (rPk >= transport.audioThreshLinear * 32768.0f) {
-        uint32_t curTf = transport.tapeFrame;
-        uint32_t safeSpb = max(1u, spb);
-        tMode = TransportMode::Running;
-        transport.mode = TransportMode::Running;
-        transport.running = true;
-        transport.beat = (int32_t)(curTf / safeSpb);
-        transport.sampleInBeat = curTf % safeSpb;
-        tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-        nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
-        midiSendNow(0xFA);
+      if (tMode == TransportMode::WaitThreshold && transport.waitAudioThresh &&
+          (targetSrc == AudioRecSrc::ResamplePre || targetSrc == AudioRecSrc::ResamplePost)) {
+        checkResampleWaitThresholdSample(targetSrc, recTrackIsMono, recMonoIn,
+                                         preFxL, preFxR, postFxL, postFxR,
+                                         spb, tMode, tickInBeat_, nextTickAt_);
       }
     }
 
     // Capture per-track selected audio recording source (or Sampler audio-in) into inputRing
-    int16_t capL = 0;
-    int16_t capR = 0;
-    if (smpRec) {
-      capL = recSampleL[i];
-      capR = recSampleR[i];
+    const bool overdubHere = recActiveHere && recording.overdub;
+    if (!smpRec && targetSrc == AudioRecSrc::Off && !overdubHere) {
+      inputRing[at % INPUT_FRAMES] = 0u;
     } else {
-      int32_t rawSrcL = 0;
-      int32_t rawSrcR = 0;
-      switch (targetSrc) {
-        case AudioRecSrc::Off:
-        default:
-          break;
-        case AudioRecSrc::Line:
-          if (allowRecLine) {
-            rawSrcL = srcLineGetsAuxWet ? (int32_t)srcLineAuxL : lineL;
-            rawSrcR = srcLineGetsAuxWet ? (int32_t)srcLineAuxR : lineR;
-          }
-          break;
-        case AudioRecSrc::Usb:
-          if (allowRecUsb) {
-            rawSrcL = uL;
-            rawSrcR = uR;
-          }
-          break;
-        case AudioRecSrc::Midi1:
-        case AudioRecSrc::Midi2:
-        case AudioRecSrc::Midi3:
-        case AudioRecSrc::Midi4:
-        case AudioRecSrc::Midi5:
-        case AudioRecSrc::Midi6:
-        case AudioRecSrc::Midi7:
-        case AudioRecSrc::Midi8:
-          rawSrcL = midiCapL[i];
-          rawSrcR = midiCapR[i];
-          break;
-        case AudioRecSrc::Audio1:
-        case AudioRecSrc::Audio2:
-        case AudioRecSrc::Audio3:
-        case AudioRecSrc::Audio4:
-        case AudioRecSrc::Audio5:
-        case AudioRecSrc::Audio6:
-        case AudioRecSrc::Audio7:
-        case AudioRecSrc::Audio8:
-          rawSrcL = (int32_t)srcAudioL;
-          rawSrcR = (int32_t)srcAudioR;
-          break;
-        case AudioRecSrc::ResamplePre:
-          rawSrcL = (int32_t)preFxL;
-          rawSrcR = (int32_t)preFxR;
-          break;
-        case AudioRecSrc::ResamplePost:
-          rawSrcL = (int32_t)postFxL;
-          rawSrcR = (int32_t)postFxR;
-          break;
-      }
-      int16_t sL = softClipToInt16(rawSrcL);
-      int16_t sR = softClipToInt16(rawSrcR);
-      if (recTrackIsMono) {
-        int16_t mIn = (recMonoIn == MonoInput::Left)  ? sL
-                    : (recMonoIn == MonoInput::Right) ? sR
-                                                      : (int16_t)(((int32_t)sL + (int32_t)sR) >> 1);
-        capL = mIn;
-        capR = mIn;
-      } else {
-        capL = sL;
-        capR = sR;
-      }
+      inputRing[at % INPUT_FRAMES] = packRecordingInputSample(
+          smpRec, recSampleL[i], recSampleR[i],
+          targetSrc, allowRecLine, allowRecUsb,
+          srcLineGetsAuxWet, srcLineAuxL, srcLineAuxR,
+          lineL, lineR, uL, uR,
+          (capMidiTrk >= 0) ? midiCapL[i] : 0, (capMidiTrk >= 0) ? midiCapR[i] : 0,
+          srcAudioL, srcAudioR, preFxL, preFxR, postFxL, postFxR,
+          recTrackIsMono, recMonoIn,
+          overdubHere, recTrackSl, recTrackSr);
     }
-    if (recActiveHere && recording.overdub) {
-      int32_t sumL = (int32_t)capL + (int32_t)recTrackSl;
-      int32_t sumR = (int32_t)capR + (int32_t)recTrackSr;
-      capL = softClipToInt16(sumL);
-      capR = softClipToInt16(sumR);
-    }
-    inputRing[at % INPUT_FRAMES] = (uint16_t)capL | ((uint32_t)(uint16_t)capR << 16);
 
     if (runningStep && runningStepFrames > 0) {
       if (!runningRev) {
         uint32_t nextTf = runningTf + runningStepFrames;
-        if (runningLoopOn && nextTf >= transport.punchOutFrame) {
-          if (recording.activeInWindow) {
-            recording.activeInWindow = false;
-            recording.mode = Recording::Finishing;
-            recording.endNow = at + 1;
-            recording.windowExited = true;
-          } else if (recording.mode == Recording::Armed) {
-            recording.mode = Recording::Finishing;
-            recording.endNow = at + 1;
-            recording.windowExited = true;
-          }
-          nextTf = transport.punchInFrame;
-          transport.tapeFrame = nextTf;
-          transport.loopWrapCount = transport.loopWrapCount + 1;
-          uint32_t safeSpb = max(1u, spb);
-          transport.beat = (int32_t)(nextTf / safeSpb);
-          transport.sampleInBeat = nextTf % safeSpb;
-          tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-          nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
+        if (__builtin_expect(runningLoopOn && nextTf >= transport.punchOutFrame, 0)) {
+          handleForwardLoopWrapSlow(at, spb, tickInBeat_, nextTickAt_);
         } else {
           transport.tapeFrame = nextTf;
           uint32_t nextSib = transport.sampleInBeat + runningStepFrames;
@@ -1357,38 +1864,8 @@ void LooperEngine::update() {
         bool wrapLoop = runningLoopOn && (runningTf >= transport.punchInFrame) &&
                         (runningTf - transport.punchInFrame < runningStepFrames);
         bool hitZero = !runningLoopOn && (runningTf < runningStepFrames);
-        if (wrapLoop) {
-          if (recording.activeInWindow) {
-            recording.activeInWindow = false;
-            recording.mode = Recording::Finishing;
-            recording.endNow = at + 1;
-            recording.windowExited = true;
-          } else if (recording.mode == Recording::Armed) {
-            recording.mode = Recording::Finishing;
-            recording.endNow = at + 1;
-            recording.windowExited = true;
-          }
-          uint32_t nextTf = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
-          transport.tapeFrame = nextTf;
-          transport.loopWrapCount = transport.loopWrapCount + 1;
-          uint32_t safeSpb = max(1u, spb);
-          transport.beat = (int32_t)(nextTf / safeSpb);
-          transport.sampleInBeat = nextTf % safeSpb;
-          tickInBeat_ = (int)((uint64_t)transport.sampleInBeat * 24 / safeSpb);
-          nextTickAt_ = (uint64_t)tickInBeat_ * safeSpb / 24;
-        } else if (hitZero) {
-          // Beginning of tape (0:00.000) reached in reverse
-          transport.tapeFrame = 0;
-          tMode = TransportMode::Stopped;
-          transport.mode = TransportMode::Stopped;
-          transport.running = false;
-          if (recording.activeInWindow) {
-            recording.activeInWindow = false;
-            recording.mode = Recording::Finishing;
-            recording.endNow = at + 1;
-            recording.windowExited = true;
-          }
-          midiSendNow(0xFC);
+        if (__builtin_expect(wrapLoop || hitZero, 0)) {
+          handleReverseWrapOrStopSlow(wrapLoop, at, spb, tMode, tickInBeat_, nextTickAt_);
         } else {
           uint32_t nextTf = runningTf - runningStepFrames;
           transport.tapeFrame = nextTf;
@@ -1407,26 +1884,50 @@ void LooperEngine::update() {
       }
     }
 
+    if (tunerAudioTrk >= 0) {
+      tunerAudioMono[i] = tunerSampleMono;
+    }
+    clickBuf[i] = clickSample();
+    transport.now = at + 1;
+  }
+
+  if (batchMasterFx) {
+    processMasterFxBlock(mixBufL, mixBufR, AUDIO_BLOCK_SAMPLES,
+                         fxCtx.hasInstAux ? instAuxPacked : nullptr,
+                         fxCtx.instChorSend, fxCtx.instDlySend, fxCtx.instVerbSend);
+  }
+  for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+    const float rawPostFxL = mixBufL[i];
+    const float rawPostFxR = mixBufR[i];
+    float postFxL = 0.0f, postFxR = 0.0f;
+    if (batchMasterFx) {
+      postFxLimiter.run(rawPostFxL, rawPostFxR, postFxL, postFxR);
+    } else {
+      postFxL = limBufL[i];
+      postFxR = limBufR[i];
+    }
+
     outGainNow += (outGain - outGainNow) * MASTER_GLIDE;
     meterScaleNow += (mtrScale - meterScaleNow) * MASTER_GLIDE;
-    float click = clickSample() * (outGainNow * mGain);
+    const float click = clickBuf[i] * (outGainNow * mGain);
     blockPeak = max(blockPeak, max(fabsf(postFxL), fabsf(postFxR)));
-    if (expOut) {
+    if (expOutBlock) {
       int16_t expL = (int16_t)constrain((int32_t)postFxL, -32768, 32767);
       int16_t expR = (int16_t)constrain((int32_t)postFxR, -32768, 32767);
-      inputRing[at % INPUT_FRAMES] = (uint16_t)expL | ((uint32_t)(uint16_t)expR << 16);
+      inputRing[(blockStartNow + (uint32_t)i) % INPUT_FRAMES] = (uint16_t)expL | ((uint32_t)(uint16_t)expR << 16);
     }
-    if (usbFrame) {
+    if (usbOutBuf) {
+      int16_t *usbFrame = usbOutBuf + i * USB_OUT_CHANNELS;
       usbFrame[0] = (int16_t)constrain(postFxL, -32767.0f, 32767.0f);
       usbFrame[1] = (int16_t)constrain(postFxR, -32767.0f, 32767.0f);
     }
-    transport.now = at + 1;
 
     float progMonL = rawPostFxL * outGainNow;
     float progMonR = rawPostFxR * outGainNow;
     if (monUsb) {
-      progMonL += (float)uL * outGainNow;
-      progMonR += (float)uR * outGainNow;
+      const uint32_t upk = usbFrames[i];
+      progMonL += (float)(int16_t)(upk & 0xFFFF) * outGainNow;
+      progMonR += (float)(int16_t)(upk >> 16) * outGainNow;
     }
     float limOutL = 0.0f, limOutR = 0.0f;
     float limG = monLimiter.run(progMonL + click, progMonR + click, limOutL, limOutR);
@@ -1434,9 +1935,6 @@ void LooperEngine::update() {
     float outAbsR = min(32767.0f, fabsf(progMonR) * limG * meterScaleNow);
     if (outAbsL > outPeakL) outPeakL = outAbsL;
     if (outAbsR > outPeakR) outPeakR = outAbsR;
-    if (tunerAudioTrk >= 0) {
-      tunerAudioMono[i] = tunerSampleMono;
-    }
 
     outL->data[i] = (int16_t)constrain(limOutL, -32767.0f, 32767.0f);
     outR->data[i] = (int16_t)constrain(limOutR, -32767.0f, 32767.0f);

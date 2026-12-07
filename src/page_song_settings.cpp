@@ -965,7 +965,7 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
         }
       }
       if (transport.waitAudioThresh) {
-        transport.audioThreshLinear = powf(10.0f, (float)ps.defaultThreshDb / 20.0f);
+        transport.audioThreshLinear = expf((float)ps.defaultThreshDb * 0.115129255f);
       }
       saveSessionWhenIdle();
       break;
@@ -1201,7 +1201,7 @@ FLASHMEM static void songSettingsOnResetParam() {
         }
       }
       if (transport.waitAudioThresh) {
-        transport.audioThreshLinear = powf(10.0f, (float)ps.defaultThreshDb / 20.0f);
+        transport.audioThreshLinear = expf((float)ps.defaultThreshDb * 0.115129255f);
       }
       break;
     }

@@ -15,19 +15,22 @@ enum class TrackEditPhase : uint8_t {
 enum TrackEditOpId : uint8_t {
   TE_OP_SET_PUNCH   = 0,
   TE_OP_QUANTIZE    = 1,
-  TE_OP_COPY        = 2,
-  TE_OP_CUT         = 3,
-  TE_OP_PASTE       = 4,
-  TE_OP_DUPL        = 5,
-  TE_OP_DEL         = 6,
-  TE_OP_CROP        = 7,
-  TE_OP_TRIM        = 8,
-  TE_OP_CLR_NOTES   = 9,
-  TE_OP_CLR_CC_PB   = 10,
-  TE_OP_CLR_ALL     = 11,
-  TE_OP_EXPORT_CLIP = 12,
-  TE_OP_LOAD_CLIP   = 13,
-  TE_OP_COUNT       = 14
+  TE_OP_GENERATE    = 2,
+  TE_OP_MUTATE      = 3,
+  TE_OP_HUMANIZE    = 4,
+  TE_OP_COPY        = 5,
+  TE_OP_CUT         = 6,
+  TE_OP_PASTE       = 7,
+  TE_OP_DUPL        = 8,
+  TE_OP_DEL         = 9,
+  TE_OP_CROP        = 10,
+  TE_OP_TRIM        = 11,
+  TE_OP_CLR_NOTES   = 12,
+  TE_OP_CLR_CC_PB   = 13,
+  TE_OP_CLR_ALL     = 14,
+  TE_OP_EXPORT_CLIP = 15,
+  TE_OP_LOAD_CLIP   = 16,
+  TE_OP_COUNT       = 17
 };
 
 struct TrackEditContext {

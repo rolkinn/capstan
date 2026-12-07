@@ -153,16 +153,168 @@ struct FmInstEnvRates {
   float fltRelMul;
 };
 
-const FmInstEnvRates &instCachedEnvRates(int instIdx);
-float instSinLutAt(uint32_t idx);
-float instNextWhiteNoise();
+extern float sinLut[INST_LUT_SIZE];
+extern uint32_t instNoiseRng;
+extern FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
+
+static inline const FmInstEnvRates &instCachedEnvRates(int instIdx) {
+  uint32_t u = (uint32_t)instIdx;
+  return instEnvRates[(u < (uint32_t)NUM_INSTRUMENTS) ? u : 0u];
+}
+
+static inline float instSinLutAt(uint32_t idx) {
+  return sinLut[idx & INST_LUT_MASK];
+}
+
+static inline float instNextWhiteNoise() {
+  uint32_t x = instNoiseRng;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  instNoiseRng = x;
+  return ((float)(int32_t)x) * (1.0f / 2147483648.0f);
+}
+
+float softLimitVoiceSvfSlow(float x);
+
+static inline float softLimitVoiceSvf(float x) {
+  return __builtin_expect(__builtin_fabsf(x) <= 1.8f, 1) ? x : softLimitVoiceSvfSlow(x);
+}
+
+static inline void instAdvanceEnvelope(EnvStage &stage, float &env, float atkInc, float decMul, float susLvl, float relMul) {
+  switch (stage) {
+    case EnvStage::Attack:
+      env += atkInc;
+      if (env >= 1.0f) {
+        env = 1.0f;
+        stage = EnvStage::Decay;
+      }
+      break;
+    case EnvStage::Decay:
+      env = susLvl + (env - susLvl) * decMul;
+      if (__builtin_fabsf(env - susLvl) < 0.0005f) {
+        env = susLvl;
+        stage = EnvStage::Sustain;
+      }
+      break;
+    case EnvStage::Sustain:
+      env = susLvl;
+      break;
+    case EnvStage::Release:
+      env *= relMul;
+      if (env < 0.0008f) {
+        env = 0.0f;
+        stage = EnvStage::Idle;
+      }
+      break;
+    default:
+      env = 0.0f;
+      break;
+  }
+}
+
+static inline bool instAdvanceVoiceEnvelopesWithRates(FmVoice &v, const FmInstEnvRates &er) {
+  v.fltAmt = er.fltAmt;
+  instAdvanceEnvelope(v.fltStage, v.fltEnv,
+                      er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
+  instAdvanceEnvelope(v.ampStage, v.ampEnv,
+                      er.ampAtkInc, er.ampDecMul, er.ampSusLvl, er.ampRelMul);
+  if (v.ampStage == EnvStage::Idle ||
+      er.ampAmt <= 0.0001f ||
+      (v.ampStage == EnvStage::Sustain && v.ampEnv <= 0.0005f && (!v.gate || er.ampSusLvl <= 0.0005f))) {
+    v.active = false;
+    return false;
+  }
+  return true;
+}
+
+static inline void instUpdateVoiceSvfCoeffsFast(FmVoice &v, const FmInstEnvRates &er) {
+  if ((v.svfSubPhase++ & 3u) == 0u) {
+    float fltMod = er.fltAmt * v.fltEnv;
+    if (fltMod < 0.0f) fltMod = 0.0f;
+    if (fltMod < 0.995f) {
+      float m2 = fltMod * fltMod;
+      v.svfAlpha = 0.028f + m2 * (0.22f + 0.752f * m2);
+      v.svfFbG = 0.20f * (1.0f - 0.5f * fltMod);
+    } else {
+      v.svfAlpha = 1.0f;
+      v.svfFbG = 0.0f;
+    }
+  }
+}
+
+static inline float instApplyVoiceFilterAndAmpWithRates(FmVoice &v, const FmInstEnvRates &er,
+                                                        float rawSample, float voiceGain) {
+  instUpdateVoiceSvfCoeffsFast(v, er);
+  float filtered = rawSample;
+  if (v.svfAlpha < 0.999f) {
+    const float alpha = v.svfAlpha;
+    const float fb = v.svfFbG * (v.fltLp1 - v.fltLp2);
+    const float in = softLimitVoiceSvf(rawSample + fb);
+    v.fltLp1 += alpha * (in - v.fltLp1);
+    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
+    filtered = v.fltLp2;
+  } else {
+    v.fltLp1 = rawSample;
+    v.fltLp2 = rawSample;
+  }
+  return filtered * (er.ampAmt * v.ampEnv) * voiceGain;
+}
+
+static inline void instApplyVoiceStereoFilterAndAmpWithRates(FmVoice &v, const FmInstEnvRates &er,
+                                                             float rawL, float rawR, float voiceGain,
+                                                             float &outL, float &outR) {
+  instUpdateVoiceSvfCoeffsFast(v, er);
+  float filtL = rawL;
+  float filtR = rawR;
+  if (v.svfAlpha < 0.999f) {
+    const float alpha = v.svfAlpha;
+    const float fbG = v.svfFbG;
+
+    const float fbL = fbG * (v.fltLp1 - v.fltLp2);
+    const float inL = softLimitVoiceSvf(rawL + fbL);
+    v.fltLp1 += alpha * (inL - v.fltLp1);
+    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
+    filtL = v.fltLp2;
+
+    if (rawR == rawL) {
+      v.opPrev[0] = v.fltLp1;
+      v.opPrev[1] = v.fltLp2;
+      filtR = filtL;
+    } else {
+      const float fbR = fbG * (v.opPrev[0] - v.opPrev[1]);
+      const float inR = softLimitVoiceSvf(rawR + fbR);
+      v.opPrev[0] += alpha * (inR - v.opPrev[0]);
+      v.opPrev[1] += alpha * (v.opPrev[0] - v.opPrev[1]);
+      filtR = v.opPrev[1];
+    }
+  } else {
+    v.fltLp1 = rawL;
+    v.fltLp2 = rawL;
+    v.opPrev[0] = rawR;
+    v.opPrev[1] = rawR;
+  }
+
+  const float g = (er.ampAmt * v.ampEnv) * voiceGain;
+  outL = filtL * g;
+  outR = filtR * g;
+}
+
+static inline bool instAdvanceVoiceEnvelopes(FmVoice &v) {
+  return instAdvanceVoiceEnvelopesWithRates(v, instCachedEnvRates((int)v.instIdx));
+}
+
+static inline float instApplyVoiceFilterAndAmp(FmVoice &v, float rawSample, float voiceGain) {
+  return instApplyVoiceFilterAndAmpWithRates(v, instCachedEnvRates((int)v.instIdx), rawSample, voiceGain);
+}
+
+static inline void instApplyVoiceStereoFilterAndAmp(FmVoice &v, float rawL, float rawR, float voiceGain,
+                                                    float &outL, float &outR) {
+  instApplyVoiceStereoFilterAndAmpWithRates(v, instCachedEnvRates((int)v.instIdx), rawL, rawR, voiceGain, outL, outR);
+}
+
 uint16_t instEnvAttackMs(uint8_t param);
 uint16_t instEnvDecayReleaseMs(uint8_t param);
-void instAdvanceEnvelope(EnvStage &stage, float &env, float atkInc, float decMul, float susLvl, float relMul);
-bool instAdvanceVoiceEnvelopes(FmVoice &v);
-float instApplyVoiceFilterAndAmp(FmVoice &v, float rawSample, float voiceGain);
-void instApplyVoiceStereoFilterAndAmp(FmVoice &v, float rawL, float rawR, float voiceGain,
-                                      float &outL, float &outR);
 const FmVoice *fmSynthVoiceAt(int voiceIdx);
 bool fmSynthIsNoteActive(int instIdx, uint8_t note);
 
@@ -228,8 +380,9 @@ void fmSynthReleaseDirectVoices(int instIdx);
 void fmSynthSilenceMidiTrack(int midiTrack);
 void fmSynthAllNotesOff();
 
-// Audition helper (triggers a preview note and schedules automatic release)
+// Audition helpers (trigger preview note/chord and schedule automatic release)
 void fmSynthAudition(int instIdx, uint8_t note = 60, uint8_t velocity = 104, uint32_t durationMs = 360);
+void fmSynthAuditionNotes(int instIdx, const uint8_t *notes, int count, uint8_t velocity = 104, uint32_t durationMs = 360);
 void fmSynthService();
 void fmSynthRefreshEnvelopeRates(int instIdx);
 void fmSynthSetExportTailPhase(bool inTail);

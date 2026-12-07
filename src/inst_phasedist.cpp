@@ -204,7 +204,7 @@ struct PdWaveCoeffs {
   float inv1;
 };
 
-static inline PdWaveCoeffs makePdWaveCoeffs(uint8_t wave, float dcw) {
+__attribute__((noinline)) static PdWaveCoeffs makePdWaveCoeffs(uint8_t wave, float dcw) {
   PdWaveCoeffs c{wave, dcw, 0.5f, 1.0f, 1.0f};
   switch (wave) {
     case (uint8_t)PdWave::Saw:
@@ -316,7 +316,8 @@ static inline float pdFastExp2f(float x) {
 }
 
 static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
-                                 int32_t *outL, int32_t *outR, int numFrames) {
+                                 int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
+  const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
   uint32_t step1 = (uint32_t)((float)v.baseStep * rt.pitchBendRatio);
   float tuneSt = pdSynthTuneSemitones(p.op[1].ratioX100);
   float ratio2 = pdFastExp2f(tuneSt * (1.0f / 12.0f)) * rt.pitchBendRatio;
@@ -355,12 +356,18 @@ static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunti
   float voiceGain = PD_VOICE_BASE_GAIN * v.velScale;
 
   PdWaveCoeffs c1a{}, c1b{}, c2a{}, c2b{};
+  const uint8_t l1Wave2 = (l1Wave2Opt > 0) ? (uint8_t)(l1Wave2Opt - 1) : l1Wave1;
+  const uint8_t l2Wave2 = (l2Wave2Opt > 0) ? (uint8_t)(l2Wave2Opt - 1) : l2Wave1;
+  const bool distinctW1B = (l1Wave2Opt > 0) && (l1Wave2 != l1Wave1);
+  const bool distinctW2B = (l2Wave2Opt > 0) && (l2Wave2 != l2Wave1);
+  float prevDcw1 = -1.0f;
+  float prevDcw2 = -1.0f;
 
   int startIdx = (v.startSampleOffset < (uint8_t)numFrames) ? (int)v.startSampleOffset : 0;
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
     // 1. Advance shared General FLT and AMP envelopes
-    if (!instAdvanceVoiceEnvelopes(v)) {
+    if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
       break;
     }
 
@@ -368,19 +375,25 @@ static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunti
     if (i == startIdx || (i & 7) == 0) {
       float fltMod = (v.fltAmt * v.fltEnv) * v.velScale;
       float dcw1 = constrain(l1BaseDcw + l1EnvDepth * fltMod + rt.modWheelBoost * 0.35f, 0.0f, 1.0f);
-      c1a = makePdWaveCoeffs(l1Wave1, dcw1);
-      if (l1Wave2Opt > 0) c1b = makePdWaveCoeffs((uint8_t)(l1Wave2Opt - 1), dcw1);
+      if (fabsf(dcw1 - prevDcw1) > 1e-5f) {
+        prevDcw1 = dcw1;
+        c1a = makePdWaveCoeffs(l1Wave1, dcw1);
+        if (distinctW1B) c1b = makePdWaveCoeffs(l1Wave2, dcw1);
+      }
       if (runLine2) {
         float dcw2 = constrain(l2BaseDcw + l2EnvDepth * fltMod + rt.modWheelBoost * 0.35f, 0.0f, 1.0f);
-        c2a = makePdWaveCoeffs(l2Wave1, dcw2);
-        if (l2Wave2Opt > 0) c2b = makePdWaveCoeffs((uint8_t)(l2Wave2Opt - 1), dcw2);
+        if (fabsf(dcw2 - prevDcw2) > 1e-5f) {
+          prevDcw2 = dcw2;
+          c2a = makePdWaveCoeffs(l2Wave1, dcw2);
+          if (distinctW2B) c2b = makePdWaveCoeffs(l2Wave2, dcw2);
+        }
       }
     }
 
     // 2. Evaluate Line 2 (alternating Wave1 & Wave2 on cycle wrap when Wave2 != Off)
     float w2 = 0.0f;
     if (runLine2) {
-      const PdWaveCoeffs &curC2 = (l2Wave2Opt > 0 && (v.pdCycleParity & 2u)) ? c2b : c2a;
+      const PdWaveCoeffs &curC2 = (distinctW2B && (v.pdCycleParity & 2u)) ? c2b : c2a;
       w2 = evalPdWaveFast(curC2, v.opPhase[1]);
     }
 
@@ -395,7 +408,7 @@ static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunti
       }
     }
 
-    const PdWaveCoeffs &curC1 = (l1Wave2Opt > 0 && (v.pdCycleParity & 1u)) ? c1b : c1a;
+    const PdWaveCoeffs &curC1 = (distinctW1B && (v.pdCycleParity & 1u)) ? c1b : c1a;
     float w1 = evalPdWaveFast(curC1, ph1);
 
     if (modAmt > 0.0f) {
@@ -429,7 +442,7 @@ static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunti
     float rawL = l1Out * pan1L + l2Out * pan2L;
     float rawR = l1Out * pan1R + l2Out * pan2R;
     float outSampleL = 0.0f, outSampleR = 0.0f;
-    instApplyVoiceStereoFilterAndAmp(v, rawL, rawR, voiceGain, outSampleL, outSampleR);
+    instApplyVoiceStereoFilterAndAmpWithRates(v, er, rawL, rawR, voiceGain, outSampleL, outSampleR);
     outL[i] += (int32_t)outSampleL;
     outR[i] += (int32_t)outSampleR;
   }

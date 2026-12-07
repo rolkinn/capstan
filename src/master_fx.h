@@ -97,6 +97,11 @@ void resetMasterEqCol(int col);
 void bypassMasterEqGains();
 void resetMasterFxState();
 void processMasterFx(float &mixL, float &mixR);
+void processMasterFxBlock(float *mixL, float *mixR, int numFrames,
+                          const uint32_t *instAuxPacked = nullptr,
+                          float instChorSend = 0.0f,
+                          float instDlySend = 0.0f,
+                          float instVerbSend = 0.0f);
 
 // Shared rational C1 soft-knee ceiling & 32-sample (0.73 ms) zero-overshoot lookahead linear limiter
 float softKneeClip(float x, float knee, float ceiling);
@@ -147,6 +152,7 @@ void resetInstFxState();
 void resetInstDriveState(int instIdx);
 float processInstDriveSample(int instIdx, uint8_t drivePct, float x);
 float processInstDriveChannelSample(int instIdx, int ch, uint8_t drivePct, float x);
+void processInstDriveBlock(int instIdx, uint8_t drivePct, int32_t *bufL, int32_t *bufR, int numFrames);
 void setInstFxParams(uint8_t chorusPct, uint8_t delayPct, uint8_t delayFbPct, uint8_t reverbPct,
                      uint8_t tapePct = 0, uint8_t compPct = 0);
 bool isInstFxChainEnabled();
@@ -155,6 +161,10 @@ void processInstFxSample(float &xL, float &xR,
                          float *outPureAuxWetL = nullptr,
                          float *outPureAuxWetR = nullptr,
                          float *outAuxDryTrim = nullptr);
+void processInstFxBlock(float *xL, float *xR, int numFrames,
+                        float *outPureAuxWetL = nullptr,
+                        float *outPureAuxWetR = nullptr,
+                        float *outAuxDryTrim = nullptr);
 
 // Per-Audio-Track FX Chain (Drive -> Chorus -> Delay -> Reverb -> Tape -> Comp):
 // - Independent per-track Drive, Tape, and Comp inserts (Stereo on A1..A4, Mono on A5..A8)
@@ -208,6 +218,7 @@ void syncAudioTrackAuxTargets(uint8_t audibleTrackMask);
 void prepareAudioTrackFxBlock(AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask, uint8_t audibleTrackMask,
                               bool instAuxAvailable, AudioInputFxBlockCtx *inCtx = nullptr);
 void processAudioTrackInsertSample(int trackIdx, bool stereo, float &sl, float &sr);
+void processAudioTrackInsertBlock(int trackIdx, bool stereo, float *sl, float *sr, int numFrames);
 void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPackedSample,
                                 float chorInL, float chorInR,
                                 float dlyInL, float dlyInR,

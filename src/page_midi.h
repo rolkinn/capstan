@@ -6,13 +6,21 @@ const PageOps &pageMidiOps();
 void midiSyncCursorFromAudio();
 void midiRememberTrackCursor();
 void midiRestoreLastTrackCursor();
+int midiPreferredTrack();
 
 // MIDI Note Sequence Editor (1.5-Octave Piano Roll + 1/32nd Timeline Grid Overlay)
 bool isMidiNoteEditorOpen();
+bool isMidiNoteEditorToolBarOpen();
 void openMidiNoteEditor(int track);
 void closeMidiNoteEditor();
 void invalidateMidiNoteEditorCache();
 void drawMidiNoteEditorOverlay(bool full);
+void midiNoteEditorToggleToolBar();
+void midiNoteEditorToolBarDir(uint8_t dir);
+void midiNoteEditorToolBarAdjust(int delta);
+void midiNoteEditorPlayDir(int dx, int dy);
+void midiNoteEditorOptDir(uint8_t dir);
+void midiNoteEditorExternalMidi(bool noteOn, uint8_t note, uint8_t vel);
 void midiNoteEditorDir(uint8_t dir, bool shiftHeld);
 void midiNoteEditorEditPress(bool shiftHeld);
 void midiNoteEditorResetPress();

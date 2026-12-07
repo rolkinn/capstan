@@ -141,6 +141,55 @@ FLASHMEM void midiInSysEx(const uint8_t *data, uint16_t len, uint32_t us, MidiSo
   }
 }
 
+FLASHMEM __attribute__((noinline)) static void handleMidiRealtimeTransportSlow(
+    uint8_t b, uint32_t us, MidiSource from) {
+  if (clockSourceAllows(from)) {
+    bool active = sourceKnown && (int32_t)(us - sourceUs) < (int32_t)(FOLLOW_TIMEOUT_MS * 1000);
+    if (!active || from == source || songSettings().clockSource != ClockSource::ExternalAuto) {
+      source = from;
+      sourceUs = us;
+      sourceKnown = true;
+    }
+  }
+  if (transportSourceAllows(from)) {
+    pushClockEvent(b);
+  }
+}
+
+FLASHMEM __attribute__((noinline)) static bool handleMidiSysexByteSlow(
+    uint8_t b, uint32_t us, MidiSource from) {
+  if (b == 0xF0) {
+    runningStatus = 0;
+    dataCount = 0;
+    expectedDataBytes = 0;
+    inSysex = true;
+    sysexBuf[0] = 0xF0;
+    sysexLen = 1;
+    return true;
+  }
+  if (b == 0xF7) {
+    if (sysexLen < sizeof(sysexBuf)) {
+      sysexBuf[sysexLen++] = 0xF7;
+      midiInSysEx(sysexBuf, sysexLen, us, from);
+    }
+    inSysex = false;
+    sysexLen = 0;
+    return true;
+  }
+  if (b < 0x80) {
+    if (sysexLen < sizeof(sysexBuf)) {
+      sysexBuf[sysexLen++] = b;
+    } else {
+      sysexLen = 0xFF; // mark overflow
+    }
+    return true;
+  }
+  // Any other non-realtime status byte (0x80..0xF6) terminates incomplete SysEx
+  inSysex = false;
+  sysexLen = 0;
+  return false;
+}
+
 __attribute__((noinline)) void midiInByte(uint8_t b, uint32_t us, MidiSource from) {
   if (suspended) return;
 
@@ -156,52 +205,14 @@ __attribute__((noinline)) void midiInByte(uint8_t b, uint32_t us, MidiSource fro
       tickUs[tickCount % TICKS] = us;
       tickCount++;
     } else if (b == 0xFA || b == 0xFB || b == 0xFC) {
-      if (clockSourceAllows(from)) {
-        bool active = sourceKnown && (int32_t)(us - sourceUs) < (int32_t)(FOLLOW_TIMEOUT_MS * 1000);
-        if (!active || from == source || songSettings().clockSource != ClockSource::ExternalAuto) {
-          source = from;
-          sourceUs = us;
-          sourceKnown = true;
-        }
-      }
-      if (transportSourceAllows(from)) {
-        pushClockEvent(b);
-      }
+      handleMidiRealtimeTransportSlow(b, us, from);
     }
     return;
   }
 
   // 2. System Exclusive (0xF0..0xF7)
-  if (b == 0xF0) {
-    runningStatus = 0;
-    dataCount = 0;
-    expectedDataBytes = 0;
-    inSysex = true;
-    sysexBuf[0] = 0xF0;
-    sysexLen = 1;
-    return;
-  }
-  if (inSysex) {
-    if (b == 0xF7) {
-      if (sysexLen < sizeof(sysexBuf)) {
-        sysexBuf[sysexLen++] = 0xF7;
-        midiInSysEx(sysexBuf, sysexLen, us, from);
-      }
-      inSysex = false;
-      sysexLen = 0;
-      return;
-    }
-    if (b < 0x80) {
-      if (sysexLen < sizeof(sysexBuf)) {
-        sysexBuf[sysexLen++] = b;
-      } else {
-        sysexLen = 0xFF; // mark overflow
-      }
-      return;
-    }
-    // Any other non-realtime status byte (0x80..0xF6) terminates incomplete SysEx
-    inSysex = false;
-    sysexLen = 0;
+  if (__builtin_expect(b == 0xF0 || inSysex, 0)) {
+    if (handleMidiSysexByteSlow(b, us, from)) return;
   }
 
   // 3. Status bytes (0x80..0xF7)

@@ -102,7 +102,7 @@ FLASHMEM void ndSynthResetAllVoices() {
   memset(ndVoices, 0, sizeof(ndVoices));
 }
 
-FLASHMEM void ndSynthResetVoice(int voiceIdx) {
+void ndSynthResetVoice(int voiceIdx) {
   if (voiceIdx < 0 || voiceIdx >= NUM_FM_VOICES) return;
   memset(&ndVoices[voiceIdx], 0, sizeof(NdVoiceState));
   ndVoices[voiceIdx].lfoPhase = (uint32_t)voiceIdx * 0x1F35A7BDu;
@@ -369,8 +369,7 @@ static inline float ndFastExp2f(float x) {
 }
 
 // Smooth C1 soft-saturation guard for resonant SVF states (linear on [-1.5, +1.5], asymptotic to +/-2.2)
-static inline float softLimitNdState(float x) {
-  if (x >= -1.5f && x <= 1.5f) return x;
+__attribute__((noinline)) static float softLimitNdStateSlow(float x) {
   float ax = fabsf(x);
   constexpr float W = 0.7f;
   float u = ax - 1.5f;
@@ -378,8 +377,11 @@ static inline float softLimitNdState(float x) {
   return (x >= 0.0f) ? y : -y;
 }
 
-static inline float softLimitNdArc(float x) {
-  if (x >= -0.75f && x <= 0.75f) return x;
+static inline float softLimitNdState(float x) {
+  return __builtin_expect(fabsf(x) <= 1.5f, 1) ? x : softLimitNdStateSlow(x);
+}
+
+__attribute__((noinline)) static float softLimitNdArcSlow(float x) {
   float ax = fabsf(x);
   constexpr float W = 0.35f;
   float u = ax - 0.75f;
@@ -387,12 +389,17 @@ static inline float softLimitNdArc(float x) {
   return (x >= 0.0f) ? y : -y;
 }
 
+static inline float softLimitNdArc(float x) {
+  return __builtin_expect(fabsf(x) <= 0.75f, 1) ? x : softLimitNdArcSlow(x);
+}
+
 static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
-                                  int32_t *outL, int32_t *outR, int numFrames) {
+                                  int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   const FmVoice *baseVoice = fmSynthVoiceAt(0);
   int vIdx = baseVoice ? (int)(&v - baseVoice) : 0;
   vIdx = constrain(vIdx, 0, NUM_FM_VOICES - 1);
   NdVoiceState &ns = ndVoices[vIdx];
+  const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
 
   // Section 0: DRONE OSC parameters
   const uint8_t droneWave = constrain((int)p.op[0].wave, 0, NUM_ND_WAVES - 1);
@@ -445,7 +452,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
     // 1. Advance shared General FLT and AMP envelopes
-    if (!instAdvanceVoiceEnvelopes(v)) {
+    if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
       break;
     }
 
@@ -723,7 +730,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
 
     // 6. Sum normalized Drone Osc + Noise Bed + Crackle, apply shared Voice Filter & Amp, and pan L/R
     float rawMix = (droneOut + noiseOut + crackleOut) * normGain;
-    float voiced = instApplyVoiceFilterAndAmp(v, rawMix, voiceGain);
+    float voiced = instApplyVoiceFilterAndAmpWithRates(v, er, rawMix, voiceGain);
     if (bal == 0.0f) {
       int32_t sInt = (int32_t)voiced;
       outL[i] += sInt;

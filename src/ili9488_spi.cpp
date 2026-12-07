@@ -26,18 +26,18 @@ static const uint8_t INIT[] PROGMEM = {
 // MADCTL orientation values for rotations 0..3 (MX=0x40, MY=0x80, MV=0x20, BGR=0x08).
 PROGMEM static const uint8_t MADCTL[4] = {0x48, 0x28, 0x88, 0xE8};
 
-FLASHMEM static inline uint32_t packRgb666(uint16_t c) { // Pack RGB565 into 24-bit RGB666 word (MSB = R[23:16], G[15:8], B[7:0])
+static inline uint32_t packRgb666(uint16_t c) { // Pack RGB565 into 24-bit RGB666 word (MSB = R[23:16], G[15:8], B[7:0])
   return ((uint32_t)(c & 0xF800u) << 8)
        | ((uint32_t)(c & 0x07E0u) << 5)
        | ((uint32_t)(c & 0x001Fu) << 3);
 }
 
-FLASHMEM static inline void waitLpspi4Idle() {
+static inline void waitLpspi4Idle() {
   while ((IMXRT_LPSPI4_S.FSR & 0x1Fu) != 0u) {}
   while (IMXRT_LPSPI4_S.SR & LPSPI_SR_MBF) {}
 }
 
-FLASHMEM static inline uint32_t enter24BitTxOnlyMode() {
+static inline uint32_t enter24BitTxOnlyMode() {
   waitLpspi4Idle();
   const uint32_t origTcr = IMXRT_LPSPI4_S.TCR;
   IMXRT_LPSPI4_S.TCR = (origTcr & ~(LPSPI_TCR_FRAMESZ(0xFFF) | LPSPI_TCR_RXMSK))
@@ -45,7 +45,7 @@ FLASHMEM static inline uint32_t enter24BitTxOnlyMode() {
   return origTcr;
 }
 
-FLASHMEM static inline void exit24BitTxOnlyMode(uint32_t origTcr) {
+static inline void exit24BitTxOnlyMode(uint32_t origTcr) {
   waitLpspi4Idle();
   IMXRT_LPSPI4_S.TCR = origTcr;
   waitLpspi4Idle();
@@ -54,15 +54,15 @@ FLASHMEM static inline void exit24BitTxOnlyMode(uint32_t origTcr) {
   }
 }
 
-FLASHMEM void ILI9488Spi::start() {
+void ILI9488Spi::start() {
   _spi.beginTransaction(SPISettings(_hz, MSBFIRST, SPI_MODE0));
   if (_cs != _dc) digitalWriteFast(_cs, LOW);
 }
-FLASHMEM void ILI9488Spi::stop() {
+void ILI9488Spi::stop() {
   if (_cs != _dc) digitalWriteFast(_cs, HIGH);
   _spi.endTransaction();
 }
-FLASHMEM void ILI9488Spi::cmd(uint8_t c) {
+void ILI9488Spi::cmd(uint8_t c) {
   digitalWriteFast(_dc, LOW);
   _spi.transfer(c);
   digitalWriteFast(_dc, HIGH);
@@ -140,7 +140,7 @@ FLASHMEM void ILI9488Spi::clearPanel(uint16_t color) {
 
 FLASHMEM void ILI9488Spi::invertDisplay(bool on) { sendCmd(on ? 0x21 : 0x20, nullptr, 0); }
 
-FLASHMEM bool ILI9488Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, int16_t &dx, int16_t &dy) const {
+bool ILI9488Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, int16_t &dx, int16_t &dy) const {
   int16_t x0 = max(x, _cx), y0 = max(y, _cy);
   int16_t x1 = min((int)x + w, (int)_cx + _cw), y1 = min((int)y + h, (int)_cy + _ch);
   if (x1 <= x0 || y1 <= y0) return false;
@@ -149,7 +149,7 @@ FLASHMEM bool ILI9488Spi::clip(int16_t &x, int16_t &y, int16_t &w, int16_t &h, i
   return true;
 }
 
-FLASHMEM void ILI9488Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+void ILI9488Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   x0 += _ox; x1 += _ox;
   y0 += _oy; y1 += _oy;
   uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
@@ -159,7 +159,7 @@ FLASHMEM void ILI9488Spi::window(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
   cmd(0x2C);
 }
 
-FLASHMEM void ILI9488Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+void ILI9488Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
   int16_t dx, dy;
   if (!clip(x, y, w, h, dx, dy)) return;
   const uint32_t px24 = packRgb666(color);
@@ -175,7 +175,7 @@ FLASHMEM void ILI9488Spi::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, u
   stop();
 }
 
-FLASHMEM void ILI9488Spi::writeRect(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t *px) {
+void ILI9488Spi::writeRect(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t *px) {
   const int16_t stride = w;
   int16_t dx, dy;
   if (!clip(x, y, w, h, dx, dy)) return;

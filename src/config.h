@@ -165,8 +165,10 @@ constexpr int MIN_THRESH_DB = -80, MAX_THRESH_DB = -6, DEFAULT_THRESH_DB = -60;
 // WAV header offset (sector aligned)
 constexpr uint32_t WAV_DATA_OFFSET = 512;
 
-// MIDI Sequencer capacity
-constexpr uint32_t MAX_MIDI_EVENTS_PER_TRACK = 2048;   // 8 tracks x 2048 x 8 bytes = 128 KB in DMAMEM
+// MIDI Sequencer capacity (shared contiguous pool across all 8 MIDI tracks)
+constexpr uint32_t MAX_MIDI_EVENTS_TOTAL     = 19456;  // 19,456 x 8 bytes = 152 KB in DMAMEM
+constexpr uint32_t MAX_MIDI_EVENTS_PER_TRACK = MAX_MIDI_EVENTS_TOTAL; // Single track can grow up to full free pool
+constexpr uint32_t MIDI_POOL_GROW_STEP       = 256;    // 256-event (2 KB) contiguous growth quantum
 
 // Screen blanking after inactivity (5 minutes)
 constexpr uint32_t SCREEN_BLANK_TIMEOUT_MS = 5UL * 60UL * 1000UL;

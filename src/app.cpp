@@ -9,6 +9,7 @@
 #include "inst_sampler.h"
 #include "inst_sf2.h"
 #include "track_edit.h"
+#include "midi_perf.h"
 #include "midi_usb.h"
 #include <Arduino.h>
 #include <string.h>
@@ -404,6 +405,7 @@ FLASHMEM void setPage(Page p) {
   closeUsbSavePromptModal();
   closeTypePresetModal();
   closeMidiNoteEditor();
+  closeMidiPerfOverlay(false);
   closeSongTuner();
   closeSongInputFx();
   trackEditReset();
@@ -920,7 +922,7 @@ FLASHMEM void appServiceCodecHardware() {
                                (int)MAX_LINE_IN_GAIN_TENTHS);
   const int hwStep = constrain((tenths + 120) / 15, 0, (int)SGTL_MAX_LINE_IN_LEVEL);
   const int remTenths = tenths - (hwStep - (int)SGTL_UNITY_LINE_IN_LEVEL) * 15;
-  const float digTrim = (wantMic || remTenths == 0) ? 1.0f : powf(10.0f, (float)remTenths / 200.0f);
+  const float digTrim = (wantMic || remTenths == 0) ? 1.0f : expf((float)remTenths * 0.0115129255f);
   setLineInDigitalTrim(digTrim);
 
   if (!codecHwEnabled) return;
@@ -1029,6 +1031,7 @@ FLASHMEM void applyMasterFxSettings() {
 }
 
 FLASHMEM void applySongSettings() {
+  midiPerfStopAll();
   songCfg.lineInGainTenths = (int16_t)constrain((int)songCfg.lineInGainTenths,
                                                 (int)MIN_LINE_IN_GAIN_TENTHS,
                                                 (int)MAX_LINE_IN_GAIN_TENTHS);

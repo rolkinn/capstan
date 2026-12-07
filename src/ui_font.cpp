@@ -1301,7 +1301,7 @@ struct GlyphLut {
 };
 PROGMEM static constexpr GlyphLut GLYPH_LUT{};
 
-FLASHMEM const Glyph *glyphFor(char c) {
+const Glyph *glyphFor(char c) {
   uint8_t uc = (uint8_t)c;
   if (uc >= 128) return nullptr;
   int8_t idx = GLYPH_LUT.idx[uc];
@@ -1311,7 +1311,7 @@ FLASHMEM const Glyph *glyphFor(char c) {
   return (idx >= 0) ? &GLYPHS[idx] : nullptr;
 }
 
-FLASHMEM int textWidth(const char *text) {
+int textWidth(const char *text) {
   int w = 0;
   for (const char *p = text; *p; p++)
     if (const Glyph *g = glyphFor(*p))

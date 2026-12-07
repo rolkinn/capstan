@@ -14,6 +14,8 @@
 #include "page_instrument_edit.h"
 #include "page_master.h"
 #include "track_edit.h"
+#include "midi_gen.h"
+#include "midi_perf.h"
 #include "inst_sampler.h"
 #include "inst_sf2.h"
 #include <Arduino.h>
@@ -144,6 +146,8 @@ FLASHMEM static void invalidateUiCache() {
   memset(prevKbBtnKey, 0, sizeof(prevKbBtnKey));
   memset(prevClearTrackRowKey, 0, sizeof(prevClearTrackRowKey));
   invalidateTrackEditOverlayCache();
+  invalidateMidiGenModalCache();
+  invalidateMidiPerfOverlayCache();
   invalidateAllPagesCache();
 }
 
@@ -248,8 +252,12 @@ FLASHMEM static void drawHeaderBar(bool full) {
   auto &t = board.tft();
   Page pg = currentPage();
   const PageOps &ops = pageOpsFor(pg);
-  const char *title = (ops.headerTitle) ? ops.headerTitle() : "AUDIO";
-  const bool teActive = (trackEditIsActive() && (pg == trackEditPage())) ||
+  const bool perfOpenHdr = isMidiPerfOverlayOpen();
+  const bool perfBgLat   = isMidiPerfBackgroundLatchActive();
+  const char *title = perfOpenHdr ? midiPerfHeaderTitle()
+                                  : ((ops.headerTitle) ? ops.headerTitle() : "AUDIO");
+  const bool teActive = perfOpenHdr || perfBgLat ||
+                        (trackEditIsActive() && (pg == trackEditPage())) ||
                         (pg == Page::Midi && isMidiNoteEditorOpen());
   uint64_t tk = hashStr(hashMix(hashInit(), (uint64_t)pg | ((uint64_t)teActive << 8)), title);
   const int hdrH = SY(24);
@@ -1521,6 +1529,8 @@ FLASHMEM void uiRefresh() {
   static bool lastSysMidiMapOpen = false;
   static bool lastTypePresetOpen = false;
   static bool lastMidiBrowserOpen = false;
+  static bool lastMidiGenOpen = false;
+  static bool lastPerfOverlayOpen = false;
   static uint8_t lastSongSubState = 0;
   bool kbOpen = isSaveKeyboardOpen() &&
                 (pg == Page::Main || pg == Page::Instruments || pg == Page::InstrumentEdit ||
@@ -1543,6 +1553,8 @@ FLASHMEM void uiRefresh() {
   bool sysMidiMapOpen = isSysMidiMapModalOpen() && (pg == Page::SystemSettings);
   bool typePresetOpen = isTypePresetModalOpen() && (pg == Page::InstrumentType);
   bool midiBrowserOpen = isMidiClipBrowserOpen() && (pg == Page::Midi || pg == Page::Audio);
+  bool midiGenOpen = isMidiGenModalOpen() && (pg == Page::Midi);
+  bool perfOverlayOpen = isMidiPerfOverlayOpen();
   uint8_t songSubSt = (pg == Page::SongSettings)
                           ? (uint8_t)((isSongTunerOpen() ? 1u : 0u) | (isSongInputFxOpen() ? 2u : 0u))
                           : 0u;
@@ -1559,6 +1571,8 @@ FLASHMEM void uiRefresh() {
                        (usbSavePromptOpen != lastUsbSavePromptOpen) || (sysPlaylistState != lastSysPlaylistState) ||
                        (sysMidiMapOpen != lastSysMidiMapOpen) ||
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
+                       (midiGenOpen != lastMidiGenOpen) ||
+                       (perfOverlayOpen != lastPerfOverlayOpen) ||
                        (songSubSt != lastSongSubState));
 
   if (!pageOrScreenChanged && !modalChanged && !uiImmediate && (now - lastRefreshMs < 33)) return;
@@ -1591,6 +1605,8 @@ FLASHMEM void uiRefresh() {
     lastSysMidiMapOpen = sysMidiMapOpen;
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
+    lastMidiGenOpen = midiGenOpen;
+    lastPerfOverlayOpen = perfOverlayOpen;
     lastSongSubState = songSubSt;
     invalidateUiCache();
     if (sysPlaylistState != 4) {
@@ -1601,7 +1617,7 @@ FLASHMEM void uiRefresh() {
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || sysMidiMapOpen || typePresetOpen ||
-          midiBrowserOpen || (songSubSt != 0);
+          midiBrowserOpen || midiGenOpen || perfOverlayOpen || (songSubSt != 0);
       if (hasModalOrSubview) {
         uiClearRegionStreaming(SY(24), SCREEN_H - SY(24), BG);
       } else {
@@ -1628,6 +1644,8 @@ FLASHMEM void uiRefresh() {
     lastSysMidiMapOpen = sysMidiMapOpen;
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
+    lastMidiGenOpen = midiGenOpen;
+    lastPerfOverlayOpen = perfOverlayOpen;
     lastSongSubState = songSubSt;
     invalidateUiCache();
     if (playlistPlayChanged) {
@@ -1674,6 +1692,8 @@ FLASHMEM void uiRefresh() {
       ops.drawPage(true);
     }
     drawClearTrackModal(pageOrScreenChanged || modalChanged);
+  } else if (midiGenOpen) {
+    drawMidiGenModal(pageOrScreenChanged || modalChanged);
   } else if (midiBrowserOpen) {
     drawMidiClipBrowserModal(pageOrScreenChanged || modalChanged);
   } else if (teModalOpen) {
@@ -1683,8 +1703,17 @@ FLASHMEM void uiRefresh() {
     drawTrackEditOverlay(pageOrScreenChanged || modalChanged);
   } else if (noteEdOpen) {
     drawMidiNoteEditorOverlay(pageOrScreenChanged || modalChanged);
+  } else if (perfOverlayOpen) {
+    drawMidiPerfOverlay(pageOrScreenChanged || modalChanged);
   } else if (ops.drawPage) {
     ops.drawPage(pageOrScreenChanged || modalChanged);
+  }
+
+  // Guarantee at least 10 ms of foreground loop() time (key scanning, MIDI service, SD streaming)
+  // after slow or ISR-preempted redraws so back-to-back 33 ms frames never starve input or thrash I-cache.
+  uint32_t endMs = millis();
+  if ((uint32_t)(endMs - lastRefreshMs) > 23u) {
+    lastRefreshMs = endMs - 23u;
   }
 }
 
@@ -1707,7 +1736,7 @@ FLASHMEM void Surface::drawCircle(int cx, int cy, int r, uint16_t c) {
   }
 }
 
-FLASHMEM void Surface::drawBox(uint16_t fill, uint16_t border) {
+void Surface::drawBox(uint16_t fill, uint16_t border) {
   if (border != BG && border != fill) {
     fillRect(0, 0, w, PX, border);
     fillRect(0, h - PX, w, PX, border);
@@ -1719,7 +1748,7 @@ FLASHMEM void Surface::drawBox(uint16_t fill, uint16_t border) {
   }
 }
 
-FLASHMEM void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor) {
+void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor) {
   if (bgColor >= 0) {
     int tw = textWidth(text);
     fillRect(x - 1, y - 1, tw + 2, FONT_H + 2, (uint16_t)bgColor);
@@ -1768,15 +1797,15 @@ FLASHMEM void Surface::drawText(int x, int y, const char *text, uint16_t ink, in
   }
 }
 
-FLASHMEM void Surface::drawPill(int x, int y, int pw, int ph, const char *label,
-                                uint16_t fg, uint16_t bg, uint16_t border) {
+void Surface::drawPill(int x, int y, int pw, int ph, const char *label,
+                       uint16_t fg, uint16_t bg, uint16_t border) {
   fillRect(x, y, pw, ph, border);
   fillRect(x + 1, y + 1, pw - 2, ph - 2, bg);
   int tw = textWidth(label);
   drawText(x + max(1, (pw - tw) / 2), y + TY(ph), label, fg);
 }
 
-FLASHMEM void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
+void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
   int x0 = max(0, x), y0 = max(0, y);
   int x1 = min(w, x + rw), y1 = min(h, y + rh);
   for (int py = y0; py < y1; py++) {
@@ -1785,7 +1814,7 @@ FLASHMEM void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
   }
 }
 
-FLASHMEM void Surface::blit(int screenX, int screenY) {
+void Surface::blit(int screenX, int screenY) {
   board.tft().writeRect(screenX, screenY, w, h, px);
 }
 

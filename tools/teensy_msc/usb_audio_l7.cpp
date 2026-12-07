@@ -191,7 +191,7 @@ static inline void sample_usb_sof_from_isr(void)
 	}
 }
 
-FLASHMEM __attribute__((noinline)) static void poll_usb_sof_idle(void)
+__attribute__((noinline)) static void poll_usb_sof_idle(void)
 {
 	if (!usb_configuration) {
 		NVIC_DISABLE_IRQ(IRQ_USB1);

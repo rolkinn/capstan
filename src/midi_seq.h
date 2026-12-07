@@ -66,6 +66,10 @@ void midiSeqClearTrackMode(int t, MidiClearMode mode);
 // status: 0x80..0xEF (includes channel 0..15 in low nibble), fromSource: 0 = TRS Serial, 1 = USB MIDI
 void midiSeqInputEvent(uint8_t status, uint8_t d1, uint8_t d2, uint8_t fromSource = 0);
 
+// Inject a live performance note from loop() (targetMidiTrack 0..7, or targetInstIdx 0..7 when targetMidiTrack < 0)
+void midiSeqInjectLocalNote(int targetMidiTrack, int targetInstIdx, bool noteOn, uint8_t note, uint8_t velocity);
+void midiSeqSilenceTarget(int targetMidiTrack, int targetInstIdx);
+
 // Called from loop() every pass to advance MIDI playback, handle punch-in/out & replace,
 // and flush newly arrived MIDI input events into the armed MIDI tracks.
 int midiSeqFocusedTrack();
@@ -93,21 +97,31 @@ void midiSeqRebuildAllOverviews(float bpm, uint32_t displayMaxFrames);
 bool midiSeqSave(FsFile &f);
 bool midiSeqLoad(FsFile &f, float bpm, uint32_t displayMaxFrames);
 
-// Access events for inspection/UI
+// Access events and remaining shared pool capacity
 const MidiEvent *midiSeqEvents(int t, uint32_t &count);
+uint32_t midiSeqRemainingPoolEvents();
 
 // Region editing (Copy/Cut/Paste/Duplicate/Delete/Quantize via SD temp file /Capstan/_CLIPMID.TMP)
+constexpr const char *MIDI_CLIP_FILE_PATH = "/Capstan/_CLIPMID.TMP";
+constexpr const char *MIDI_GEN_UNDO_FILE_PATH = "/Capstan/_GENUNDO.TMP";
 bool midiSeqCopyRegionToClip(int srcTrack, uint32_t startFrame, uint32_t endFrame, float bpm);
 bool midiSeqPasteClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t regionFrames, float bpm);
+bool midiSeqClearRegionNotesLive(int track, uint32_t startTick, uint32_t endTick, float bpm);
+bool midiSeqRestoreClipLive(int dstTrack, uint32_t destStartFrame, uint32_t regionFrames, float bpm);
+bool midiSeqSaveTrackUndoSnapshot(int track);
+bool midiSeqRestoreTrackUndoSnapshot(int track, float bpm);
 bool midiSeqDeleteRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm,
                          MidiClearMode mode = MidiClearMode::All);
 bool midiSeqCropRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
 bool midiSeqTrimRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
 bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm);
 
-// Note-level sequence editing (Piano Roll MIDI Note Editor)
+// Note-level sequence editing (Piano Roll MIDI Note Editor & Batch Generators)
 bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,
                        uint32_t &outStartTick, uint32_t &outEndTick, uint8_t &outVelocity);
+bool midiSeqInsertNoteFast(int track, uint8_t note, uint32_t startTick, uint32_t endTick,
+                           uint8_t velocity, uint32_t maxAllowedTick, bool *outPoolFull = nullptr);
+void midiSeqFinalizeBatchEdit(int track, float bpm);
 bool midiSeqInsertNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, uint8_t velocity, float bpm);
 bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float bpm);
 bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, float bpm);
