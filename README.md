@@ -4,7 +4,7 @@
 
 ### Get the latest release here: https://github.com/rolkinn/capstan/releases
 
-**Video tutorial:** https://www.youtube.com/watch?v=xBZS2HxJms4
+**Video tutorial:** video series coming soon
 
 ## 1. Installing Pre-Built Firmware
 
@@ -75,12 +75,15 @@ Notes:
 | on `Transport bar` record button<br>- `SHIFT+EDIT` | Toggle `Punch In` |
 | on `Transport bar` zoom button (`1b`/`4B`/`16B`/`32B`/`FUL`)<br>- `EDIT+LEFT/RIGHT/UP/DOWN`<br>- `OPT+EDIT` | - Step between timeline zoom levels<br>- Reset zoom level to `16B` (`16 bars`) |
 | on `Transport bar` `<<` and `>>`<br>- `EDIT`<br>- `OPT`<br>- `SHIFT+EDIT` | - Move 1ms (hold to scrub faster)<br>Move `1/32nd` grid<br>- Seeks to punch/loop start/end times |
+| on `Audio`, `MIDI`, and `Instrument` pages<br>- (1) `Double-Tap SHIFT` | Open chord input tool. When chord input tool is open, `Double-Tap SHIFT` toggles between PLAY and SETUP modes. `Shift+OPT` to exit|
 | on `Audio` & `MIDI` pages track waveform<br>- (1) `SHIFT + OPT`<br>- then (2) `OPT`<br>- then (3) `SHIT + OPT` | - (1) Enters highlight region start adjust (`EDIT+direction` to adjust time)<br>- (2) toggles between being able to set start and end highlight region window<br>- (3) present track edit options  |
 | on `MIDI` track waveform<br>- `Double-Tap EDIT` | Opens **Piano Roll Note Editor**. from here,<br>- `UP/DOWN/LEFT/RIGHT` to navigate grid (hold `SHIFT` to move in larger increments)<br>- `EDIT` to begin note placement, then `LEFT/RIGHT` to adjust note length, `UP/DOWN` to change note, `SHIFT+UP/DOWN` adjusts note velocity (`EDIT` again confirms placement, `OPT` cancels note edit)<br>- place cursor on an existing note, then `EDIT` to begin editing that note, `OPT+EDIT` to clear that note<br>- `SHIFT+EDIT` on existing notes to toggle multi-note selection (`EDIT+UP/DOWN/LEFT/RIGHT` moves selected notes, `OPT` clears selection, `OPT+EDIT` deletes selected notes)<br>- `SHIFT + OPT` to exit piano roll  |
 | on `Audio` & `MIDI` pages track waveform<br>- `Double-Tap OPT` | Toggle zoom levels of timeline |
+| on `Audio` page VOL/BAL columns | Cycle through per-track fx controls |
 | on 'Sampler' instrument<br>- `SHIFT+EDIT` | Load/record sample to highlighted key
 | on `Master` page<br>- `Double-Tap OPT` | - On track rows: toggle track strips between **Audio (`A1`–`A8`) & MIDI Tracks (`M1`–`M8`)**<br>- On bottom Master FX row: toggle between **FX (`CHOR`/`DLAY`/`D.FB`/`RVRB`/`TAPE`/`COMP`)** and **3-Band EQ (`LOW`/`L.FR`/`MID`/`M.FR`/`HIGH`/`H.FR`)** |
 | on `Master` page<br>- `EDIT+LEFT/RIGHT` when on `(M)ute` or `(S)olo` | Toggle `M`/`S` of all track left/right |
+| on `Master` page<br>- `Double-Tap OPT` when on FX row | Toggles between FX and Master EQ controls |
 
 ## 4. SD Card Directory Structure (`/Capstan`)
 
