@@ -49,6 +49,7 @@ Notes:
   2. **Phase Distortion synth**
   3. **Noise Texture Drone synth**
   4. **Sampler**: 48 sample keys (`C3`–`B6`) per sampler instance, with live audio-input sample recording.
+  5. **Soundfont sf2** player
 
 ### Master Mixing, Effects, MIDI Mapping, & USB Connectivity
 - **Master Page Track Control**: 8-track Audio (`VOL`, `BAL`/`PAN`, `M`, `S`) and MIDI (`IN`, `OUT`, `M`, `S`) console strips.
