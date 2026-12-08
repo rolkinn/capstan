@@ -1474,9 +1474,19 @@ FLASHMEM void pollKeys() {
       appSeekTape(0);
       if (transport.mode == TransportMode::Stopped) {
         midiPerfStopAll();
+      } else {
+        midiPerfOnTransportRewind();
       }
       uiForceRedraw();
     } else if (!isMidiPerfSetupMode() && (now & BTN_PLAY) && !(now & BTN_SHIFT)) {
+      if (pressed & BTN_OPT) {
+        playUsedAsModifier = true;
+        optUsedAsModifier = true;
+        lastOptTapMs = 0;
+        midiPerfPlayResetVoiceLead();
+        prevKeys = now;
+        return;
+      }
       if (pressed & DIR_MASK) {
         playUsedAsModifier = true;
       }

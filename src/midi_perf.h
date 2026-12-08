@@ -35,6 +35,8 @@ void midiPerfService();
 // Input handlers called from input.cpp when isMidiPerfOverlayOpen() == true
 void midiPerfHandleKeys(uint8_t pressed, uint8_t released, uint8_t now, uint32_t ms);
 void midiPerfPlayLiveAdjust(int dx, int dy);
+void midiPerfPlayResetVoiceLead();
+void midiPerfOnTransportRewind();
 void midiPerfToggleSetupMode();
 void midiPerfSetupDir(uint8_t dir);
 void midiPerfSetupAdjust(int dx, int dy, int delta);

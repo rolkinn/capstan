@@ -92,7 +92,7 @@ static bool     perfLatch   = false;
 
 static int setupRow = 0;
 static int setupCol = 0;
-static int voiceCenterX10 = 0;
+static VoiceLeadState perfVLeadState = {};
 static bool strumAltFlip  = false;
 static uint32_t perfRng   = 0x6D2B79F5u;
 
@@ -122,31 +122,19 @@ static uint8_t  compassChordCount   = 0;
 static int8_t   activeCompassHarmonySlot = -1;
 static bool     activeCompassHarmonyBorr = false;
 
-// Repeat-trigger tracking for V.LEAD (re-pressing the same chord+combo reverts to original octave)
-static int8_t   curGestureCompassSlot = -1;
-static bool     curGestureCompassBorr = false;
-static uint8_t  curGestureCompassPeak = 0;
-static int8_t   lastDoneCompassSlot   = -1;
-static bool     lastDoneCompassBorr   = false;
-static uint8_t  lastDoneCompassTrig   = 0;
-static int8_t   lastSixChordPad       = -1;
-static bool     lastSixChordShift     = false;
+// Last triggered 6-CHORD pad state for live re-voicing while held/latched
+static int8_t   lastSixChordPad   = -1;
+static bool     lastSixChordShift = false;
 
 FLASHMEM static inline bool isPerfAutoVLead() {
   return perfInvMode == PERF_INV_VLEAD;
 }
 
 FLASHMEM static void resetVoiceLeadRepeatState(bool clearCenter) {
-  curGestureCompassSlot = -1;
-  curGestureCompassBorr = false;
-  curGestureCompassPeak = 0;
-  lastDoneCompassSlot   = -1;
-  lastDoneCompassBorr   = false;
-  lastDoneCompassTrig   = 0;
-  lastSixChordPad       = -1;
-  lastSixChordShift     = false;
+  lastSixChordPad   = -1;
+  lastSixChordShift = false;
   if (clearCenter) {
-    voiceCenterX10 = 0;
+    musicResetVoiceLead(perfVLeadState);
   }
 }
 
@@ -156,6 +144,7 @@ static int8_t lastActivePadIdx = -1;
 static bool   lastShiftHeldInPlay = false;
 static bool   optHeldBeforeShift = false;
 static uint8_t playConsumedDirMask = 0;
+static bool    playConsumedOpt     = false;
 
 // Strum queue
 struct StrumEntry {
@@ -723,12 +712,11 @@ FLASHMEM static void refreshActivePerfChordIfAny() {
 
     int slot = (activeCompassHarmonySlot >= 0) ? (int)activeCompassHarmonySlot : (int)compassSelectedSlot;
     bool borr = activeCompassHarmonyBorr;
-    int dummyCenter = voiceCenterX10;
-    int &centerRef = hasChord ? voiceCenterX10 : dummyCenter;
+    VoiceLeadState *vlPtr = hasChord ? &perfVLeadState : nullptr;
 
     BuiltChord bc;
     musicBuildDegreeChord(COMPASS_DIR_DEGREE[slot & 7], perfOctave, musicRoot(), musicScale(),
-                          perfFlavor, borr, false, hasChord && isPerfAutoVLead(), centerRef, bc, perfInvMode);
+                          perfFlavor, borr, false, hasChord && isPerfAutoVLead(), vlPtr, bc, perfInvMode);
 
     if (isPerfArticArp(perfArtic)) {
       if (hasBass) compassBassNote = (int8_t)bc.bassNote;
@@ -762,7 +750,7 @@ FLASHMEM static void refreshActivePerfChordIfAny() {
     resolveSixChordPad(p, lastSixChordShift, deg, borr);
     BuiltChord bc;
     musicBuildDegreeChord(deg, perfOctave, musicRoot(), musicScale(),
-                          perfFlavor, borr, false, isPerfAutoVLead(), voiceCenterX10, bc, perfInvMode);
+                          perfFlavor, borr, false, isPerfAutoVLead(), &perfVLeadState, bc, perfInvMode);
     revoiceActiveGroup(bc.notes, bc.count);
   }
 }
@@ -827,6 +815,8 @@ FLASHMEM void midiPerfStopAll() {
   activeCompassHarmonyBorr = false;
   optHeldBeforeShift = false;
   playConsumedDirMask = 0;
+  playConsumedOpt = false;
+  resetVoiceLeadRepeatState(true);
   for (int i = 0; i < PAD_COUNT; i++) padHeldNote[i] = -1;
   perfReleaseAllSounding();
 }
@@ -849,6 +839,7 @@ FLASHMEM void openMidiPerfOverlay(Page fromPage) {
   lastShiftHeldInPlay = false;
   optHeldBeforeShift = false;
   playConsumedDirMask = 0;
+  playConsumedOpt = false;
   for (int i = 0; i < PAD_COUNT; i++) padHeldNote[i] = -1;
 
   lastSeenTransportMode = transport.mode;
@@ -887,6 +878,8 @@ FLASHMEM void midiPerfService() {
   if (lastSeenTransportMode != TransportMode::Stopped && tm == TransportMode::Stopped) {
     if (!perfOpen && groupLatched) {
       midiPerfStopAll();
+    } else if (!groupLatched && !groupPhysicallyHeld) {
+      musicResetVoiceLead(perfVLeadState);
     }
   }
   lastSeenTransportMode = tm;
@@ -1149,21 +1142,16 @@ FLASHMEM static void handleCompassPlayInput(uint8_t now, uint32_t ms) {
   }
 
   const bool shiftBorrowed = (now & BTN_SHIFT) != 0;
-  const bool optTrig  = (now & BTN_OPT) != 0;
+  const bool optTrig  = !playConsumedOpt && ((now & BTN_OPT) != 0);
   const bool editTrig = (now & BTN_EDIT) != 0;
   const uint8_t trigMask = (optTrig ? 1u : 0u) | (editTrig ? 2u : 0u);
 
   if (trigMask == 0) {
     if (prevCompassTrigMask != 0) {
-      lastDoneCompassSlot = curGestureCompassSlot;
-      lastDoneCompassBorr = curGestureCompassBorr;
-      lastDoneCompassTrig = curGestureCompassPeak;
-      curGestureCompassPeak = 0;
       releaseUnlatchedGroup();
       prevCompassTrigMask = 0;
       uiForceRedraw();
     } else if (slotChanged || shiftBorrowed != prevCompassBorrowed) {
-      if (slotChanged) lastDoneCompassSlot = -1;
       uiForceRedraw();
     }
     prevCompassBorrowed = shiftBorrowed;
@@ -1217,21 +1205,6 @@ FLASHMEM static void handleCompassPlayInput(uint8_t now, uint32_t ms) {
     return;
   }
 
-  if (prevCompassTrigMask == 0 || slotChanged) {
-    curGestureCompassPeak = trigMask;
-    curGestureCompassSlot = compassSelectedSlot;
-    curGestureCompassBorr = shiftBorrowed;
-  } else if (dirRetrigger || harmonyMismatchOnPress) {
-    lastDoneCompassSlot = curGestureCompassSlot;
-    lastDoneCompassBorr = curGestureCompassBorr;
-    lastDoneCompassTrig = curGestureCompassPeak ? curGestureCompassPeak : trigMask;
-    curGestureCompassPeak = trigMask;
-    curGestureCompassSlot = compassSelectedSlot;
-    curGestureCompassBorr = shiftBorrowed;
-  } else {
-    curGestureCompassPeak |= trigMask;
-  }
-
   // Release only the notes owned by the released key (when Latch is OFF)
   if (!perfLatch) {
     if (optReleased) {
@@ -1264,21 +1237,14 @@ FLASHMEM static void handleCompassPlayInput(uint8_t now, uint32_t ms) {
       }
     }
 
-    const bool autoVL = isPerfAutoVLead();
-    const bool sameChordRepeat = autoVL && trigEditNow && !slotChanged &&
-                                 (compassSelectedSlot == lastDoneCompassSlot) &&
-                                 (shiftBorrowed == lastDoneCompassBorr) &&
-                                 ((lastDoneCompassTrig & 2u) != 0) &&
-                                 (prevCompassTrigMask == 0 || dirRetrigger);
-    const bool useVLead = autoVL && trigEditNow && !sameChordRepeat;
-    int dummyCenter = voiceCenterX10;
-    int &centerRef = trigEditNow ? voiceCenterX10 : dummyCenter;
+    const bool useVLead = isPerfAutoVLead() && trigEditNow;
+    VoiceLeadState *vlPtr = trigEditNow ? &perfVLeadState : nullptr;
 
     int deg = COMPASS_DIR_DEGREE[compassSelectedSlot & 7];
     BuiltChord bc;
     musicBuildDegreeChord(deg, perfOctave, musicRoot(), musicScale(),
                           perfFlavor, shiftBorrowed, false,
-                          useVLead, centerRef, bc, perfInvMode);
+                          useVLead, vlPtr, bc, perfInvMode);
 
     int bassVal = (int)bc.bassNote;
     if (!trigEditNow && compassChordCount > 0 && sameHarmonyAsActive) {
@@ -1344,19 +1310,17 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     // 1-finger chord pads: pressing any pad triggers its full chord
     for (int p = 0; p < PAD_COUNT; p++) {
       if (shiftReservesOpt && p == 4) continue; // SHIFT then OPT is reserved for Exit
+      if (p == 4 && (playModHeld || playConsumedOpt)) continue; // PLAY+OPT resets V.LEAD anchor
       if (playModHeld && p < 4) continue;       // PLAY+Dir adjusts live inversion/voicing
       if (p < 4 && (playConsumedDirMask & PAD_BITS[p])) continue;
       if (pressed & PAD_BITS[p]) {
         int deg = 0;
         bool borr = false;
         resolveSixChordPad(p, shiftHeld, deg, borr);
-        const bool autoVL = isPerfAutoVLead();
-        bool samePadRepeat = autoVL && (lastSixChordPad == p) && (lastSixChordShift == shiftHeld);
-        bool useVLead = autoVL && !samePadRepeat;
         BuiltChord bc;
         musicBuildDegreeChord(deg, perfOctave, musicRoot(), musicScale(),
                               perfFlavor, borr, false,
-                              useVLead, voiceCenterX10, bc, perfInvMode);
+                              isPerfAutoVLead(), &perfVLeadState, bc, perfInvMode);
         lastSixChordPad = (int8_t)p;
         lastSixChordShift = shiftHeld;
         lastActivePadIdx = (int8_t)p;
@@ -1369,6 +1333,7 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     uint8_t activePadMask = 0;
     for (int p = 0; p < PAD_COUNT; p++) {
       if (shiftReservesOpt && p == 4) continue;
+      if (p == 4 && (playModHeld || playConsumedOpt) && lastActivePadIdx != p) continue;
       if (playModHeld && p < 4 && lastActivePadIdx != p) continue;
       if (p < 4 && (playConsumedDirMask & PAD_BITS[p]) && lastActivePadIdx != p) continue;
       if (now & PAD_BITS[p]) activePadMask |= PAD_BITS[p];
@@ -1387,6 +1352,7 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     bool changed = false;
     for (int p = 0; p < PAD_COUNT; p++) {
       if (shiftReservesOpt && p == 4) continue;
+      if (p == 4 && (playModHeld || playConsumedOpt)) continue;
       if (playModHeld && p < 4) continue;
       if ((pressed & PAD_BITS[p]) || (released & PAD_BITS[p])) changed = true;
     }
@@ -1396,6 +1362,7 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     int hCnt = 0;
     for (int p = 0; p < PAD_COUNT; p++) {
       if (shiftReservesOpt && p == 4) continue;
+      if (p == 4 && (playModHeld || playConsumedOpt) && lastActivePadIdx != p) continue;
       if (playModHeld && p < 4 && lastActivePadIdx != p) continue;
       if (now & PAD_BITS[p]) {
         uint8_t n = resolveSixNoteOrSmpPad(p, shiftHeld, nullptr, 0);
@@ -1428,6 +1395,7 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
       }
     }
     if (shiftReservesOpt && p == 4) continue;
+    if (p == 4 && (playModHeld || playConsumedOpt)) continue;
     if (playModHeld && p < 4) continue;
     if (pressed & PAD_BITS[p]) {
       if (perfLatch && !groupPhysicallyHeld) {
@@ -1504,7 +1472,7 @@ FLASHMEM void midiPerfSetupAdjust(int dx, int dy, int delta) {
       perfTarget = (uint8_t)(((int)perfTarget + delta + totalTargets) % totalTargets);
     } else if (setupCol == 2) {
       perfOctave = (int8_t)constrain((int)perfOctave + delta, 1, 6);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     } else if (setupCol == 3) {
       perfVel = (uint8_t)constrain((int)perfVel + step, 10, 127);
@@ -1512,19 +1480,19 @@ FLASHMEM void midiPerfSetupAdjust(int dx, int dy, int delta) {
   } else if (setupRow == 1) {
     if (setupCol == 0) {
       musicStepRoot(delta);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     } else if (setupCol == 1) {
       musicStepScale(delta);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     } else if (setupCol == 2) {
       perfFlavor = (uint8_t)(((int)perfFlavor + delta + CHORD_FLAVOR_COUNT) % CHORD_FLAVOR_COUNT);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     } else if (setupCol == 3) {
       perfInvMode = (uint8_t)(((int)perfInvMode + delta + PERF_INV_COUNT) % PERF_INV_COUNT);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     }
   } else if (setupRow == 2) {
@@ -1582,16 +1550,16 @@ FLASHMEM void midiPerfSetupReset() {
       perfTarget = defaultPerfTargetForPage(currentPage());
     } else if (setupCol == 2) {
       perfOctave = 4;
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       refreshActivePerfChordIfAny();
     } else if (setupCol == 3) {
       perfVel = 100;
     }
   } else if (setupRow == 1) {
-    if (setupCol == 0) { musicSetRoot(0); voiceCenterX10 = 0; refreshActivePerfChordIfAny(); }
-    else if (setupCol == 1) { musicSetScale(SCALE_MAJOR); voiceCenterX10 = 0; refreshActivePerfChordIfAny(); }
-    else if (setupCol == 2) { perfFlavor = CHORD_FLAVOR_TRIAD; voiceCenterX10 = 0; refreshActivePerfChordIfAny(); }
-    else if (setupCol == 3) { perfInvMode = PERF_INV_ROOT; voiceCenterX10 = 0; refreshActivePerfChordIfAny(); }
+    if (setupCol == 0) { musicSetRoot(0); musicResetVoiceLead(perfVLeadState); refreshActivePerfChordIfAny(); }
+    else if (setupCol == 1) { musicSetScale(SCALE_MAJOR); musicResetVoiceLead(perfVLeadState); refreshActivePerfChordIfAny(); }
+    else if (setupCol == 2) { perfFlavor = CHORD_FLAVOR_TRIAD; musicResetVoiceLead(perfVLeadState); refreshActivePerfChordIfAny(); }
+    else if (setupCol == 3) { perfInvMode = PERF_INV_ROOT; musicResetVoiceLead(perfVLeadState); refreshActivePerfChordIfAny(); }
   } else if (setupRow == 2) {
     if (setupCol == 0) {
       clearArpPendingState();
@@ -1631,7 +1599,7 @@ FLASHMEM void midiPerfPlayLiveAdjust(int dx, int dy) {
     }
     if (nextInv != perfInvMode) {
       perfInvMode = nextInv;
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       changed = true;
     }
   }
@@ -1640,14 +1608,14 @@ FLASHMEM void midiPerfPlayLiveAdjust(int dx, int dy) {
     if (perfMode == PERF_MODE_COMPASS || perfMode == PERF_MODE_6PAD_CHORD) {
       int step = (dy > 0) ? 1 : -1;
       perfFlavor = (uint8_t)(((int)perfFlavor + step + CHORD_FLAVOR_COUNT) % CHORD_FLAVOR_COUNT);
-      voiceCenterX10 = 0;
+      musicResetVoiceLead(perfVLeadState);
       changed = true;
     } else {
       int8_t nextOct = (int8_t)constrain((int)perfOctave + dy, 1, 6);
       if (nextOct != perfOctave) {
         int octDiff = (int)nextOct - (int)perfOctave;
         perfOctave = nextOct;
-        voiceCenterX10 = 0;
+        musicResetVoiceLead(perfVLeadState);
         if (perfMode == PERF_MODE_6PAD_NOTE && (groupPhysicallyHeld || groupLatched) && activeGroupCount > 0) {
           for (int p = 0; p < PAD_COUNT; p++) {
             if (padHeldNote[p] >= 0) {
@@ -1674,12 +1642,34 @@ FLASHMEM void midiPerfPlayLiveAdjust(int dx, int dy) {
   }
 }
 
+FLASHMEM void midiPerfPlayResetVoiceLead() {
+  if (!perfOpen || perfSetupMode) return;
+  playConsumedOpt = true;
+  if (perfMode == PERF_MODE_COMPASS || perfMode == PERF_MODE_6PAD_CHORD) {
+    perfInvMode = PERF_INV_VLEAD;
+    musicResetVoiceLead(perfVLeadState);
+    refreshActivePerfChordIfAny();
+    invalidateMidiPerfOverlayCache();
+    uiShowToast("V.LEAD HOME", 900);
+    uiForceRedraw();
+  }
+}
+
+FLASHMEM void midiPerfOnTransportRewind() {
+  if (!groupPhysicallyHeld && !groupLatched) {
+    musicResetVoiceLead(perfVLeadState);
+  }
+}
+
 FLASHMEM void midiPerfHandleKeys(uint8_t pressed, uint8_t released, uint8_t now, uint32_t ms) {
   (void)pressed;
   (void)released;
   if (!perfOpen || perfSetupMode) return;
   constexpr uint8_t DIR_MASK = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
   playConsumedDirMask &= (now & DIR_MASK);
+  if (!(now & BTN_OPT)) {
+    playConsumedOpt = false;
+  }
   if (now & BTN_PLAY) {
     playConsumedDirMask |= (now & DIR_MASK);
   }
@@ -1856,10 +1846,9 @@ FLASHMEM static void drawCompassRow(int rowIdx, int y, bool shiftHeld, bool full
     }
 
     int deg = COMPASS_DIR_DEGREE[slot];
-    int dummyCenter = 600;
     BuiltChord bc;
     musicBuildDegreeChord(deg, perfOctave, musicRoot(), musicScale(),
-                          perfFlavor, shiftHeld, false, false, dummyCenter, bc);
+                          perfFlavor, shiftHeld, false, false, nullptr, bc);
 
     const bool sel = (compassSelectedSlot == slot);
     const bool hot = gated && (activeCompassHarmonySlot == slot) && (activeCompassHarmonyBorr == shiftHeld);
@@ -1885,10 +1874,9 @@ FLASHMEM static void formatSixPadCell(int padIdx, bool shiftHeld,
     int deg = 0;
     bool borr = false;
     resolveSixChordPad(padIdx, shiftHeld, deg, borr);
-    int dummy = 600;
     BuiltChord bc;
     musicBuildDegreeChord(deg, perfOctave, musicRoot(), musicScale(),
-                          perfFlavor, borr, false, false, dummy, bc);
+                          perfFlavor, borr, false, false, nullptr, bc);
     snprintf(outRom, romSz, "%s", bc.roman);
     snprintf(outVal, valSz, "%s", bc.label);
     return;

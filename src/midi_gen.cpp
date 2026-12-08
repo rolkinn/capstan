@@ -169,7 +169,7 @@ FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick
   else if (progStyle == 3) tmplIdx = 6;
   else tmplIdx = rng.range(0, 7);
 
-  int voiceCenterX10 = 0;
+  VoiceLeadState vlState = {};
   int curDeg = PROG_TEMPLATES[tmplIdx][0];
   int arpIdx = 0;
 
@@ -199,7 +199,7 @@ FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick
     BuiltChord bc;
     musicBuildDegreeChord(curDeg, genOctave, root, scl, progFlavor, borr,
                           (progStyle == 1 && rng.range(0, 99) < 40),
-                          useVLead, voiceCenterX10, bc, progInvMode);
+                          useVLead, &vlState, bc, progInvMode);
 
     if (progRhythm == 0) {
       // Sustained pad with 96% gate (+ optional bass root)

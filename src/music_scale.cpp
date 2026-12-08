@@ -581,25 +581,86 @@ FLASHMEM static int computeCentroidX10(const uint8_t *notes, int count) {
   return sum / count;
 }
 
-FLASHMEM static void voiceLeadToCenter(uint8_t *notes, int &count, int &ioCenterX10, bool allowInversions) {
+FLASHMEM static inline bool isPerfectFifthMod12(int posDiff) {
+  return posDiff == 7 || posDiff == 19 || posDiff == 31;
+}
+
+FLASHMEM static inline bool isOctaveMod12(int posDiff) {
+  return posDiff == 12 || posDiff == 24 || posDiff == 36;
+}
+
+FLASHMEM static int countParallelFifthsOctaves(const uint8_t *prevNotes, int prevCnt, uint8_t prevRootPc,
+                                               const uint8_t *candNotes, int candCnt, uint8_t candRootPc) {
+  int pen = 0;
+  const int n = min(prevCnt, candCnt);
+  for (int i = 0; i < n; i++) {
+    const int di = (int)candNotes[i] - (int)prevNotes[i];
+    if (di == 0) continue;
+    for (int j = i + 1; j < n; j++) {
+      const int dj = (int)candNotes[j] - (int)prevNotes[j];
+      if (dj == 0 || ((di > 0) != (dj > 0))) continue;
+      const int ivP = (int)prevNotes[j] - (int)prevNotes[i];
+      const int ivC = (int)candNotes[j] - (int)candNotes[i];
+      if ((isPerfectFifthMod12(ivP) && isPerfectFifthMod12(ivC)) ||
+          (isOctaveMod12(ivP) && isOctaveMod12(ivC))) {
+        pen++;
+      }
+    }
+  }
+  if (prevRootPc != candRootPc && n > 0) {
+    if ((prevNotes[0] % 12) == prevRootPc && (candNotes[0] % 12) == candRootPc &&
+        candNotes[0] != prevNotes[0]) {
+      pen++;
+    }
+  }
+  return pen;
+}
+
+FLASHMEM static void voiceLeadGroup(uint8_t *notes, int &count, uint8_t chordRootMidi, uint8_t rootPc,
+                                    VoiceLeadState &st, bool allowInversions,
+                                    bool spreadOpenTriad, int targetBiasX10) {
   if (count <= 1) return;
-  int targetX10 = (ioCenterX10 > 0) ? ioCenterX10 : computeCentroidX10(notes, count);
+
+  uint8_t base[MUSIC_MAX_CHORD_NOTES];
+  int baseCnt = count;
+  memcpy(base, notes, (size_t)count);
+  if (spreadOpenTriad && count == 3) {
+    // Recover close triad [R, 3, 5] from open [R, 5, 3+12] so every inversion stays open-voiced
+    base[2] = (uint8_t)max(0, (int)notes[2] - 12);
+    sortAndDedupNotes(base, baseCnt);
+  }
+
+  if (st.homeCenterX10 <= 0 || st.prevCount == 0) {
+    int cX10 = computeCentroidX10(notes, count);
+    st.homeCenterX10 = (int16_t)max(120, cX10 - targetBiasX10);
+    st.homeRootMidi = (uint8_t)constrain((int)chordRootMidi - (targetBiasX10 / 10), 12, 108);
+    st.prevRootPc = rootPc;
+    st.prevCount = (uint8_t)min(count, MUSIC_MAX_CHORD_NOTES);
+    for (int i = 0; i < (int)st.prevCount; i++) {
+      st.prevNotes[i] = (uint8_t)constrain((int)notes[i] - (targetBiasX10 / 10), 12, 108);
+    }
+    return;
+  }
+
+  const int prevCnt = (int)st.prevCount;
+  const int prevCx10 = computeCentroidX10(st.prevNotes, prevCnt);
+  const int effHomeCx10 = (int)st.homeCenterX10 + targetBiasX10;
+  const int effPrevCx10 = prevCx10 + targetBiasX10;
 
   uint8_t bestNotes[MUSIC_MAX_CHORD_NOTES];
   int bestCnt = count;
   memcpy(bestNotes, notes, (size_t)count);
-  int bestDist = abs(computeCentroidX10(notes, count) - targetX10);
-  const int maxInv = allowInversions ? count : 1;
+  int bestCost = 0x3FFFFFFF;
+  const int maxInv = allowInversions ? baseCnt : 1;
 
-  // Test octave shifts (-1..+1) x inversions (0..maxInv-1) to find smoothest voice-leading
-  for (int oct = -1; oct <= 1; oct++) {
+  for (int oct = -2; oct <= 2; oct++) {
     for (int inv = 0; inv < maxInv; inv++) {
       uint8_t cand[MUSIC_MAX_CHORD_NOTES];
-      int cCnt = count;
+      int cCnt = baseCnt;
       bool valid = true;
-      for (int i = 0; i < count; i++) {
-        int shifted = (int)notes[i] + oct * 12 + ((i < inv) ? 12 : 0);
-        if (shifted < 24 || shifted > 108) {
+      for (int i = 0; i < baseCnt; i++) {
+        int shifted = (int)base[i] + oct * 12 + ((i < inv) ? 12 : 0);
+        if (shifted < 0 || shifted > 127) {
           valid = false;
           break;
         }
@@ -607,10 +668,37 @@ FLASHMEM static void voiceLeadToCenter(uint8_t *notes, int &count, int &ioCenter
       }
       if (!valid) continue;
       sortAndDedupNotes(cand, cCnt);
-      int cX10 = computeCentroidX10(cand, cCnt);
-      int dist = abs(cX10 - targetX10);
-      if (dist < bestDist) {
-        bestDist = dist;
+      if (spreadOpenTriad && cCnt == 3) {
+        int liftedMid = (int)cand[1] + 12;
+        if (liftedMid > 108) continue;
+        uint8_t top2 = cand[2];
+        cand[1] = top2;
+        cand[2] = (uint8_t)liftedMid;
+      }
+      if (cCnt <= 0 || cand[0] < 12 || cand[cCnt - 1] > 108) continue;
+
+      const int cX10 = computeCentroidX10(cand, cCnt);
+      int motionX10 = 0;
+      if (cCnt == prevCnt && targetBiasX10 == 0) {
+        int sumDiff = 0;
+        for (int i = 0; i < cCnt; i++) {
+          sumDiff += abs((int)cand[i] - (int)st.prevNotes[i]);
+        }
+        motionX10 = (sumDiff * 10) / cCnt;
+      } else {
+        motionX10 = abs(cX10 - effPrevCx10);
+      }
+
+      const int homeDistX10 = abs(cX10 - effHomeCx10);
+      int parPenX10 = 0;
+      if (allowInversions && targetBiasX10 == 0) {
+        parPenX10 = countParallelFifthsOctaves(st.prevNotes, prevCnt, st.prevRootPc,
+                                               cand, cCnt, rootPc) * 12;
+      }
+
+      const int cost = motionX10 + (homeDistX10 * 35) / 100 + parPenX10;
+      if (cost < bestCost) {
+        bestCost = cost;
         bestCnt = cCnt;
         memcpy(bestNotes, cand, (size_t)cCnt);
       }
@@ -619,7 +707,80 @@ FLASHMEM static void voiceLeadToCenter(uint8_t *notes, int &count, int &ioCenter
 
   count = bestCnt;
   memcpy(notes, bestNotes, (size_t)bestCnt);
-  ioCenterX10 = computeCentroidX10(notes, count);
+  if (targetBiasX10 == 0) {
+    st.prevRootPc = rootPc;
+    st.prevCount = (uint8_t)min(bestCnt, MUSIC_MAX_CHORD_NOTES);
+    memcpy(st.prevNotes, bestNotes, (size_t)st.prevCount);
+  }
+}
+
+FLASHMEM static void voiceLeadDegreeChord(uint8_t *notes, int &count, uint8_t chordRootMidi,
+                                          uint8_t rootPc, uint8_t effFlavor, int degSlot,
+                                          VoiceLeadState &st) {
+  if (count <= 1) return;
+  const int biasX10 = (degSlot >= 7) ? 120 : 0;
+  const bool allowInv = (effFlavor != CHORD_FLAVOR_POWER && effFlavor != CHORD_FLAVOR_PWR_OCT);
+  const bool isSpreadOpen = (effFlavor == CHORD_FLAVOR_OPEN && count == 3);
+
+  if (!isSpreadOpen && allowInv && count >= 4 && ((int)notes[count - 1] - (int)notes[0]) > 12) {
+    // Extended multi-octave chord (9TH / TRUE 9 / 11TH): keep root anchored below while
+    // voice-leading the close 4-note upper structure [3, 5, 7, 9] without cluster folding
+    const int lowCnt = (count >= 6) ? 2 : 1;
+    uint8_t upper[MUSIC_MAX_CHORD_NOTES];
+    int upperCnt = count - lowCnt;
+    for (int i = 0; i < upperCnt; i++) {
+      upper[i] = notes[lowCnt + i];
+    }
+
+    if (st.homeCenterX10 <= 0 || st.prevCount == 0) {
+      int uCx10 = computeCentroidX10(upper, upperCnt);
+      st.homeCenterX10 = (int16_t)max(120, uCx10 - biasX10);
+      st.homeRootMidi = (uint8_t)constrain((int)notes[0] - (biasX10 / 10), 12, 108);
+      st.prevRootPc = rootPc;
+      st.prevCount = (uint8_t)min(upperCnt, MUSIC_MAX_CHORD_NOTES);
+      for (int i = 0; i < (int)st.prevCount; i++) {
+        st.prevNotes[i] = (uint8_t)constrain((int)upper[i] - (biasX10 / 10), 12, 108);
+      }
+      return;
+    }
+
+    voiceLeadGroup(upper, upperCnt, chordRootMidi, rootPc, st, true, false, biasX10);
+
+    const int rootAnchor = ((st.homeRootMidi >= 12) ? (int)st.homeRootMidi : (int)notes[0]) + (biasX10 / 10);
+    const int thirdSemi = (lowCnt >= 2) ? ((int)notes[1] - (int)notes[0]) : 0;
+    const int maxLowTop = (int)upper[0] - ((lowCnt >= 2) ? 2 : 3);
+    int bestRoot = (int)notes[0];
+    int bestRootDist = 0x3FFFFFFF;
+    for (int rOct = -2; rOct <= 1; rOct++) {
+      int candR = (int)notes[0] + rOct * 12;
+      if (candR < 12 || (candR + thirdSemi) > maxLowTop) continue;
+      int d = abs(candR - rootAnchor);
+      if (d < bestRootDist) {
+        bestRootDist = d;
+        bestRoot = candR;
+      }
+    }
+    if (bestRootDist == 0x3FFFFFFF) {
+      bestRoot = (int)notes[0];
+      while ((bestRoot + thirdSemi) > maxLowTop && (bestRoot - 12) >= 12) {
+        bestRoot -= 12;
+      }
+    }
+
+    int outCnt = 0;
+    notes[outCnt++] = (uint8_t)constrain(bestRoot, 12, 108);
+    if (lowCnt >= 2 && outCnt < MUSIC_MAX_CHORD_NOTES) {
+      notes[outCnt++] = (uint8_t)constrain(bestRoot + thirdSemi, 12, 108);
+    }
+    for (int i = 0; i < upperCnt && outCnt < MUSIC_MAX_CHORD_NOTES; i++) {
+      notes[outCnt++] = upper[i];
+    }
+    sortAndDedupNotes(notes, outCnt);
+    count = outCnt;
+    return;
+  }
+
+  voiceLeadGroup(notes, count, chordRootMidi, rootPc, st, allowInv, isSpreadOpen, biasX10);
 }
 
 FLASHMEM static int buildDiatonicVoicedNotes(int deg, int oct, uint8_t root, uint8_t hScale,
@@ -768,7 +929,7 @@ FLASHMEM static int buildChromaticRootNotes(uint8_t baseNote, uint8_t flavor, bo
 
 FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root, uint8_t scaleId,
                                     uint8_t flavor, bool borrowed, bool addUpperExt,
-                                    bool voiceLead, int &ioVoiceCenterX10, BuiltChord &out,
+                                    bool voiceLead, VoiceLeadState *ioVLead, BuiltChord &out,
                                     uint8_t perfInv) {
   memset(&out, 0, sizeof(out));
   int degSlot = constrain(degree0To7, 0, 7);
@@ -868,12 +1029,20 @@ FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root
   const char *spelledRoot = spellPitchForDegree(out.rootPc, degLetterOffset, tonicLetter, keyFifths);
   formatChordLabelWithRoot(spelledRoot, out.rootPc, tmp, cnt, out.label, sizeof(out.label));
 
-  if (voiceLead && cnt > 1) {
-    const bool allowInv = (effFlavor != CHORD_FLAVOR_POWER && effFlavor != CHORD_FLAVOR_PWR_OCT);
-    voiceLeadToCenter(tmp, cnt, ioVoiceCenterX10, allowInv);
+  if (voiceLead && ioVLead && cnt > 1) {
+    voiceLeadDegreeChord(tmp, cnt, chordRootMidi, out.rootPc, effFlavor, degSlot, *ioVLead);
   } else {
     applyPerfInversionToNotes(tmp, cnt, perfInv);
-    ioVoiceCenterX10 = computeCentroidX10(tmp, cnt);
+    if (ioVLead && cnt > 0) {
+      const int biasX10 = (degSlot >= 7) ? 120 : 0;
+      ioVLead->homeCenterX10 = (int16_t)max(120, computeCentroidX10(tmp, cnt) - biasX10);
+      ioVLead->homeRootMidi = (uint8_t)constrain((int)chordRootMidi - (biasX10 / 10), 12, 108);
+      ioVLead->prevRootPc = out.rootPc;
+      ioVLead->prevCount = (uint8_t)min(cnt, MUSIC_MAX_CHORD_NOTES);
+      for (int i = 0; i < (int)ioVLead->prevCount; i++) {
+        ioVLead->prevNotes[i] = (uint8_t)constrain((int)tmp[i] - (biasX10 / 10), 12, 108);
+      }
+    }
   }
 
   int bass = (int)chordRootMidi - 12;

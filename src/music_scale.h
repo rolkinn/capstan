@@ -81,6 +81,21 @@ struct BuiltChord {
   char    label[14];   // Formatted chord name (e.g. "Cm7", "EbMaj7#5", "Fsus#4", "G7b9")
 };
 
+struct VoiceLeadState {
+  int16_t homeCenterX10;                   // <= 0 when uninitialized / reset
+  uint8_t homeRootMidi;                    // Anchor root MIDI note for extended (>1 oct) voicings
+  uint8_t prevRootPc;                      // 0..11 pitch class of previous chord root
+  uint8_t prevCount;                       // Number of notes in prevNotes
+  uint8_t prevNotes[MUSIC_MAX_CHORD_NOTES];
+};
+
+inline void musicResetVoiceLead(VoiceLeadState &st) {
+  st.homeCenterX10 = 0;
+  st.homeRootMidi = 0;
+  st.prevRootPc = 0;
+  st.prevCount = 0;
+}
+
 // Song-persisted Root + Scale accessors (defaults: C Major)
 uint8_t musicRoot();
 void musicSetRoot(int root, bool markDirty = true);
@@ -110,7 +125,7 @@ void musicRomanForScaleNote(uint8_t midiNote, uint8_t root, uint8_t scaleId, cha
 // Build live performance chord for degree 0..7 (diatonic or borrowed) with optional extension, inversion & voice-leading
 void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root, uint8_t scaleId,
                            uint8_t flavor, bool borrowed, bool addUpperExt,
-                           bool voiceLead, int &ioVoiceCenterX10, BuiltChord &out,
+                           bool voiceLead, VoiceLeadState *ioVLead, BuiltChord &out,
                            uint8_t perfInv = PERF_INV_ROOT);
 
 // Build Piano Roll chord stamp from an anchor root MIDI note, stamp shape, inversion, and optional EXT / BASS
