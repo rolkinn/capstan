@@ -1,16 +1,18 @@
 # Capstan: audio & MIDI tape recorder firmware for M8
 
-**Capstan** is a linear tape-style **4-stereo + 4-mono track audio recorder**, **8-track MIDI sequencer**, and **multi-engine synthesizer & sampler** firmware for the **M8 Model:01** and **M8 Model:02**.
+**Capstan** is a linear tape-style 4-stereo + 4-mono track audio recorder, 8-track MIDI sequencer, and multi-engine synthesizer & sampler firmware for the M8 Model:01 and M8 Model:02.
 
 ### Get the latest release here: https://github.com/rolkinn/capstan/releases
 
-**Video tutorial:** video series coming soon
+### On-device help: Press `UP`+`DOWN`+`LEFT`+`RIGHT` anywhere to show context specific help page and controls
+
+### Video tutorial: video series coming soon
 
 ## 1. Installing Firmware
 
 Release builds provide two firmware images:
-- **`M8_Capstan_vX.Y_Model01.hex`** — for **M8 Model:01**
-- **`M8_Capstan_vX.Y_Model02.hex`** — for **M8 Model:02**
+- `M8_Capstan_vX.Y_Model01.hex` — for M8 Model:01
+- `M8_Capstan_vX.Y_Model02.hex` — for M8 Model:02
 
 To flash onto your M8:
 1. Install **TyUploader** if not already installed: https://github.com/Koromix/tytools/releases
@@ -26,39 +28,51 @@ Notes:
 ## 2. Main Features
 
 ### 8-Track Audio linear tape recorder
-- **4 Stereo (`A1`–`A4`) + 4 Mono (`A5`–`A8`) Audio Tracks**: Up to **666 seconds** (11 minutes, 6 seconds) per track of uncompressed 44.1 kHz 16-bit audio streamed directly to and from the SD card.
-- **Record, Overdub, per-track & Master Resampling**
-- **Track Editing**
-- **Variable Tape Speed & Reverse Playback**
-- **Punch-In/Out recording & Looping**
+- 4 Stereo (`A1`–`A4`) + 4 Mono (`A5`–`A8`) Audio Tracks: Up to **666 seconds** (11 minutes, 6 seconds) per track of uncompressed 44.1 kHz 16-bit audio streamed directly to and from the SD card.
+- Record, Overdub, per-track & Master Resampling
+- Track Editing
+- Variable Tape Speed & Reverse Playback
+- Punch-In/Out recording & Looping
 
 ### 8-Track MIDI player and linear recorder
-- **8 MIDI Tracks (`M1`–`M8`)**: `480 PPQN` `Note On/Off`, `Velocity`, `Control Change (CC)`, and `Pitch Bend`.
-- **MIDI Routing**
-- **Piano Roll Editor**
-- **On-device chord input**: music theory helpers for scale degrees, chord progressions, voicings, inversions, and parallel key borrowed chords
-- **Track Editing & Standard `.mid` MIDI File support**
+- 8 MIDI Tracks (`M1`–`M8`): `480 PPQN` `Note On/Off`, `Velocity`, `Control Change (CC)`, and `Pitch Bend`.
+- MIDI Routing
+- Piano Roll Editor
+- On-device chord input: music theory helpers for scale degrees, chord progressions, voicings, inversions, and parallel key borrowed chords
+- Track Editing & Standard `.mid` MIDI File support
 
 ### 8-Slot Multi-Engine Synthesizer & Sampler
-- **32-voice** shared global polyphony (up to 8 voices per instrument) with per-instrument controls and FX.
+- 32-voice shared global polyphony (up to 8 voices per instrument) with per-instrument controls and FX.
 - Current instruments include:
-  - **2-op FM synth**
-  - **Phase Distortion synth**
-  - **Noise Texture Drone synth**
-  - **Sampler**: 48 sample keys (`C3`–`B6`) per sampler instance, with live audio-input sample recording.
-  - **Soundfont sf2** player
+  - 2-op FM synth
+  - Phase Distortion synth
+  - Noise Texture Drone synth
+  - Sampler: 48 sample keys (`C3`–`B6`) per sampler instance, with live audio-input sample recording.
+  - Soundfont sf2 player
 
 ### Master Mixing, Effects, MIDI Mapping, & USB Connectivity
-- **Master Page Track Control**
-- **Master Page FX & EQ chain**: `Chorus -> Delay -> Reverb -> Tape Saturator -> Compressor -> 3-Band Parametric EQ` (`LOW` `20–250 Hz`, `MID` `250 Hz–4.0 kHz`, `HIGH` `4.0–20.0 kHz`, `-24.0..+12.0 dB`).
-- **Transport control, track mixer, navigation, & per-instrument MIDI CC Mapping** with learn assignment.
-- **Composite USB Device**: **USB Audio**, **USB MIDI**, **USB Serial**, and **USB Mass Storage Drive** mode.
+- Master Page Track Control
+- Master Page FX & EQ chain: `Chorus -> Delay -> Reverb -> Tape Saturator -> Compressor -> 3-Band Parametric EQ` (`LOW` `20–250 Hz`, `MID` `250 Hz–4.0 kHz`, `HIGH` `4.0–20.0 kHz`, `-24.0..+12.0 dB`).
+- Transport control, track mixer, navigation, & per-instrument MIDI CC Mapping with learn assignment.
+- Composite USB Device: USB Audio, USB MIDI, USB Serial, and USB Mass Storage Drive mode.
   - 2-channel stereo output: Master L/R
   - 2-channel stereo input
 
 ## 3. Navigation & Core Controls
 
-### Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
+Global controls:
+- SHIFT+U/D/L/R - navigate through pages
+- EDIT+U/D/L/R - change value
+- tap EDIT - when on a toggle button toggles on/off
+- OPT+EDIT - resets value to default or off
+- PLAY - start/stop playback
+- SHIFT+PLAY - reset playhead back to zero
+- OPT+U/D - navigate and snap playhead by beat
+- OPT+L/R - navigate playhead by milliseconds
+- (SHIFT+)OPT - cancel action, exit page
+- SHIFT+L - cancel action, exit page
+
+### Press `UP`+`DOWN`+`LEFT`+`RIGHT` anywhere to show context specific help page and controls
 
 ## 4. SD Card Directory Structure
 
@@ -95,9 +109,9 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
 ## 5. Building from Source
 
 ### Prerequisites
-- **Python 3.9+**
-- **Arduino CLI** (`arduino-cli` in `PATH`, `ARDUINO_CLI` environment variable, or installed via Arduino IDE 2.x)
-- **Teensyduino 1.62.0** board package (`teensy:avr`) installed in Arduino CLI
+- Python 3.9+
+- Arduino CLI (`arduino-cli` in `PATH`, `ARDUINO_CLI` environment variable, or installed via Arduino IDE 2.x)
+- Teensyduino 1.62.0 board package (`teensy:avr`) installed in Arduino CLI
 
 ### Build Commands
 The [`build_all.py`](build_all.py) script automatically applies the composite USB Teensy core patch from [`tools/teensy_msc/patch.py`](tools/teensy_msc/patch.py), compiles both hardware targets, and runs the automated verification suite ([`tools/recorder_sim/verify_firmware.py`](tools/recorder_sim/verify_firmware.py)):
