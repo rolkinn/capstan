@@ -9,10 +9,10 @@
 ## 1. Installing Firmware
 
 Release builds provide two firmware images:
-- **`M8_Capstan_vX_Model01.hex`** — for **M8 Model:01**
-- **`M8_Capstan_vX_Model02.hex`** — for **M8 Model:02**
+- **`M8_Capstan_vX.Y_Model01.hex`** — for **M8 Model:01**
+- **`M8_Capstan_vX.Y_Model02.hex`** — for **M8 Model:02**
 
-To flash onto your hardware:
+To flash onto your M8:
 1. Install **TyUploader** if not already installed: https://github.com/Koromix/tytools/releases
 2. Connect your M8 to your computer over USB.
 3. Open **TyUploader**, and ensure your device is selected in the dropdown.
@@ -60,7 +60,7 @@ Notes:
 
 ### Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
 
-## 4. SD Card Directory Structure (`/Capstan`)
+## 4. SD Card Directory Structure
 
 Capstan stores all system settings, songs, playlists, and presets inside `/Capstan`:
 
@@ -74,7 +74,7 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
 ├── SAMPLES/
 │   └── *.wav                         # User WAV samples & audio clips
 ├── SOUNDFONTS/
-│   └── *.sf2                         # SoundFont 2.x instrument banks
+│   └── *.sf2                         # SoundFont .sf2 files
 └── SONGS/
     └── <SONG_NAME>/
         ├── SONG.DAT                  # Tempo, Punch/Loop window, Master FX, 8-track mixer settings
@@ -100,7 +100,7 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
 - **Teensyduino 1.62.0** board package (`teensy:avr`) installed in Arduino CLI
 
 ### Build Commands
-The unified [`build_all.py`](build_all.py) script automatically applies the composite USB (`Serial + MIDI + 2-ch Stereo UAC2 Audio + Mass Storage`) Teensy core patch from [`tools/teensy_msc/patch.py`](tools/teensy_msc/patch.py), compiles both hardware targets, and runs the automated verification suite ([`tools/recorder_sim/verify_firmware.py`](tools/recorder_sim/verify_firmware.py)):
+The [`build_all.py`](build_all.py) script automatically applies the composite USB Teensy core patch from [`tools/teensy_msc/patch.py`](tools/teensy_msc/patch.py), compiles both hardware targets, and runs the automated verification suite ([`tools/recorder_sim/verify_firmware.py`](tools/recorder_sim/verify_firmware.py)):
 
 ```bash
 # Build and verify both Model:01 and Model:02 (.hex files written to build/)
