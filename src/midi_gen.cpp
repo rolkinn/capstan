@@ -69,6 +69,7 @@ static bool        hasUndoSnapshot = false;
 
 static bool     savedLoopOn = false;
 static bool     savedPunchOn = false;
+static bool     savedInfoPunchOpen = false;
 static uint32_t savedPunchIn = 0;
 static uint32_t savedPunchOut = 0;
 static bool     auditionLoopApplied = false;
@@ -144,7 +145,7 @@ FLASHMEM static void restoreSavedLoopState() {
   ps.punchInFrame = savedPunchIn;
   ps.punchOutFrame = savedPunchOut;
   storageSyncLoopState();
-  clampInfoCellSelection();
+  setInfoPunchWindowVisible(savedInfoPunchOpen);
   auditionLoopApplied = false;
 }
 
@@ -695,6 +696,7 @@ FLASHMEM void openMidiGenModal(MidiGenKind kind, int track, uint32_t startFrame,
   const SongSettings &ps = songSettings();
   savedLoopOn = ps.loopEnabled;
   savedPunchOn = ps.punchEnabled;
+  savedInfoPunchOpen = isInfoPunchWindowVisible();
   savedPunchIn = ps.punchInFrame;
   savedPunchOut = ps.punchOutFrame;
   auditionLoopApplied = false;

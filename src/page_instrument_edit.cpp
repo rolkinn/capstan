@@ -922,10 +922,10 @@ FLASHMEM void drawInstSaveToModal(bool full) {
     }
   }
 
-  // 2. Option Pill Rows: [ SONG ] and [ PRESET ]
+  // 2. Option Pill Rows: [ SONG PRESET ] and [ GLOBAL PRESET ]
   static const char *const SAVE_TO_LABELS[2] = {
-    "SONG",
-    "PRESET"
+    "SONG PRESET",
+    "GLOBAL PRESET"
   };
   for (int i = 0; i < 2; i++) {
     const bool sel = (cur == i);

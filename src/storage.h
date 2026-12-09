@@ -101,8 +101,10 @@ enum class MasterExportResult : uint8_t {
 };
 
 bool storageCopyAudioRegionToClip(int srcTrack, uint32_t startFrame, uint32_t endFrame);
-bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t frameCount);
+bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t frameCount, bool reverse = false);
 bool storageLoadWavFileToTrack(int dstTrack, uint32_t destStartFrame, const char *fullPath);
+bool storageReverseAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
+bool storageExportAudioClipWav(int srcTrack, uint32_t startFrame, uint32_t endFrame);
 bool storageDeleteAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
 bool storageCropAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
 bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);

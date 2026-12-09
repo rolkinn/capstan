@@ -147,13 +147,14 @@ enum MainRowAction : int {
 
 constexpr int MAIN_LIST_VISIBLE_ROWS = 7;
 
-// Instruments page inline row actions ("COPY", "PASTE", "NEW", "CLR")
+// Instruments page inline row actions ("EDIT", "COPY", "PASTE", "NEW", "CLR")
 enum InstRowAction : int {
-  INST_ROW_ACT_COPY  = 0,
-  INST_ROW_ACT_PASTE = 1,
-  INST_ROW_ACT_NEW   = 2,
-  INST_ROW_ACT_CLR   = 3,
-  INST_ROW_ACT_COUNT = 4
+  INST_ROW_ACT_EDIT  = 0,
+  INST_ROW_ACT_COPY  = 1,
+  INST_ROW_ACT_PASTE = 2,
+  INST_ROW_ACT_NEW   = 3,
+  INST_ROW_ACT_CLR   = 4,
+  INST_ROW_ACT_COUNT = 5
 };
 
 constexpr int INST_LIST_VISIBLE_ROWS = 8;
@@ -270,6 +271,11 @@ void cycleAudioParamMode();
 void noteAudioParamCursorCol(int cell);
 bool isHeaderRowSelected();
 bool isPunchOrLoopWindowActive();
+bool isInfoPunchWindowVisible();
+void setInfoPunchWindowVisible(bool visible);
+void syncInfoPunchWindowFromSettings();
+void onInfoPunchOrLoopToggled(bool enabledNow);
+void toggleInfoPunchWindow();
 bool isPunchBarBeatMode();
 void togglePunchBarBeatMode();
 int activeInfoCellCount();

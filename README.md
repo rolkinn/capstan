@@ -63,6 +63,7 @@ Notes:
 
 | Keys | Action |
 |---|---|
+| `UP + DOWN + LEFT + RIGHT` | Open context-specific on-device Help Guide (`UP/DOWN` scrolls, `LEFT/RIGHT` switches help pages, `OPT` or `UP+DOWN+LEFT+RIGHT` exits) |
 | `SHIFT + UP/DOWN/LEFT/RIGHT` | Navigate between pages in the spatial map.<br>**NOTE:** When on `Audio` & `MIDI` pages, cursor first navigates to top timeline or bottom transport bars before moving to other pages above/below |
 | in File browser, overlays, confirmations<br>- `OPT` | Cancel/exit |
 | `PLAY` | Start / Stop transport at current playhead position |
@@ -72,12 +73,14 @@ Notes:
 | `OPT + EDIT` | Reset parameter to default |
 | `OPT + LEFT/RIGHT`<br>`OPT + UP/DOWN` | Scrub timeline from any page or cell:<br>- `OPT + LEFT/RIGHT`: Move `±1 ms` (hold to scrub faster; finer scrub speed at `1 BEAT` zoom)<br>- `OPT + UP/DOWN`: Step `±1 beat` (`±1/32nd` at `1 BEAT` zoom) |
 | on top timeline bar<br>- `EDIT+UP/DOWN/LEFT/RIGHT`<br>- `SHIFT+EDIT` | - Coarse/fine adjust selected time or beat.bar.8th.16th.32nd granularity<br>- Toggles seek to punch/loop start and end times |
-| on `Transport bar` `Play`/`Stop` button<br>- `EDIT`<br>- `EDIT+LEFT/RIGHT`<br>- `EDIT+UP/DOWN`<br>- `OPT+EDIT` while playing<br>- `OPT+EDIT` when note playing | - Plays/stops<br>- Decrease/increase playback speed (will go negative for reverse playback)<br>- Immediately change to `-1x` or `1x` playback<br>- Sets playback to `1x`<br>- Return to zero |
-| on `Transport bar` record button<br>- `SHIFT+EDIT` | Toggle `Punch In` |
+| on `Transport bar` `Play`/`Stop` button<br>- `EDIT`<br>- `EDIT+LEFT/RIGHT`<br>- `EDIT+UP/DOWN`<br>- `OPT+EDIT` | - Plays/stops<br>- Decrease/increase playback speed (will go negative for reverse playback)<br>- Immediately change to `-1x` or `1x` playback<br>- Sets playback speed to `1x` |
+| on `Transport bar` record button or track arm record box<br>- `SHIFT+EDIT` | Toggle `Punch In` |
+| on `Transport bar` loop button<br>- `EDIT`<br>- `OPT+EDIT` | - Toggle `Loop` on/off<br>- Reset `Loop` to off |
+| on bottom `BPM / MET / CIN` info row<br>- `EDIT` (tap 4+ times on `BPM`)<br>- `Double-Tap OPT`<br>- `OPT` (when `IN / OUT` shown) | - Tap Tempo: calculates and updates BPM across a rolling 4-tap window<br>- Toggle row between `BPM / MET / CIN` and `IN / OUT` punch/loop window controls (even when punch and loop are off)<br>- Toggle `IN / OUT` display between time (`MM:SS.mmm`) and bars/beats (`BBB.B.E.S.T`) |
 | on `Transport bar` zoom button (`1b`/`4B`/`16B`/`32B`/`FUL`)<br>- `EDIT+LEFT/RIGHT/UP/DOWN`<br>- `OPT+EDIT` | - Step between timeline zoom levels<br>- Reset zoom level to `16B` (`16 bars`) |
 | on `Transport bar` `<<` and `>>`<br>- `EDIT`<br>- `OPT`<br>- `SHIFT+EDIT` | - Move 1ms (hold to scrub faster)<br>Move `1/32nd` grid<br>- Seeks to punch/loop start/end times |
 | on `Audio`, `MIDI`, and `Instrument` pages<br>- (1) `Double-Tap SHIFT` | Open chord input tool. When chord input tool is open, `Double-Tap SHIFT` toggles between PLAY and SETUP modes. `Shift+OPT` to exit|
-| on `Audio` & `MIDI` pages track waveform<br>- (1) `SHIFT + OPT`<br>- then (2) `OPT`<br>- then (3) `SHIT + OPT` | - (1) Enters highlight region start adjust (`EDIT+direction` to adjust time)<br>- (2) toggles between being able to set start and end highlight region window<br>- (3) present track edit options  |
+| on `Audio` & `MIDI` pages track waveform<br>- (1) `SHIFT + OPT`<br>- then (2) `OPT`<br>- `SHIFT + EDIT`<br>- then (3) `SHIFT + OPT` | - (1) Enters highlight region start adjust (`EDIT+direction` to adjust time)<br>- (2) toggles between being able to set start and end highlight region window<br>- Sets highlight region start and end to match punch/loop window<br>- (3) present track edit options |
 | on `MIDI` track waveform<br>- `Double-Tap EDIT` | Opens **Piano Roll Note Editor**. from here,<br>- `UP/DOWN/LEFT/RIGHT` to navigate grid (hold `SHIFT` to move in larger increments)<br>- `EDIT` to begin note placement, then `LEFT/RIGHT` to adjust note length, `UP/DOWN` to change note, `SHIFT+UP/DOWN` adjusts note velocity (`EDIT` again confirms placement, `OPT` cancels note edit)<br>- place cursor on an existing note, then `EDIT` to begin editing that note, `OPT+EDIT` to clear that note<br>- `SHIFT+EDIT` on existing notes to toggle multi-note selection (`EDIT+UP/DOWN/LEFT/RIGHT` moves selected notes, `OPT` clears selection, `OPT+EDIT` deletes selected notes)<br>- `SHIFT + OPT` to exit piano roll  |
 | on `Audio` & `MIDI` pages track waveform<br>- `Double-Tap OPT` | Toggle zoom levels of timeline |
 | on `Audio` page VOL/BAL columns | Cycle through per-track fx controls |

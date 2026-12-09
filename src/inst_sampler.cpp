@@ -1,5 +1,6 @@
 // inst_sampler.cpp — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C3..B6)
 #include "inst_sampler.h"
+#include "midi_seq.h"
 #include "storage.h"
 #include "paged_dir_scanner.h"
 #include "ui.h"
@@ -727,17 +728,45 @@ FLASHMEM static void reapOrphanedActiveStreams() {
   }
 }
 
-FLASHMEM static int pickOldestStreamSlot() {
-  int chosen = 0;
-  uint32_t bestAge = sharedStreamAge(streamGenCounter, samplerStreams[0].generation);
-  for (int s = 1; s < NUM_SAMPLER_STREAMS; s++) {
-    uint32_t age = sharedStreamAge(streamGenCounter, samplerStreams[s].generation);
-    if (age > bestAge) {
-      bestAge = age;
-      chosen = s;
+FLASHMEM static int pickOldestStreamSlot(int reqInstIdx = -1) {
+  const int recMidiTrk = midiSeqAudioRecTargetTrack();
+  uint8_t recInstMask = 0;
+  if (recMidiTrk >= 0 && recMidiTrk < NUM_MIDI_TRACKS) {
+    uint8_t outCh = midiTracks[recMidiTrk].outChannel;
+    if (outCh >= 17u && outCh < (uint8_t)(17 + NUM_INSTRUMENTS)) {
+      recInstMask |= (uint8_t)(1u << (outCh - 17u));
     }
   }
-  return chosen;
+  const bool reqIsForRec = (reqInstIdx >= 0 && reqInstIdx < NUM_INSTRUMENTS) &&
+                           ((recInstMask & (uint8_t)(1u << reqInstIdx)) != 0u);
+  int chosenNonRec = -1;
+  uint32_t bestAgeNonRec = 0;
+  int chosenAny = 0;
+  uint32_t bestAgeAny = 0;
+  for (int s = 0; s < NUM_SAMPLER_STREAMS; s++) {
+    const SamplerStream &st = samplerStreams[s];
+    uint32_t age = sharedStreamAge(streamGenCounter, st.generation);
+    if (s == 0 || age > bestAgeAny) {
+      bestAgeAny = age;
+      chosenAny = s;
+    }
+    if (!reqIsForRec && recMidiTrk >= 0 && recMidiTrk < NUM_MIDI_TRACKS) {
+      bool belongsToRec = (st.instIdx < NUM_INSTRUMENTS &&
+                           (recInstMask & (uint8_t)(1u << st.instIdx)) != 0u);
+      if (!belongsToRec && st.active) {
+        const FmVoice *v = fmSynthVoiceAt(st.voiceIdx);
+        if (v && v->active && v->midiTrack == (uint8_t)recMidiTrk) {
+          belongsToRec = true;
+        }
+      }
+      if (belongsToRec) continue;
+    }
+    if (chosenNonRec < 0 || age > bestAgeNonRec) {
+      bestAgeNonRec = age;
+      chosenNonRec = s;
+    }
+  }
+  return (chosenNonRec >= 0) ? chosenNonRec : chosenAny;
 }
 
 FLASHMEM __attribute__((noinline)) static bool prepareSamplerStreamSlow(int instIdx, int keyIdx, uint32_t &outStreamIdx, uint32_t &outStreamGen) {
@@ -764,9 +793,9 @@ FLASHMEM __attribute__((noinline)) static bool prepareSamplerStreamSlow(int inst
     }
   }
 
-  // 3. Otherwise steal the oldest stream slot
+  // 3. Otherwise steal the oldest stream slot (protecting active M01..M08 capture streams)
   if (chosen < 0) {
-    chosen = pickOldestStreamSlot();
+    chosen = pickOldestStreamSlot(instIdx);
   }
 
   SamplerStream &st = samplerStreams[chosen];
@@ -907,9 +936,9 @@ FLASHMEM bool samplerOpenSf2Stream(const SharedSf2StreamReq &req, uint32_t &outS
       }
     }
   }
-  // 4. Otherwise steal the truly oldest stream slot (wraparound-safe)
+  // 4. Otherwise steal the truly oldest stream slot (wraparound-safe, protecting active M01..M08 capture streams)
   if (chosen < 0) {
-    chosen = pickOldestStreamSlot();
+    chosen = pickOldestStreamSlot(req.instIdx);
   }
 
   SamplerStream &st = samplerStreams[chosen];

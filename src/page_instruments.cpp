@@ -1,8 +1,8 @@
 // page_instruments.cpp — Instruments Table Page UI & Input
 //
 // Full 8-row instrument table (I01..I08 all visible at once):
-//   - UP / DOWN moves cursor across I01..I08.
-//   - Highlighted row displays inline [ COPY ], [ PASTE ], [ NEW ], and [ CLR ] pills.
+//   - UP / DOWN moves cursor across I01..I08 (defaulting to [ EDIT ] on populated rows).
+//   - Highlighted row displays inline [ EDIT ], [ COPY ], [ PASTE ], [ CLR ] pills (or [ PASTE ], [ NEW ] when empty).
 //   - LEFT / RIGHT selects the active inline action; EDIT triggers it.
 //   - SHIFT + RIGHT creates a new instrument (if empty) or opens the editor (if populated).
 #include "page_instruments.h"
@@ -38,9 +38,10 @@ FLASHMEM void cancelInstDelConfirm() {
 
 FLASHMEM static bool isInstActionEnabled(int slotIdx, int actCol) {
   bool empty = fmSynthIsSlotEmpty(slotIdx);
+  if (actCol == INST_ROW_ACT_EDIT) return !empty;
   if (actCol == INST_ROW_ACT_COPY) return !empty;
   if (actCol == INST_ROW_ACT_PASTE) return fmSynthHasClipboard();
-  if (actCol == INST_ROW_ACT_NEW) return true;
+  if (actCol == INST_ROW_ACT_NEW) return empty;
   if (actCol == INST_ROW_ACT_CLR) return !empty;
   return false;
 }
@@ -147,7 +148,7 @@ FLASHMEM static void instrumentsDrawPage(bool full) {
       s.drawBox(bg, border);
       s.fillRect(PX, PX, SX(3), h - 2 * PX, barCol);
 
-      static const int pillW[INST_ROW_ACT_COUNT] = {SX(40), SX(44), SX(38), SX(42)};
+      static const int pillW[INST_ROW_ACT_COUNT] = {SX(38), SX(40), SX(44), SX(38), SX(42)};
       int pillX[INST_ROW_ACT_COUNT] = {};
       int firstPillX = w - SX(6);
       if (hasCursor) {
@@ -179,7 +180,9 @@ FLASHMEM static void instrumentsDrawPage(bool full) {
           if (!isInstActionEnabled(idx, c)) continue;
           bool sel = (rowActionCol == c);
           const char *lbl = "";
-          if (c == INST_ROW_ACT_COPY) {
+          if (c == INST_ROW_ACT_EDIT) {
+            lbl = "EDIT";
+          } else if (c == INST_ROW_ACT_COPY) {
             lbl = "COPY";
           } else if (c == INST_ROW_ACT_PASTE) {
             lbl = "PASTE";
@@ -313,6 +316,9 @@ FLASHMEM static void instrumentsOnEditPress(bool shiftHeld) {
   }
 
   switch (instCol) {
+    case INST_ROW_ACT_EDIT:
+      enterSlotCreateOrEdit(targetIdx);
+      break;
     case INST_ROW_ACT_COPY:
       triggerCopySlot(targetIdx);
       break;

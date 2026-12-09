@@ -733,14 +733,14 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
         break;
       case MIDI_TGT_PUNCH_TOGGLE:
         ps.punchEnabled = !ps.punchEnabled;
-        clampInfoCellSelection();
         storageSyncLoopState();
+        onInfoPunchOrLoopToggled(ps.punchEnabled);
         saveSessionWhenIdle();
         break;
       case MIDI_TGT_LOOP_TOGGLE:
         ps.loopEnabled = !ps.loopEnabled;
-        clampInfoCellSelection();
         storageSyncLoopState();
+        onInfoPunchOrLoopToggled(ps.loopEnabled);
         saveSessionWhenIdle();
         break;
       case MIDI_TGT_RTZ:

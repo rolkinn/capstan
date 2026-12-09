@@ -137,6 +137,8 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       const bool punchOn = ctx.punchOn;
       const int punchX0 = ctx.punchX0;
       const int punchX1 = ctx.punchX1;
+      const int cp0 = constrain(punchX0, -1, innerW);
+      const int cp1 = constrain(punchX1, -1, innerW);
 
       int hlX0 = -9999, hlX1 = -9999;
       if (hlActive) {
@@ -160,7 +162,8 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       k = hashMix(k, zoom);
       k = hashMix(k, ctx.bpmKey);
       k = hashMix(k, (transport.mode == TransportMode::Running) ? recTenths : tr.recordedFrames);
-      k = hashMix(k, punchOn ? ((uint64_t)(uint32_t)(punchX0 + 10000) | ((uint64_t)(uint32_t)(punchX1 + 10000) << 32)) : 0ULL);
+      k = hashMix(k, (uint64_t)(uint32_t)(cp0 + 2) | ((uint64_t)(uint32_t)(cp1 + 2) << 16) |
+                     ((uint64_t)(punchOn ? 1u : 0u) << 32));
       k = hashMix(k, (uint32_t)waveColor | ((uint32_t)phColor << 16));
       k = hashMix(k, tr.overviewVersion);
       k = hashMix(k, (uint8_t)tr.state);
@@ -243,10 +246,9 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
           }
         }
 
-        if (punchOn) {
-          if (punchX0 >= 0 && punchX0 < innerW) s.drawDottedVLine(offX + punchX0, offY, innerH, COLOR_PUNCH);
-          if (punchX1 >= 0 && punchX1 < innerW) s.drawDottedVLine(offX + punchX1, offY, innerH, COLOR_PUNCH);
-        }
+        const uint16_t punchBarCol = punchOn ? COLOR_PUNCH : COLOR_PUNCH_DIM;
+        if (punchX0 >= 0 && punchX0 < innerW) s.drawDottedVLine(offX + punchX0, offY, innerH, punchBarCol);
+        if (punchX1 >= 0 && punchX1 < innerW) s.drawDottedVLine(offX + punchX1, offY, innerH, punchBarCol);
         if (hlActive) {
           if (hlX0 >= 0 && hlX0 < innerW) {
             bool isActiveEdge = (trackEditPhase() == TrackEditPhase::SelectRegion) ? !hlEditEnd : true;
@@ -638,8 +640,12 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
       }
     }
   } else if (audioCell == AUD_CELL_ARM) {
-    stepAudioTrackArm(t, 1);
-    uiForceRedraw();
+    if (shiftHeld) {
+      handleTogglePunchWindow();
+    } else {
+      stepAudioTrackArm(t, 1);
+      uiForceRedraw();
+    }
   } else if (audioCell == AUD_CELL_SRC) {
     tr.recSrc = stepAudioRecSrc(t, tr.recSrc, 0, 1, true);
     syncAudioTrackRecConfig(t);

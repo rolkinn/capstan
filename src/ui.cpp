@@ -16,6 +16,7 @@
 #include "track_edit.h"
 #include "midi_gen.h"
 #include "midi_perf.h"
+#include "ui_help.h"
 #include "inst_sampler.h"
 #include "inst_sf2.h"
 #include <Arduino.h>
@@ -98,13 +99,8 @@ FLASHMEM void computeTimelineFrameCtx(TimelineFrameCtx &ctx, int innerW, int pla
   ctx.startTick = framesToMidiTicks((uint32_t)winStartF, bpm);
   ctx.endTick = framesToMidiTicks((uint32_t)winEndF, bpm);
   ctx.punchOn = isPunchOrLoopWindowActive();
-  if (ctx.punchOn) {
-    ctx.punchX0 = timelineFrameToCol((int64_t)transport.punchInFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
-    ctx.punchX1 = timelineFrameToCol((int64_t)transport.punchOutFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
-  } else {
-    ctx.punchX0 = -9999;
-    ctx.punchX1 = -9999;
-  }
+  ctx.punchX0 = timelineFrameToCol((int64_t)transport.punchInFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
+  ctx.punchX1 = timelineFrameToCol((int64_t)transport.punchOutFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
 }
 
 FLASHMEM const PageOps &pageOpsFor(Page p) {
@@ -148,6 +144,7 @@ FLASHMEM static void invalidateUiCache() {
   invalidateTrackEditOverlayCache();
   invalidateMidiGenModalCache();
   invalidateMidiPerfOverlayCache();
+  invalidateHelpOverlayCache();
   invalidateAllPagesCache();
 }
 
@@ -252,11 +249,13 @@ FLASHMEM static void drawHeaderBar(bool full) {
   auto &t = board.tft();
   Page pg = currentPage();
   const PageOps &ops = pageOpsFor(pg);
+  const bool helpOpenHdr = isHelpOverlayOpen();
   const bool perfOpenHdr = isMidiPerfOverlayOpen();
   const bool perfBgLat   = isMidiPerfBackgroundLatchActive();
-  const char *title = perfOpenHdr ? midiPerfHeaderTitle()
-                                  : ((ops.headerTitle) ? ops.headerTitle() : "AUDIO");
-  const bool teActive = perfOpenHdr || perfBgLat ||
+  const char *title = helpOpenHdr ? "HELP"
+                                  : (perfOpenHdr ? midiPerfHeaderTitle()
+                                                 : ((ops.headerTitle) ? ops.headerTitle() : "AUDIO"));
+  const bool teActive = helpOpenHdr || perfOpenHdr || perfBgLat ||
                         (trackEditIsActive() && (pg == trackEditPage())) ||
                         (pg == Page::Midi && isMidiNoteEditorOpen());
   uint64_t tk = hashStr(hashMix(hashInit(), (uint64_t)pg | ((uint64_t)teActive << 8)), title);
@@ -704,7 +703,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
   const int meterStripW = SCREEN_W - meterStripX;
 
   if (full || prevStripKey == 0 || uiTierDue(6)) {
-    const bool winOn = isPunchOrLoopWindowActive();
+    const bool winOn = isInfoPunchWindowVisible();
     const bool isInfoRow = (pg == Page::Midi)   ? (midiRow == INFO_ROW)
                          : (pg == Page::Audio)  ? (audioRow == INFO_ROW)
                          : (pg == Page::Master) ? (masterRow == MASTER_ROW_INFO)
@@ -1531,6 +1530,7 @@ FLASHMEM void uiRefresh() {
   static bool lastMidiBrowserOpen = false;
   static bool lastMidiGenOpen = false;
   static bool lastPerfOverlayOpen = false;
+  static bool lastHelpOpen = false;
   static uint8_t lastSongSubState = 0;
   bool kbOpen = isSaveKeyboardOpen() &&
                 (pg == Page::Main || pg == Page::Instruments || pg == Page::InstrumentEdit ||
@@ -1555,6 +1555,7 @@ FLASHMEM void uiRefresh() {
   bool midiBrowserOpen = isMidiClipBrowserOpen() && (pg == Page::Midi || pg == Page::Audio);
   bool midiGenOpen = isMidiGenModalOpen() && (pg == Page::Midi);
   bool perfOverlayOpen = isMidiPerfOverlayOpen();
+  bool helpOpen = isHelpOverlayOpen();
   uint8_t songSubSt = (pg == Page::SongSettings)
                           ? (uint8_t)((isSongTunerOpen() ? 1u : 0u) | (isSongInputFxOpen() ? 2u : 0u))
                           : 0u;
@@ -1573,6 +1574,7 @@ FLASHMEM void uiRefresh() {
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
                        (midiGenOpen != lastMidiGenOpen) ||
                        (perfOverlayOpen != lastPerfOverlayOpen) ||
+                       (helpOpen != lastHelpOpen) ||
                        (songSubSt != lastSongSubState));
 
   if (!pageOrScreenChanged && !modalChanged && !uiImmediate && (now - lastRefreshMs < 33)) return;
@@ -1583,7 +1585,9 @@ FLASHMEM void uiRefresh() {
     uiFramePhase++;
   }
 
-  const bool playlistPlayChanged = ((sysPlaylistState == 4) != (lastSysPlaylistState == 4));
+  const bool prevFullScreenPlaylist = (lastSysPlaylistState == 4) && !lastHelpOpen;
+  const bool curFullScreenPlaylist  = (sysPlaylistState == 4) && !helpOpen;
+  const bool playlistPlayChanged = (curFullScreenPlaylist != prevFullScreenPlaylist);
   bool headerDrawnFull = false;
   if (pageOrScreenChanged) {
     keepStreaming(true);
@@ -1607,13 +1611,14 @@ FLASHMEM void uiRefresh() {
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;
     lastPerfOverlayOpen = perfOverlayOpen;
+    lastHelpOpen = helpOpen;
     lastSongSubState = songSubSt;
     invalidateUiCache();
-    if (sysPlaylistState != 4) {
+    if (!curFullScreenPlaylist) {
       drawHeaderBar(true);
       headerDrawnFull = true;
       const bool hasModalOrSubview =
-          kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
+          helpOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || sysMidiMapOpen || typePresetOpen ||
@@ -1646,10 +1651,11 @@ FLASHMEM void uiRefresh() {
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;
     lastPerfOverlayOpen = perfOverlayOpen;
+    lastHelpOpen = helpOpen;
     lastSongSubState = songSubSt;
     invalidateUiCache();
     if (playlistPlayChanged) {
-      if (sysPlaylistState != 4) {
+      if (!curFullScreenPlaylist) {
         drawHeaderBar(true);
         headerDrawnFull = true;
         uiClearRegionStreaming(SY(24), SCREEN_H - SY(24), BG);
@@ -1661,13 +1667,15 @@ FLASHMEM void uiRefresh() {
     }
   }
 
-  if (sysPlaylistState != 4 && !headerDrawnFull) {
+  if (!curFullScreenPlaylist && !headerDrawnFull) {
     drawHeaderBar(false);
   }
   keepStreaming();
 
   const PageOps &ops = pageOpsFor(pg);
-  if (smpKeyModalSt != 0) {
+  if (helpOpen) {
+    drawHelpOverlay(pageOrScreenChanged || modalChanged);
+  } else if (smpKeyModalSt != 0) {
     if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
       ops.drawPage(true);
     }

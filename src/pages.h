@@ -153,6 +153,7 @@ void handleHeaderCellReset(int cell);
 void handleInfoCellOptAdjust(int cell, int dx, int dy, int delta);
 void handleInfoCellEditPress(int cell, bool shiftHeld);
 void handleInfoCellReset(int cell);
+void handleTogglePunchWindow();
 void handleTransportCellAction(int cell, bool shiftHeld);
 void handleTransportCellOptAdjust(int cell, int dx, int dy, int delta);
 void handleTransportCellReset(int cell);

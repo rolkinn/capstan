@@ -41,8 +41,10 @@ constexpr uint16_t COLOR_REC_DIM = rgb565(96, 30, 30);
 constexpr uint16_t COLOR_OVERDUB = rgb565(244, 152, 64);
 constexpr uint16_t COLOR_DUB_DIM = rgb565(96, 52, 18);
 constexpr uint16_t COLOR_PLAY    = rgb565(144, 236, 174);
-constexpr uint16_t COLOR_PUNCH   = rgb565(184, 224, 204);
-constexpr uint16_t COLOR_MIDI    = rgb565(198, 168, 244);
+constexpr uint16_t COLOR_PUNCH          = rgb565(184, 224, 204);
+constexpr uint16_t COLOR_PUNCH_DIM      = blend565(COLOR_PUNCH, BG, 115);
+constexpr uint16_t COLOR_MIDI           = rgb565(198, 168, 244);
+constexpr uint16_t COLOR_MIDI_PUNCH_DIM = blend565(COLOR_MIDI, BG, 115);
 constexpr uint16_t COLOR_WARN    = rgb565(212, 228, 160);
 
 // Faint timeline ruler tick marks (top = green time ticks, bottom = purple beat/bar ticks)

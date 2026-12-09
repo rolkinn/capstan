@@ -9,6 +9,7 @@
 #include "track_edit.h"
 #include "midi_gen.h"
 #include "midi_perf.h"
+#include "ui_help.h"
 #include "inst_sampler.h"
 #include "inst_sf2.h"
 #include <stdio.h>
@@ -21,7 +22,17 @@ static uint8_t prevKeys = 0;
 static uint8_t repeatDir = 0;
 static uint32_t repeatAt = 0;
 static uint32_t lastOptTapMs = 0;
+static uint32_t optPressMs = 0;
+static bool optSecondTapCandidate = false;
+static bool pendingInfoBarBeatToggle = false;
 static uint32_t lastShiftTapMs = 0;
+static uint32_t lastEditDownUs = 0;
+static uint32_t bpmTapUs[4] = {};
+static uint8_t bpmTapCount = 0;
+
+static inline void resetBpmTapTempo() {
+  bpmTapCount = 0;
+}
 static bool optUsedAsModifier = false;
 static bool editUsedAsModifier = false;
 static bool editSawShift = false;
@@ -216,6 +227,12 @@ FLASHMEM void handleHeaderCellEditPress(bool shiftHeld) {
     }
     return;
   }
+  if (trackEditPhase() == TrackEditPhase::SelectRegion) {
+    if (shiftHeld) {
+      trackEditMatchPunchWindow();
+    }
+    return;
+  }
   if (!shiftHeld) return;
   const SongSettings &ps = songSettings();
   bool goOut = headerSnapNextOut;
@@ -303,8 +320,9 @@ FLASHMEM void applyPunchOutWithAutoIn(SongSettings &ps, uint32_t nextOutFrame, b
 }
 
 FLASHMEM void handleInfoCellOptAdjust(int cell, int dx, int dy, int delta) {
+  resetBpmTapTempo();
   SongSettings &ps = songSettings();
-  if (isPunchOrLoopWindowActive()) {
+  if (isInfoPunchWindowVisible()) {
     if (isPunchBarBeatMode()) {
       int c = constrain(cell, 0, PUNCH_INFO_BAR_CELL_COUNT - 1);
       int b = c / 5;
@@ -376,8 +394,57 @@ FLASHMEM void handleInfoCellOptAdjust(int cell, int dx, int dy, int delta) {
   uiForceRedraw();
 }
 
+FLASHMEM static void handleBpmCellTapTempo() {
+  constexpr uint32_t TAP_MIN_INTERVAL_US = 100000u;  // 100 ms switch-bounce floor
+  constexpr uint32_t TAP_RESET_GAP_US    = 2000000u; // 2.0 s timeout (< 30 BPM) starts a fresh tap sequence
+  uint32_t tapUs = (lastEditDownUs != 0) ? lastEditDownUs : micros();
+  lastEditDownUs = 0;
+
+  if (bpmTapCount == 0) {
+    bpmTapUs[0] = tapUs;
+    bpmTapCount = 1;
+    return;
+  }
+
+  uint32_t dtUs = tapUs - bpmTapUs[bpmTapCount - 1];
+  if (dtUs < TAP_MIN_INTERVAL_US) {
+    return;
+  }
+  if (dtUs > TAP_RESET_GAP_US) {
+    bpmTapUs[0] = tapUs;
+    bpmTapCount = 1;
+    return;
+  }
+
+  if (bpmTapCount < 4) {
+    bpmTapUs[bpmTapCount++] = tapUs;
+  } else {
+    bpmTapUs[0] = bpmTapUs[1];
+    bpmTapUs[1] = bpmTapUs[2];
+    bpmTapUs[2] = bpmTapUs[3];
+    bpmTapUs[3] = tapUs;
+  }
+
+  if (bpmTapCount >= 4) {
+    uint32_t spanUs = bpmTapUs[3] - bpmTapUs[0];
+    if (spanUs > 0) {
+      setTempo(180000000.0f / (float)spanUs);
+      uiForceRedraw();
+    }
+  }
+}
+
 FLASHMEM void handleInfoCellEditPress(int cell, bool shiftHeld) {
-  if (!isPunchOrLoopWindowActive() || !shiftHeld) {
+  if (!isInfoPunchWindowVisible()) {
+    if (!shiftHeld && cell == INFO_CELL_BPM) {
+      handleBpmCellTapTempo();
+    } else {
+      resetBpmTapTempo();
+    }
+    return;
+  }
+  resetBpmTapTempo();
+  if (!shiftHeld) {
     return;
   }
 
@@ -403,8 +470,9 @@ FLASHMEM void handleInfoCellEditPress(int cell, bool shiftHeld) {
 }
 
 FLASHMEM void handleInfoCellReset(int cell) {
+  resetBpmTapTempo();
   SongSettings &ps = songSettings();
-  if (isPunchOrLoopWindowActive()) {
+  if (isInfoPunchWindowVisible()) {
     uint32_t oneBarFrames = max(1u, beatsToFrames(BEATS_PER_BAR, bpm));
     uint32_t defaultOutFrame = max(ps.punchInFrame + 1u,
                                    min((uint32_t)MAX_REC_FRAMES, ps.punchInFrame + oneBarFrames));
@@ -487,13 +555,16 @@ FLASHMEM void handleInfoCellReset(int cell) {
   uiForceRedraw();
 }
 
-FLASHMEM static bool isActivePunchInfoCell() {
-  if (!isPunchOrLoopWindowActive()) return false;
+FLASHMEM static bool isActiveInfoRowSelected() {
   Page pg = currentPage();
   if (pg == Page::Audio) return audioRow == INFO_ROW;
   if (pg == Page::Midi) return midiRow == INFO_ROW;
   if (pg == Page::Master) return masterRow == MASTER_ROW_INFO;
   return false;
+}
+
+FLASHMEM static bool isActivePunchInfoCell() {
+  return isInfoPunchWindowVisible() && isActiveInfoRowSelected();
 }
 
 FLASHMEM static int activeTransportScrubDir() {
@@ -533,6 +604,7 @@ FLASHMEM static float timelineScrubHoldSpeed(float holdSec) {
 
 FLASHMEM static bool canOptScrubTimeline() {
   if (isSysPlaylistPlayLocked() ||
+      isHelpOverlayOpen() ||
       isSaveKeyboardOpen() ||
       isSamplerKeyModalOpen() ||
       isSamplerBrowserOpen() ||
@@ -578,17 +650,21 @@ FLASHMEM static void releaseSamplerEditHold() {
   }
 }
 
+FLASHMEM void handleTogglePunchWindow() {
+  SongSettings &ps = songSettings();
+  ps.punchEnabled = !ps.punchEnabled;
+  storageSyncLoopState();
+  onInfoPunchOrLoopToggled(ps.punchEnabled);
+  saveSessionWhenIdle();
+  uiShowToast(ps.punchEnabled ? "PUNCH WINDOW ON" : "PUNCH WINDOW OFF");
+  uiForceRedraw();
+}
+
 FLASHMEM void handleTransportCellAction(int cell, bool shiftHeld) {
   switch (cell) {
     case TR_CELL_REC:
       if (shiftHeld) {
-        SongSettings &ps = songSettings();
-        ps.punchEnabled = !ps.punchEnabled;
-        storageSyncLoopState();
-        clampInfoCellSelection();
-        saveSessionWhenIdle();
-        uiShowToast(ps.punchEnabled ? "PUNCH WINDOW ON" : "PUNCH WINDOW OFF");
-        uiForceRedraw();
+        handleTogglePunchWindow();
       } else {
         toggleLastArmedTrack();
         uiForceRedraw();
@@ -599,7 +675,7 @@ FLASHMEM void handleTransportCellAction(int cell, bool shiftHeld) {
       SongSettings &ps = songSettings();
       ps.loopEnabled = !ps.loopEnabled;
       storageSyncLoopState();
-      clampInfoCellSelection();
+      onInfoPunchOrLoopToggled(ps.loopEnabled);
       saveSessionWhenIdle();
       uiShowToast(ps.loopEnabled ? "LOOP ON" : "LOOP OFF");
       uiForceRedraw();
@@ -678,6 +754,16 @@ FLASHMEM void handleTransportCellReset(int cell) {
       if (midiTracks[i].armMode != ArmMode::Off) armMidiTrack(i, ArmMode::Off);
     }
     uiForceRedraw();
+  } else if (cell == TR_CELL_LOOP) {
+    SongSettings &ps = songSettings();
+    if (ps.loopEnabled) {
+      ps.loopEnabled = false;
+      storageSyncLoopState();
+      onInfoPunchOrLoopToggled(false);
+      saveSessionWhenIdle();
+    }
+    uiShowToast("LOOP OFF");
+    uiForceRedraw();
   } else if (cell == TR_CELL_ZOOM) {
     if (timelineZoom != ZOOM_16_BARS) {
       timelineZoom = ZOOM_16_BARS;
@@ -685,11 +771,7 @@ FLASHMEM void handleTransportCellReset(int cell) {
     }
   } else if (cell == TR_CELL_PLAY) {
     appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
-    if (transport.mode == TransportMode::Stopped) {
-      appSeekTape(0);
-    } else {
-      uiShowToast("SPEED: 1.00X");
-    }
+    uiShowToast("SPEED: 1.00X");
     uiForceRedraw();
   }
 }
@@ -880,6 +962,86 @@ FLASHMEM static void triggerSamplerKeyAuditionHold(uint32_t ms) {
 // ============================================================================
 // Main Key Polling Entry Point
 // ============================================================================
+struct HelpPreChordSnapshot {
+  bool valid;
+  uint32_t startMs;
+  Page page;
+  int headerCell;
+  int audioRow, audioCell, audioScroll;
+  int midiRow, midiCell, midiScroll;
+  int masterRow, masterCell;
+  int songSetRow, sysSetRow;
+  int mainRow, mainCol, songListCursor, songListScroll;
+  int instCol, instListCursor, instTypeCursor;
+  int fmEditRow, fmEditCol, instEditScroll;
+  int saveKeyboardRow, saveKeyboardCol;
+};
+
+static HelpPreChordSnapshot helpPreChordSnap = {};
+static bool helpWaitChordRelease = false;
+
+FLASHMEM static void saveHelpPreChordSnapshot(uint32_t ms) {
+  helpPreChordSnap.valid = true;
+  helpPreChordSnap.startMs = ms;
+  helpPreChordSnap.page = currentPage();
+  helpPreChordSnap.headerCell = headerCell;
+  helpPreChordSnap.audioRow = audioRow;
+  helpPreChordSnap.audioCell = audioCell;
+  helpPreChordSnap.audioScroll = audioScroll;
+  helpPreChordSnap.midiRow = midiRow;
+  helpPreChordSnap.midiCell = midiCell;
+  helpPreChordSnap.midiScroll = midiScroll;
+  helpPreChordSnap.masterRow = masterRow;
+  helpPreChordSnap.masterCell = masterCell;
+  helpPreChordSnap.songSetRow = songSetRow;
+  helpPreChordSnap.sysSetRow = sysSetRow;
+  helpPreChordSnap.mainRow = mainRow;
+  helpPreChordSnap.mainCol = mainCol;
+  helpPreChordSnap.songListCursor = songListCursor;
+  helpPreChordSnap.songListScroll = songListScroll;
+  helpPreChordSnap.instCol = instCol;
+  helpPreChordSnap.instListCursor = instListCursor;
+  helpPreChordSnap.instTypeCursor = instTypeCursor;
+  helpPreChordSnap.fmEditRow = fmEditRow;
+  helpPreChordSnap.fmEditCol = fmEditCol;
+  helpPreChordSnap.instEditScroll = instEditScroll;
+  helpPreChordSnap.saveKeyboardRow = saveKeyboardRow;
+  helpPreChordSnap.saveKeyboardCol = saveKeyboardCol;
+}
+
+FLASHMEM static void restoreHelpPreChordSnapshot(uint32_t ms) {
+  if (!helpPreChordSnap.valid) return;
+  helpPreChordSnap.valid = false;
+  if ((uint32_t)(ms - helpPreChordSnap.startMs) > 220u) return;
+  if (currentPage() != helpPreChordSnap.page) return;
+
+  headerCell = helpPreChordSnap.headerCell;
+  audioRow = helpPreChordSnap.audioRow;
+  audioCell = helpPreChordSnap.audioCell;
+  audioScroll = helpPreChordSnap.audioScroll;
+  midiRow = helpPreChordSnap.midiRow;
+  midiCell = helpPreChordSnap.midiCell;
+  midiScroll = helpPreChordSnap.midiScroll;
+  masterRow = helpPreChordSnap.masterRow;
+  masterCell = helpPreChordSnap.masterCell;
+  songSetRow = helpPreChordSnap.songSetRow;
+  sysSetRow = helpPreChordSnap.sysSetRow;
+  mainRow = helpPreChordSnap.mainRow;
+  mainCol = helpPreChordSnap.mainCol;
+  songListCursor = helpPreChordSnap.songListCursor;
+  songListScroll = helpPreChordSnap.songListScroll;
+  instCol = helpPreChordSnap.instCol;
+  instListCursor = helpPreChordSnap.instListCursor;
+  instTypeCursor = helpPreChordSnap.instTypeCursor;
+  fmEditRow = helpPreChordSnap.fmEditRow;
+  fmEditCol = helpPreChordSnap.fmEditCol;
+  instEditScroll = helpPreChordSnap.instEditScroll;
+  saveKeyboardRow = helpPreChordSnap.saveKeyboardRow;
+  saveKeyboardCol = helpPreChordSnap.saveKeyboardCol;
+  audioRememberTrackCursor();
+  midiRememberTrackCursor();
+}
+
 FLASHMEM void pollKeys() {
   uint8_t now = effectiveKeys();
   uint8_t pressed = now & ~prevKeys;
@@ -894,6 +1056,9 @@ FLASHMEM void pollKeys() {
       swallowWakeKeys = true;
       repeatDir = 0;
     }
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    resetBpmTapTempo();
     prevKeys = now;
     return;
   }
@@ -905,6 +1070,9 @@ FLASHMEM void pollKeys() {
       swallowWakeKeys = false;
     }
     repeatDir = 0;
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    resetBpmTapTempo();
     prevKeys = now;
     return;
   }
@@ -926,6 +1094,9 @@ FLASHMEM void pollKeys() {
     shiftUsedAsModifier = false;
     playUsedAsModifier = false;
     lastOptTapMs = 0;
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    resetBpmTapTempo();
     prevKeys = now;
     return;
   }
@@ -937,16 +1108,99 @@ FLASHMEM void pollKeys() {
     repeatDir = 0;
     waveOptScrubDir = 0;
     optHeaderHighlightCell = -1;
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    resetBpmTapTempo();
     prevKeys = now;
     return;
   }
 
   constexpr uint8_t DIR_MASK = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
 
-  if (!canOptScrubTimeline() && (optHeaderHighlightCell >= 0 || waveOptScrubDir != 0)) {
-    optHeaderHighlightCell = -1;
+  // Modal Context-Specific Help Guide Overlay (invoked anywhere via UP+DOWN+LEFT+RIGHT)
+  if (isHelpOverlayOpen()) {
+    releaseSamplerEditHold();
+    if (helpWaitChordRelease) {
+      if ((now & DIR_MASK) == 0) {
+        helpWaitChordRelease = false;
+        repeatDir = 0;
+      }
+    } else {
+      if (((now & DIR_MASK) == DIR_MASK && (pressed & DIR_MASK) != 0) ||
+          (pressed & BTN_OPT)) {
+        closeHelpOverlay();
+        swallowModalKeys = true;
+        repeatDir = 0;
+        if (pressed & BTN_OPT) {
+          optUsedAsModifier = true;
+          lastOptTapMs = 0;
+        }
+        prevKeys = now;
+        return;
+      }
+
+      uint32_t repMs = ((now & (BTN_LEFT | BTN_RIGHT)) != 0) ? 110u : 55u;
+      uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, repMs);
+      if (activeDir) {
+        int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
+        int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
+        if (dx != 0 && dy == 0) {
+          helpOverlaySwitchPage(dx);
+        } else if (dy != 0 && dx == 0) {
+          helpOverlayScroll(dy);
+        }
+      }
+    }
+
+    if (pressed & BTN_PLAY) {
+      playUsedAsModifier = false;
+    }
+    if ((released & BTN_PLAY) && !playUsedAsModifier) {
+      if (isMidiNoteEditorOpen()) {
+        midiNoteEditorCommitIfPlacing();
+        midiNoteEditorFlushSelectionForPlay();
+      }
+      appToggleTransport();
+    }
+    prevKeys = now;
+    return;
+  }
+
+  if ((now & DIR_MASK) == 0) {
+    helpPreChordSnap.valid = false;
+  } else if ((prevKeys & DIR_MASK) == 0) {
+    saveHelpPreChordSnapshot(ms);
+  }
+
+  if ((now & DIR_MASK) == DIR_MASK && (pressed & DIR_MASK) != 0) {
+    restoreHelpPreChordSnapshot(ms);
+    releaseSamplerEditHold();
+    if (isMidiPerfOverlayOpen() && !isMidiPerfSetupMode()) {
+      midiPerfHandleKeys(0, DIR_MASK, (uint8_t)(now & ~DIR_MASK), ms);
+    }
+    repeatDir = 0;
+    scrubHoldDir = 0;
     waveOptScrubDir = 0;
-    uiForceRedraw();
+    optHeaderHighlightCell = -1;
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    lastOptTapMs = 0;
+    lastShiftTapMs = 0;
+    resetBpmTapTempo();
+    helpWaitChordRelease = true;
+    openHelpOverlayForCurrentContext();
+    prevKeys = now;
+    return;
+  }
+
+  if (!canOptScrubTimeline()) {
+    pendingInfoBarBeatToggle = false;
+    optSecondTapCandidate = false;
+    if (optHeaderHighlightCell >= 0 || waveOptScrubDir != 0) {
+      optHeaderHighlightCell = -1;
+      waveOptScrubDir = 0;
+      uiForceRedraw();
+    }
   }
 
   // Modal On-Screen Keyboard input handling when saving a song or naming an instrument
@@ -1713,9 +1967,24 @@ FLASHMEM void pollKeys() {
     return;
   }
 
+  if (pendingInfoBarBeatToggle) {
+    if (!isActivePunchInfoCell() || optUsedAsModifier) {
+      pendingInfoBarBeatToggle = false;
+    } else if (!(now & BTN_OPT)) {
+      if ((pressed & ~BTN_OPT) || (uint32_t)(ms - lastOptTapMs) > 260u) {
+        pendingInfoBarBeatToggle = false;
+        lastOptTapMs = 0;
+        optSecondTapCandidate = false;
+        togglePunchBarBeatMode();
+      }
+    }
+  }
+
   // Track modifier state
   if (pressed & BTN_OPT) {
     optUsedAsModifier = false;
+    optPressMs = ms;
+    optSecondTapCandidate = (lastOptTapMs != 0 && (uint32_t)(ms - lastOptTapMs) <= 260u);
     uiForceRedraw();
     if (!(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK))) {
       if (currentPage() == Page::Main && (isLoadConfirmActive() || isDeleteConfirmActive())) {
@@ -1774,7 +2043,11 @@ FLASHMEM void pollKeys() {
       lastShiftTapMs = 0;
     }
   }
+  if (pressed & ~BTN_EDIT) {
+    resetBpmTapTempo();
+  }
   if (pressed & BTN_EDIT) {
+    lastEditDownUs = micros();
     editUsedAsModifier = false;
     editSawShift = (now & BTN_SHIFT) != 0 || ((released & BTN_SHIFT) && !shiftUsedAsModifier);
     uiForceRedraw();
@@ -1789,6 +2062,11 @@ FLASHMEM void pollKeys() {
     playUsedAsModifier = false;
   }
 
+  if ((pressed & ~BTN_OPT) && !(now & BTN_OPT)) {
+    lastOptTapMs = 0;
+    optSecondTapCandidate = false;
+  }
+
   const PageOps &ops = pageOpsFor(currentPage());
 
   // SHIFT + OPT: Enter Track Edit Mode on a track timeline window, or open the Track Edit Overlay
@@ -1797,6 +2075,8 @@ FLASHMEM void pollKeys() {
     optUsedAsModifier = true;
     shiftUsedAsModifier = true;
     lastOptTapMs = 0;
+    optSecondTapCandidate = false;
+    pendingInfoBarBeatToggle = false;
     TrackEditPhase tep = trackEditPhase();
     if (tep == TrackEditPhase::SelectRegion) {
       trackEditOpenActionMenu();
@@ -1827,34 +2107,43 @@ FLASHMEM void pollKeys() {
   // Detect OPT tap on << / >> (step by 1/32nd bar), OPT tap on Punch Info cells (toggle Time / Bars.Beats),
   // OPT tap in Track Edit Mode (toggle Start / End highlight endpoint), or double-tap OPT timeline zoom
   if (released & BTN_OPT) {
+    const bool isDoubleOptTap =
+        (lastOptTapMs != 0 && (uint32_t)(ms - lastOptTapMs) <= 260u) ||
+        (optSecondTapCandidate && (uint32_t)(ms - optPressMs) <= 220u);
+    optSecondTapCandidate = false;
     if (!optUsedAsModifier && !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK))) {
       TrackEditPhase tep = trackEditPhase();
       if (currentPage() == Page::SongSettings && isSongTunerOpen()) {
         closeSongTuner();
+        pendingInfoBarBeatToggle = false;
         lastOptTapMs = 0;
       } else if (currentPage() == Page::SongSettings && isSongInputFxOpen()) {
         closeSongInputFx();
+        pendingInfoBarBeatToggle = false;
         lastOptTapMs = 0;
       } else if (tep == TrackEditPhase::SelectRegion) {
         trackEditToggleEndpoint();
+        pendingInfoBarBeatToggle = false;
         lastOptTapMs = 0;
       } else if (tep == TrackEditPhase::PickPasteTrack || tep == TrackEditPhase::PickPastePos) {
         trackEditCancel();
+        pendingInfoBarBeatToggle = false;
         lastOptTapMs = 0;
       } else {
         int optScrubDir = activeTransportScrubDir();
         if (optScrubDir != 0) {
+          pendingInfoBarBeatToggle = false;
           appStepTapeBar32nd(optScrubDir);
           trackEditOnPlayheadAdjusted();
           lastOptTapMs = 0;
-        } else if (isActivePunchInfoCell()) {
-          togglePunchBarBeatMode();
-          lastOptTapMs = 0;
-        } else if (ms - lastOptTapMs <= 260) {
+        } else if (isDoubleOptTap) {
+          pendingInfoBarBeatToggle = false;
           Page pg = currentPage();
-          if (pg == Page::Audio &&
-              audioRow >= 0 && audioRow < TRACK_ROWS &&
-              (audioCell == AUD_CELL_VOL || audioCell == AUD_CELL_PAN)) {
+          if (isActiveInfoRowSelected()) {
+            toggleInfoPunchWindow();
+          } else if (pg == Page::Audio &&
+                     audioRow >= 0 && audioRow < TRACK_ROWS &&
+                     (audioCell == AUD_CELL_VOL || audioCell == AUD_CELL_PAN)) {
             cycleAudioParamMode();
           } else if (pg == Page::Audio || pg == Page::Midi) {
             cycleTimelineZoom();
@@ -1870,9 +2159,11 @@ FLASHMEM void pollKeys() {
           lastOptTapMs = 0;
         } else {
           lastOptTapMs = ms;
+          pendingInfoBarBeatToggle = isActivePunchInfoCell();
         }
       }
     } else {
+      pendingInfoBarBeatToggle = false;
       lastOptTapMs = 0;
     }
   }
@@ -2117,6 +2408,9 @@ struct NavCursorSnapshot {
 static NavCursorSnapshot navSnapshot = {};
 
 FLASHMEM uint32_t inputCurrentRepeatIntervalMs() {
+  if (isHelpOverlayOpen()) {
+    return ((effectiveKeys() & (BTN_LEFT | BTN_RIGHT)) != 0) ? 110u : 55u;
+  }
   if (isSamplerKeyModalOpen() || isInstSaveToModalOpen() ||
       isUsbSavePromptModalOpen() || isClearTrackModalOpen()) {
     return 85u;
@@ -2208,6 +2502,7 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   constexpr uint8_t DIR_MASK = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
   dirBit &= DIR_MASK;
   if (dirBit == 0) return;
+  resetBpmTapTempo();
 
   uint32_t ms = millis();
   if (isScreenBlanked()) {
@@ -2216,6 +2511,16 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   }
   noteUserActivity();
   if (isSysPlaylistPlayLocked()) {
+    return;
+  }
+  if (isHelpOverlayOpen()) {
+    int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
+    int dy = ((dirBit & BTN_DOWN) ? 1 : 0) - ((dirBit & BTN_UP) ? 1 : 0);
+    if (dx != 0 && dy == 0) {
+      helpOverlaySwitchPage(dx);
+    } else if (dy != 0 && dx == 0) {
+      helpOverlayScroll(dy);
+    }
     return;
   }
 
@@ -2541,6 +2846,8 @@ FLASHMEM bool inputIsOptWaveScrubbing() {
 FLASHMEM void inputMarkOptUsedAsModifier() {
   optUsedAsModifier = true;
   lastOptTapMs = 0;
+  optSecondTapCandidate = false;
+  pendingInfoBarBeatToggle = false;
 }
 
 FLASHMEM bool inputConsumeShiftForPlay() {
@@ -2575,7 +2882,7 @@ FLASHMEM bool inputFinishMidiEditHold() {
 }
 
 FLASHMEM bool inputStartMidiEditHoldAction() {
-  if (isScreenBlanked() || isSysPlaylistPlayLocked()) return false;
+  if (isScreenBlanked() || isSysPlaylistPlayLocked() || isHelpOverlayOpen()) return false;
   uint32_t ms = millis();
   uint8_t hwNow = effectiveKeys();
   if (hwNow & (BTN_SHIFT | BTN_OPT)) return false;
@@ -2619,7 +2926,7 @@ FLASHMEM void inputTriggerMidiOptEdit() {
     return;
   }
   noteUserActivity();
-  if (isSysPlaylistPlayLocked()) {
+  if (isSysPlaylistPlayLocked() || isHelpOverlayOpen()) {
     return;
   }
 
@@ -2664,6 +2971,7 @@ FLASHMEM void inputTriggerMidiOptEdit() {
 
   const PageOps &curOps = pageOpsFor(currentPage());
   if (curOps.onResetParam) {
+    resetBpmTapTempo();
     curOps.onResetParam();
   }
 }
@@ -2675,9 +2983,10 @@ FLASHMEM void inputTriggerMidiEditTap() {
     return;
   }
   noteUserActivity();
-  if (isSysPlaylistPlayLocked()) {
+  if (isSysPlaylistPlayLocked() || isHelpOverlayOpen()) {
     return;
   }
+  lastEditDownUs = micros();
 
   uint8_t hwNow = effectiveKeys();
   if ((hwNow & BTN_OPT) && !(hwNow & BTN_SHIFT)) {

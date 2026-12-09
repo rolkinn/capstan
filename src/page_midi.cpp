@@ -178,6 +178,8 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
     const bool punchOn = ctx.punchOn;
     const int punchX0 = ctx.punchX0;
     const int punchX1 = ctx.punchX1;
+    const int cp0 = constrain(punchX0, -1, innerW);
+    const int cp1 = constrain(punchX1, -1, innerW);
 
     int hlX0 = -9999, hlX1 = -9999;
     if (hlActive) {
@@ -196,7 +198,8 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
     k = hashMix(k, ctx.scrollStep);
     k = hashMix(k, zoom);
     k = hashMix(k, ctx.bpmKey);
-    k = hashMix(k, punchOn ? ((uint64_t)(uint32_t)(punchX0 + 10000) | ((uint64_t)(uint32_t)(punchX1 + 10000) << 32)) : 0ULL);
+    k = hashMix(k, (uint64_t)(uint32_t)(cp0 + 2) | ((uint64_t)(uint32_t)(cp1 + 2) << 16) |
+                   ((uint64_t)(punchOn ? 1u : 0u) << 32));
     k = hashMix(k, (uint32_t)evColor | ((uint32_t)mt.recWindowActive << 16) | ((uint32_t)transport.mode << 24));
     k = hashMix(k, mt.overviewVersion);
     k = hashMix(k, mt.eventCount);
@@ -455,13 +458,12 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
       }
 
       // 3. Punch boundaries, region edit edges, and center playhead
-      if (punchOn) {
-        if (punchX0 >= 0 && punchX0 < innerW) {
-          s.drawDottedVLine(offX + punchX0, offY, innerH, COLOR_MIDI);
-        }
-        if (punchX1 >= 0 && punchX1 < innerW) {
-          s.drawDottedVLine(offX + punchX1, offY, innerH, COLOR_MIDI);
-        }
+      const uint16_t punchBarCol = punchOn ? COLOR_MIDI : COLOR_MIDI_PUNCH_DIM;
+      if (punchX0 >= 0 && punchX0 < innerW) {
+        s.drawDottedVLine(offX + punchX0, offY, innerH, punchBarCol);
+      }
+      if (punchX1 >= 0 && punchX1 < innerW) {
+        s.drawDottedVLine(offX + punchX1, offY, innerH, punchBarCol);
       }
       if (hlActive) {
         if (hlX0 >= 0 && hlX0 < innerW) {
@@ -759,11 +761,15 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
       pendingWaveEditTapMs = nowMs;
     }
   } else if (midiCell == MID_CELL_ARM) {
-    ArmMode next = (tr.armMode == ArmMode::Off)      ? ArmMode::Record
-                 : (tr.armMode == ArmMode::Record)   ? ArmMode::Overdub
-                                                     : ArmMode::Off;
-    armMidiTrack(t, next);
-    uiForceRedraw();
+    if (shiftHeld) {
+      handleTogglePunchWindow();
+    } else {
+      ArmMode next = (tr.armMode == ArmMode::Off)      ? ArmMode::Record
+                   : (tr.armMode == ArmMode::Record)   ? ArmMode::Overdub
+                                                       : ArmMode::Off;
+      armMidiTrack(t, next);
+      uiForceRedraw();
+    }
   } else if (midiCell == MID_CELL_TRIG) {
     tr.trigMode = (tr.trigMode == TrigMode::Manual) ? TrigMode::Threshold : TrigMode::Manual;
     saveSessionWhenIdle();

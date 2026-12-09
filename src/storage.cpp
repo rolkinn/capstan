@@ -1008,6 +1008,7 @@ FLASHMEM static void resetSongToDefaults() {
   transport.loopEnabled = ps.loopEnabled;
   transport.punchInFrame = ps.punchInFrame;
   transport.punchOutFrame = ps.punchOutFrame;
+  syncInfoPunchWindowFromSettings();
 
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     Track &tr = tracks[t];
@@ -1079,12 +1080,19 @@ FLASHMEM static bool copyFileChunked(const char *srcPath, const char *dstPath, u
   return ok;
 }
 
+FLASHMEM static bool isTrackStemWavName(const char *fName) {
+  if (!fName || strncasecmp(fName, "TRACK", 5) != 0) return false;
+  if (fName[5] < '1' || fName[5] > '8') return false;
+  return strcasecmp(fName + 6, ".WAV") == 0;
+}
+
 FLASHMEM static void copySongSubfolder(const char *srcFolder, const char *dstFolder, const char *subName) {
   char srcSub[80], dstSub[80];
   snprintf(srcSub, sizeof(srcSub), "%s/%s/%s", SONGS_DIR, srcFolder, subName);
   snprintf(dstSub, sizeof(dstSub), "%s/%s/%s", SONGS_DIR, dstFolder, subName);
   if (!SD.sdfs.exists(srcSub)) return;
   if (!SD.sdfs.exists(dstSub)) SD.sdfs.mkdir(dstSub);
+  const bool skipTrackStems = (strcasecmp(subName, "AUDIO") == 0);
 
   FsFile dir = SD.sdfs.open(srcSub, O_RDONLY);
   if (!dir.isOpen()) return;
@@ -1095,7 +1103,8 @@ FLASHMEM static void copySongSubfolder(const char *srcFolder, const char *dstFol
     char fName[96] = {};
     ent.getName(fName, sizeof(fName));
     ent.close();
-    if (!isSub && fName[0] != '\0' && fSize > 0) {
+    if (!isSub && fName[0] != '\0' && fSize > 0 &&
+        !(skipTrackStems && isTrackStemWavName(fName))) {
       char sFile[176], dFile[176];
       snprintf(sFile, sizeof(sFile), "%s/%s", srcSub, fName);
       snprintf(dFile, sizeof(dFile), "%s/%s", dstSub, fName);
@@ -1106,6 +1115,7 @@ FLASHMEM static void copySongSubfolder(const char *srcFolder, const char *dstFol
 }
 
 FLASHMEM static void copySongInstrumentsSubfolder(const char *srcFolder, const char *dstFolder) {
+  copySongSubfolder(srcFolder, dstFolder, "AUDIO");
   copySongSubfolder(srcFolder, dstFolder, "INSTRUMENTS");
   copySongSubfolder(srcFolder, dstFolder, "MIDI");
   copySongSubfolder(srcFolder, dstFolder, "SAMPLES");
@@ -1635,6 +1645,7 @@ FLASHMEM bool loadSongByName(const char *name) {
   transport.loopEnabled = ps.loopEnabled;
   transport.punchInFrame = ps.punchInFrame;
   transport.punchOutFrame = ps.punchOutFrame;
+  syncInfoPunchWindowFromSettings();
 
   // Open audio track WAV files matching the saved song state
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
@@ -1915,7 +1926,26 @@ FLASHMEM bool storageCopyAudioRegionToClip(int srcTrack, uint32_t startFrame, ui
   return ok;
 }
 
-FLASHMEM bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t frameCount) {
+FLASHMEM static void reverseAudioFramesInBuf(void *buf, uint32_t count, bool isMono) {
+  if (count <= 1u) return;
+  if (isMono) {
+    uint16_t *p = reinterpret_cast<uint16_t *>(buf);
+    for (uint32_t i = 0, j = count - 1u; i < j; i++, j--) {
+      uint16_t tmp = p[i];
+      p[i] = p[j];
+      p[j] = tmp;
+    }
+  } else {
+    uint32_t *p = reinterpret_cast<uint32_t *>(buf);
+    for (uint32_t i = 0, j = count - 1u; i < j; i++, j--) {
+      uint32_t tmp = p[i];
+      p[i] = p[j];
+      p[j] = tmp;
+    }
+  }
+}
+
+FLASHMEM bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame, uint32_t frameCount, bool reverse) {
   if (dstTrack < 0 || dstTrack >= NUM_AUDIO_TRACKS || frameCount == 0 || destStartFrame >= MAX_REC_FRAMES) {
     return false;
   }
@@ -1946,15 +1976,31 @@ FLASHMEM bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame
   const bool isMono = isAudioTrackMono(dstTrack);
   uint32_t rem = framesToPaste;
   uint32_t curFrame = destStartFrame;
+  uint32_t clipEndCursor = frameCount;
   bool ok = true;
 
   while (rem > 0) {
     uint32_t n = min((uint32_t)CHUNK_FRAMES, rem);
     size_t clipBytes = (size_t)n * sizeof(uint32_t);
-    int rd = clipFile.read(chunk, clipBytes);
+    int rd = 0;
+    if (reverse) {
+      if (clipEndCursor < n) n = clipEndCursor;
+      if (n == 0) break;
+      clipBytes = (size_t)n * sizeof(uint32_t);
+      uint64_t clipPos = (uint64_t)(clipEndCursor - n) * sizeof(uint32_t);
+      if (clipFile.seekSet(clipPos)) {
+        rd = clipFile.read(chunk, clipBytes);
+      }
+      clipEndCursor -= n;
+    } else {
+      rd = clipFile.read(chunk, clipBytes);
+    }
     uint32_t got = (rd > 0) ? ((uint32_t)rd / sizeof(uint32_t)) : 0;
     if (got < n) {
       memset(chunk + got, 0, (n - got) * sizeof(uint32_t));
+    }
+    if (reverse) {
+      reverseAudioFramesInBuf(chunk, n, false);
     }
     if (isMono) {
       int16_t *mono = reinterpret_cast<int16_t *>(chunk);
@@ -1988,6 +2034,181 @@ FLASHMEM bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame
   rebuildTrackOverviewFromFile(dstTrack);
   prefillTrackStreams(transport.tapeFrame);
   songDirty = true;
+  return ok;
+}
+
+FLASHMEM bool storageReverseAudioRegion(int t, uint32_t startFrame, uint32_t endFrame) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+  endFrame = min(endFrame, (uint32_t)MAX_REC_FRAMES);
+  if (startFrame >= endFrame) return false;
+
+  Track &tr = tracks[t];
+  if (tr.recordedFrames == 0 || startFrame >= tr.recordedFrames) {
+    return true;
+  }
+  if (endFrame - startFrame <= 1u) {
+    return true;
+  }
+
+  ensureTrackWavOpen(t);
+  if (!tr.file.isOpen()) return false;
+
+  const uint64_t endBytePos = trackWavByteOffset(t, endFrame);
+  if (tr.file.fileSize() < endBytePos) {
+    if (!padTrackFileToBytePos(tr.file, endBytePos, false, t)) {
+      return false;
+    }
+  }
+  if (endFrame > tr.recordedFrames) {
+    tr.recordedFrames = endFrame;
+  }
+
+  const uint32_t bpf = audioTrackBytesPerFrame(t);
+  const bool isMono = isAudioTrackMono(t);
+  const uint32_t fullCapFrames = (uint32_t)(sizeof(chunk) / bpf);
+  const uint32_t halfBytes = (uint32_t)(sizeof(chunk) / 2u);
+  const uint32_t halfCapFrames = halfBytes / bpf;
+  uint8_t *bufLo = reinterpret_cast<uint8_t *>(chunk);
+  uint8_t *bufHi = reinterpret_cast<uint8_t *>(chunk) + halfBytes;
+
+  uint32_t lo = startFrame;
+  uint32_t hi = endFrame;
+  bool ok = true;
+
+  while (hi - lo > 1u) {
+    uint32_t rem = hi - lo;
+    if (rem <= fullCapFrames) {
+      size_t bytes = (size_t)rem * bpf;
+      uint64_t pos = trackWavByteOffset(t, lo);
+      int rd = tr.file.seekSet(pos) ? tr.file.read(bufLo, bytes) : 0;
+      uint32_t got = (rd > 0) ? ((uint32_t)rd / bpf) : 0u;
+      if (got < rem) {
+        memset(bufLo + (size_t)got * bpf, 0, (size_t)(rem - got) * bpf);
+      }
+      reverseAudioFramesInBuf(bufLo, rem, isMono);
+      if (!tr.file.seekSet(pos) || tr.file.write(bufLo, bytes) != bytes) {
+        ok = false;
+      }
+      break;
+    }
+
+    uint32_t n = halfCapFrames;
+    size_t bytes = (size_t)n * bpf;
+    uint64_t loPos = trackWavByteOffset(t, lo);
+    uint64_t hiPos = trackWavByteOffset(t, hi - n);
+
+    int rdLo = tr.file.seekSet(loPos) ? tr.file.read(bufLo, bytes) : 0;
+    uint32_t gotLo = (rdLo > 0) ? ((uint32_t)rdLo / bpf) : 0u;
+    if (gotLo < n) {
+      memset(bufLo + (size_t)gotLo * bpf, 0, (size_t)(n - gotLo) * bpf);
+    }
+
+    int rdHi = tr.file.seekSet(hiPos) ? tr.file.read(bufHi, bytes) : 0;
+    uint32_t gotHi = (rdHi > 0) ? ((uint32_t)rdHi / bpf) : 0u;
+    if (gotHi < n) {
+      memset(bufHi + (size_t)gotHi * bpf, 0, (size_t)(n - gotHi) * bpf);
+    }
+
+    reverseAudioFramesInBuf(bufLo, n, isMono);
+    reverseAudioFramesInBuf(bufHi, n, isMono);
+
+    if (!tr.file.seekSet(loPos) || tr.file.write(bufHi, bytes) != bytes ||
+        !tr.file.seekSet(hiPos) || tr.file.write(bufLo, bytes) != bytes) {
+      ok = false;
+      break;
+    }
+
+    lo += n;
+    hi -= n;
+  }
+
+  finalizeTrackWavFile(tr.file, tr.recordedFrames, t);
+  rebuildTrackOverviewFromFile(t);
+  prefillTrackStreams(transport.tapeFrame);
+  songDirty = true;
+  return ok;
+}
+
+FLASHMEM static void formatClipTimeTag(uint32_t frames, char *out, size_t sz) {
+  uint32_t totalMs = (uint32_t)(((uint64_t)frames * 1000ULL + (SAMPLE_RATE_HZ / 2u)) / SAMPLE_RATE_HZ);
+  uint32_t totalSec = totalMs / 1000u;
+  uint32_t ms = totalMs % 1000u;
+  uint32_t mm = totalSec / 60u;
+  uint32_t ss = totalSec % 60u;
+  snprintf(out, sz, "%02lum%02lu.%03lus",
+           (unsigned long)mm, (unsigned long)ss, (unsigned long)ms);
+}
+
+FLASHMEM bool storageExportAudioClipWav(int srcTrack, uint32_t startFrame, uint32_t endFrame) {
+  if (srcTrack < 0 || srcTrack >= NUM_AUDIO_TRACKS || startFrame >= endFrame) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+  endFrame = min(endFrame, (uint32_t)MAX_REC_FRAMES);
+  if (startFrame >= endFrame) return false;
+
+  const char *song = currentSongName();
+  if (!song || !song[0]) return false;
+  ensureSongAudioDir(song);
+
+  char aDir[64], t0Tag[20], t1Tag[20], outPath[144];
+  audioDirByName(song, aDir, sizeof(aDir));
+  formatClipTimeTag(startFrame, t0Tag, sizeof(t0Tag));
+  formatClipTimeTag(endFrame, t1Tag, sizeof(t1Tag));
+  snprintf(outPath, sizeof(outPath), "%s/A%d_%s-%s.wav",
+           aDir, srcTrack + 1, t0Tag, t1Tag);
+
+  FsFile outFile = SD.sdfs.open(outPath, O_RDWR | O_CREAT | O_TRUNC);
+  if (!outFile.isOpen()) return false;
+
+  const uint32_t totalFrames = endFrame - startFrame;
+  if (!writeWavHeader(outFile, totalFrames, srcTrack)) {
+    outFile.close();
+    SD.sdfs.remove(outPath);
+    return false;
+  }
+
+  Track &tr = tracks[srcTrack];
+  const uint32_t bpf = audioTrackBytesPerFrame(srcTrack);
+  const uint32_t batchCap = (uint32_t)(sizeof(chunk) / bpf);
+  uint32_t curFrame = startFrame;
+  bool ok = true;
+
+  while (curFrame < endFrame) {
+    uint32_t n = min(batchCap, endFrame - curFrame);
+    size_t bytes = (size_t)n * bpf;
+    uint32_t gotFrames = 0;
+    if (tr.file.isOpen() && curFrame < tr.recordedFrames) {
+      uint32_t avail = min(n, tr.recordedFrames - curFrame);
+      uint64_t bytePos = trackWavByteOffset(srcTrack, curFrame);
+      if (tr.file.seekSet(bytePos)) {
+        int rd = tr.file.read(chunk, (size_t)avail * bpf);
+        gotFrames = (rd > 0) ? ((uint32_t)rd / bpf) : 0u;
+      }
+    }
+    if (gotFrames < n) {
+      memset(reinterpret_cast<uint8_t *>(chunk) + (size_t)gotFrames * bpf,
+             0, (size_t)(n - gotFrames) * bpf);
+    }
+    if (outFile.write(chunk, bytes) != bytes) {
+      ok = false;
+      break;
+    }
+    curFrame += n;
+  }
+
+  if (ok) {
+    outFile.truncate();
+    outFile.sync();
+    outFile.close();
+    syncSdCard();
+  } else {
+    outFile.close();
+    SD.sdfs.remove(outPath);
+  }
   return ok;
 }
 
@@ -3039,8 +3260,7 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
   Track &tr = tracks[recTrk];
   if (!tr.file.isOpen()) return;
 
-  // Always latch `windowEntered` before computing `avail` so `readNow` and `writeTapeFrame`
-  // are never stale even if the Audio ISR entered the punch window during `fillTrackRing()`.
+  // Latch `windowEntered` first so `readNow` / `writeTapeFrame` are never stale.
   if (recording.windowEntered) {
     noInterrupts();
     recording.windowEntered = false;
@@ -3054,6 +3274,7 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
   }
 
   const bool rev = recording.reverse;
+  const uint32_t batchCap = flushAll ? CHUNK_FRAMES : (CHUNK_FRAMES / 2u);
   for (;;) {
     uint32_t limitNow = recording.activeInWindow ? transport.now : recording.endNow;
     int32_t avail = (int32_t)(limitNow - recording.readNow);
@@ -3077,11 +3298,11 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
       }
       avail = (int32_t)INPUT_FRAMES;
     }
-    if (!flushAll && (uint32_t)avail < CHUNK_FRAMES) break;
+    if (!flushAll && (uint32_t)avail < batchCap) break;
 
     const uint32_t bpf = audioTrackBytesPerFrame(recTrk);
     const bool isMono = isAudioTrackMono(recTrk);
-    uint32_t n = min((uint32_t)avail, CHUNK_FRAMES);
+    uint32_t n = min((uint32_t)avail, batchCap);
     if (rev) {
       if (recording.writeTapeFrame == 0xFFFFFFFFu) {
         recording.readNow = limitNow;
@@ -3141,7 +3362,17 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
       }
       songDirty = true;
     }
-    if (!flushAll) break;
+    if (!flushAll) {
+      midiSeqFastService();
+      samplerServiceActiveStreams(true);
+      sf2ServiceStreams(true);
+      break;
+    }
+    if (transport.mode == TransportMode::Running) {
+      midiSeqFastService();
+      samplerServiceActiveStreams(true);
+      sf2ServiceStreams(true);
+    }
   }
 }
 
@@ -3559,8 +3790,11 @@ FLASHMEM void serviceStorage() {
   }
 
   // 2. Top up all playing audio track and sampler ring buffers
-  samplerServiceActiveStreams();
-  sf2ServiceStreams();
+  const bool recBusy = (recording.mode == Recording::Active ||
+                        recording.mode == Recording::Finishing ||
+                        recording.windowExited);
+  samplerServiceActiveStreams(recBusy);
+  if (recBusy) sf2ServiceStreams(true); else sf2ServiceStreams();
   samplerServiceStreams();
   if (transport.mode == TransportMode::Running) {
     int chunks = (abs((int)transport.speedQuarter) > DEFAULT_SPEED_QUARTER) ? 2 : 1;

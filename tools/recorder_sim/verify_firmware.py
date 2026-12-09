@@ -213,11 +213,11 @@ def verify_dma_and_storage_source_invariants():
         and "openInstBrowser(" in instruments_cpp
         and "openSysPresetsModal(" in instruments_cpp
         and "openTypePresetModal(" in instruments_cpp
-        and all(act in page_inst_cpp for act in ("INST_ROW_ACT_COPY", "INST_ROW_ACT_PASTE", "INST_ROW_ACT_NEW", "INST_ROW_ACT_CLR"))
+        and all(act in page_inst_cpp for act in ("INST_ROW_ACT_EDIT", "INST_ROW_ACT_COPY", "INST_ROW_ACT_PASTE", "INST_ROW_ACT_NEW", "INST_ROW_ACT_CLR"))
         and "INST_ROW_ACT_LOAD" not in page_inst_cpp
         and all(lbl in page_inst_type_cpp for lbl in ('"Load song preset..."', '"Load global preset..."'))
         and '"SAVE NAME"' in ui_cpp
-        and all(lbl in page_inst_edit_cpp for lbl in ('"LOAD"', '"SAVE TO..."', '"SONG"', '"PRESET"'))
+        and all(lbl in page_inst_edit_cpp for lbl in ('"LOAD"', '"SAVE TO..."', '"SONG PRESET"', '"GLOBAL PRESET"'))
         and "PRESET:" not in page_inst_edit_cpp,
         "Instrument files save to <Song>/INSTRUMENTS and /Capstan/INSTRUMENT_PRESETS with COPY/PASTE/NEW/CLR rows, Type page preset loaders, LOAD/SAVE TO... UI, SAVE NAME keyboard, and SD file browser",
     )
@@ -593,10 +593,13 @@ def verify_dma_and_storage_source_invariants():
             '"COPY"',
             '"CUT"',
             '"PASTE"',
+            '"PASTE REV"',
             '"DUPL"',
+            '"REV"',
             '"CLR"',
             '"CROP"',
             '"TRIM"',
+            '"EXPORT AUDIO CLIP"',
             '"LOAD AUDIO CLIP"',
         ))
         and "QUANT_REVEAL_MS = 1500" in track_edit_cpp
@@ -606,6 +609,8 @@ def verify_dma_and_storage_source_invariants():
         and "minEndOneMsAfterStart(" in track_edit_cpp
         and "storageCopyAudioRegionToClip(" in storage_cpp
         and "storagePasteAudioClipToTrack(" in storage_cpp
+        and "storageReverseAudioRegion(" in storage_cpp
+        and "storageExportAudioClipWav(" in storage_cpp
         and "storageLoadWavFileToTrack(" in storage_cpp
         and "storageDeleteAudioRegion(" in storage_cpp
         and "storageCropAudioRegion(" in storage_cpp

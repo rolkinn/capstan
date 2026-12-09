@@ -22,15 +22,16 @@ enum TrackEditOpId : uint8_t {
   TE_OP_CUT         = 6,
   TE_OP_PASTE       = 7,
   TE_OP_DUPL        = 8,
-  TE_OP_DEL         = 9,
-  TE_OP_CROP        = 10,
-  TE_OP_TRIM        = 11,
-  TE_OP_CLR_NOTES   = 12,
-  TE_OP_CLR_CC_PB   = 13,
-  TE_OP_CLR_ALL     = 14,
-  TE_OP_EXPORT_CLIP = 15,
-  TE_OP_LOAD_CLIP   = 16,
-  TE_OP_COUNT       = 17
+  TE_OP_REV         = 9,
+  TE_OP_DEL         = 10,
+  TE_OP_CROP        = 11,
+  TE_OP_TRIM        = 12,
+  TE_OP_CLR_NOTES   = 13,
+  TE_OP_CLR_CC_PB   = 14,
+  TE_OP_CLR_ALL     = 15,
+  TE_OP_EXPORT_CLIP = 16,
+  TE_OP_LOAD_CLIP   = 17,
+  TE_OP_COUNT       = 18
 };
 
 struct TrackEditContext {
@@ -63,6 +64,7 @@ bool trackEditGetHighlight(Page page, int track,
 // Lifecycle & input handlers
 void trackEditEnter(Page page, int track);
 void trackEditToggleEndpoint();
+void trackEditMatchPunchWindow();
 void trackEditOnPlayheadAdjusted();
 void trackEditOpenActionMenu();
 void trackEditBeginPastePositioning(int targetTrack);

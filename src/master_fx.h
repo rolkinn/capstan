@@ -149,6 +149,7 @@ struct LookaheadMonitorLimiter {
 // plus per-instrument warm oversaturated Drive distortion.
 constexpr int CHORUS_BUF_LEN = 688; // ~15.6 ms max delay capacity at 44.1 kHz
 void resetInstFxState();
+void resetInstBusFxTanks();
 void resetInstDriveState(int instIdx);
 float processInstDriveSample(int instIdx, uint8_t drivePct, float x);
 float processInstDriveChannelSample(int instIdx, int ch, uint8_t drivePct, float x);

@@ -11,6 +11,7 @@
 #include "track_edit.h"
 #include "midi_perf.h"
 #include "midi_usb.h"
+#include "ui_help.h"
 #include <Arduino.h>
 #include <string.h>
 #include <math.h>
@@ -123,13 +124,55 @@ FLASHMEM bool isPunchOrLoopWindowActive() {
 }
 
 static bool punchBarBeatMode = false;
+static bool infoPunchWindowOpen = false;
+
+FLASHMEM bool isInfoPunchWindowVisible() {
+  return infoPunchWindowOpen;
+}
+
+FLASHMEM void setInfoPunchWindowVisible(bool visible) {
+  infoPunchWindowOpen = visible;
+  clampInfoCellSelection();
+}
+
+FLASHMEM void syncInfoPunchWindowFromSettings() {
+  infoPunchWindowOpen = isPunchOrLoopWindowActive();
+  clampInfoCellSelection();
+}
+
+FLASHMEM void onInfoPunchOrLoopToggled(bool enabledNow) {
+  if (enabledNow) {
+    infoPunchWindowOpen = true;
+  } else if (!isPunchOrLoopWindowActive()) {
+    infoPunchWindowOpen = false;
+  }
+  clampInfoCellSelection();
+}
+
+FLASHMEM void toggleInfoPunchWindow() {
+  const int perBox = punchBarBeatMode ? 5 : 3;
+  const bool nextOpen = !infoPunchWindowOpen;
+  auto remapCell = [&](int &cell) FLASHMEM {
+    if (nextOpen) {
+      cell = (cell >= 2) ? perBox : 0;
+    } else {
+      cell = (cell >= perBox) ? 2 : 0;
+    }
+  };
+  if (audioRow == INFO_ROW) remapCell(audioCell);
+  if (midiRow == INFO_ROW) remapCell(midiCell);
+  if (masterRow == MASTER_ROW_INFO) remapCell(masterCell);
+  infoPunchWindowOpen = nextOpen;
+  clampInfoCellSelection();
+  uiForceRedraw();
+}
 
 FLASHMEM bool isPunchBarBeatMode() {
   return punchBarBeatMode;
 }
 
 FLASHMEM int activeInfoCellCount() {
-  if (!isPunchOrLoopWindowActive()) return INFO_CELL_COUNT;
+  if (!infoPunchWindowOpen) return INFO_CELL_COUNT;
   return punchBarBeatMode ? PUNCH_INFO_BAR_CELL_COUNT : PUNCH_INFO_TIME_CELL_COUNT;
 }
 
@@ -138,7 +181,7 @@ FLASHMEM void togglePunchBarBeatMode() {
   punchBarBeatMode = !punchBarBeatMode;
   int newPerBox = punchBarBeatMode ? 5 : 3;
 
-  auto remapCell = [&](int &cell) {
+  auto remapCell = [&](int &cell) FLASHMEM {
     int box = (cell >= oldPerBox) ? 1 : 0;
     cell = box * newPerBox;
   };
@@ -406,6 +449,7 @@ FLASHMEM void setPage(Page p) {
   closeTypePresetModal();
   closeMidiNoteEditor();
   closeMidiPerfOverlay(false);
+  closeHelpOverlay();
   closeSongTuner();
   closeSongInputFx();
   trackEditReset();
@@ -771,12 +815,12 @@ FLASHMEM void clearTrackModalConfirm() {
   if (choice == 0) {
     ps.punchEnabled = !ps.punchEnabled;
     storageSyncLoopState();
-    clampInfoCellSelection();
+    onInfoPunchOrLoopToggled(ps.punchEnabled);
     saveSessionWhenIdle();
   } else if (choice == 1) {
     ps.loopEnabled = !ps.loopEnabled;
     storageSyncLoopState();
-    clampInfoCellSelection();
+    onInfoPunchOrLoopToggled(ps.loopEnabled);
     saveSessionWhenIdle();
   } else if (choice == 2) {
     applyPunchInWithAutoOut(ps, transport.tapeFrame, isPunchBarBeatMode());

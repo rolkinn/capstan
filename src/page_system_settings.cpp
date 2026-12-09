@@ -1550,11 +1550,7 @@ FLASHMEM void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_
       playlistPlayEditModUsed = true;
       playlistPlaySpeedQuarter = DEFAULT_SPEED_QUARTER;
       appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
-      if (transport.mode == TransportMode::Stopped) {
-        appSeekTape(0);
-      } else {
-        uiShowToast("SPEED: 1.00X");
-      }
+      uiShowToast("SPEED: 1.00X");
       uiForceRedraw();
       return;
     }

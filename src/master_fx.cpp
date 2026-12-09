@@ -2640,6 +2640,17 @@ FLASHMEM void resetInstFxState() {
   if (masterVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0) resetReverbUnit(verb);
 }
 
+FLASHMEM void resetInstBusFxTanks() {
+  uint32_t irq = saveIrq();
+  resetTapeChanSlice(instTape, instTape.baseLpAlpha);
+  restoreIrq(irq);
+  clearTapeUnitBuffers(instTape);
+  resetCompUnit(instComp);
+  if (masterChorPct == 0 && trackChorPct == 0 && inChorPct == 0) resetChorusUnit(chor);
+  if (masterDlyPct == 0  && trackDlyPct == 0  && inDlyPct == 0)  resetDelayUnit(dly);
+  if (masterVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0) resetReverbUnit(verb);
+}
+
 // Per-instrument DRIVE (0..100%): warm oversaturated analog distortion
 float processInstDriveChannelSample(int instIdx, int ch, uint8_t drivePct, float x) {
   if (drivePct == 0 || instIdx < 0 || instIdx >= INST_DRIVE_STATE_SLOTS) {
