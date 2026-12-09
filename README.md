@@ -1,16 +1,16 @@
-# Capstan: Audio + MIDI Tape Recorder Firmware for M8
+# Capstan: audio & MIDI tape recorder firmware for M8
 
-**Capstan** is a linear tape-style **4-stereo, 4-mono track audio recorder**, **8-track MIDI sequencer**, and **multi-engine synthesizer & sampler** firmware for the **M8 Model:01** and **M8 Model:02**.
+**Capstan** is a linear tape-style **4-stereo + 4-mono track audio recorder**, **8-track MIDI sequencer**, and **multi-engine synthesizer & sampler** firmware for the **M8 Model:01** and **M8 Model:02**.
 
 ### Get the latest release here: https://github.com/rolkinn/capstan/releases
 
 **Video tutorial:** video series coming soon
 
-## 1. Installing Pre-Built Firmware
+## 1. Installing Firmware
 
 Release builds provide two firmware images:
-- **`M8_Capstan_vX_Model01.hex`** — for **M8 Model:01** (Teensy 4.0, 320×240 display)
-- **`M8_Capstan_vX_Model02.hex`** — for **M8 Model:02** (Teensy MicroMod, 480×320 display)
+- **`M8_Capstan_vX_Model01.hex`** — for **M8 Model:01**
+- **`M8_Capstan_vX_Model02.hex`** — for **M8 Model:02**
 
 To flash onto your hardware:
 1. Install **TyUploader** if not already installed: https://github.com/Koromix/tytools/releases
@@ -23,29 +23,30 @@ Notes:
   - If coming from a different firmware, you may need to press the M8's reset button on the back. If TyUploader doesn't upload the Capstan .hex, use the reset button first then try again.
   - To revert back to a different firmware, simply use TyUploader again and choose the firmware you want to install.
 
-## 2. Key Features
+## 2. Main Features
 
-### 8-Track Linear Audio Tape Recorder
+### 8-Track Audio linear tape recorder
 - **4 Stereo (`A1`–`A4`) + 4 Mono (`A5`–`A8`) Audio Tracks**: Up to **666 seconds** (11 minutes, 6 seconds) per track of uncompressed 44.1 kHz 16-bit audio streamed directly to and from the SD card.
-- **Record, Overdub, per-track & Master Resampling**:
+- **Record, Overdub, per-track & Master Resampling**
 - **Track Editing**
 - **Variable Tape Speed & Reverse Playback**
-- **Punch-In/Out & Looping**
+- **Punch-In/Out recording & Looping**
 
-### 8-Track Linear MIDI Recorder & Piano Roll Editor (`480 PPQN`)
-- **8 MIDI Tracks (`M1`–`M8`)**: `Note On/Off`, `Velocity`, `Control Change (CC)`, and `Pitch Bend`.
+### 8-Track MIDI player and linear recorder
+- **8 MIDI Tracks (`M1`–`M8`)**: `480 PPQN` `Note On/Off`, `Velocity`, `Control Change (CC)`, and `Pitch Bend`.
 - **MIDI Routing**
 - **Piano Roll Editor**
+- **On-device chord input**: music theory helpers for scale degrees, chord progressions, voicings, inversions, and parallel key borrowed chords
 - **Track Editing & Standard `.mid` MIDI File support**
 
 ### 8-Slot Multi-Engine Synthesizer & Sampler
 - **32-voice** shared global polyphony (up to 8 voices per instrument) with per-instrument controls and FX.
 - Current instruments include:
-  1. **2-op FM synth**
-  2. **Phase Distortion synth**
-  3. **Noise Texture Drone synth**
-  4. **Sampler**: 48 sample keys (`C3`–`B6`) per sampler instance, with live audio-input sample recording.
-  5. **Soundfont sf2** player
+  - **2-op FM synth**
+  - **Phase Distortion synth**
+  - **Noise Texture Drone synth**
+  - **Sampler**: 48 sample keys (`C3`–`B6`) per sampler instance, with live audio-input sample recording.
+  - **Soundfont sf2** player
 
 ### Master Mixing, Effects, MIDI Mapping, & USB Connectivity
 - **Master Page Track Control**
@@ -57,7 +58,7 @@ Notes:
 
 ## 3. Navigation & Core Controls
 
-**Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls**
+### Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
 
 ## 4. SD Card Directory Structure (`/Capstan`)
 
