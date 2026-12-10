@@ -1,12 +1,14 @@
 # Capstan: audio & MIDI tape recorder firmware for M8
 
-**Capstan** is a linear tape-style 4-stereo + 4-mono track audio recorder, 8-track MIDI sequencer, and multi-engine synthesizer & sampler firmware for the M8 Model:01 and M8 Model:02.
+**Capstan** is a tape-style 8-track audio recorder, 8-track MIDI sequencer & recorder, and multi-engine synthesizer & sampler firmware for the M8 Model:01 and M8 Model:02 [^1].
 
 ### Get the latest release here: https://github.com/rolkinn/capstan/releases
 
-### On-device help: Press `UP`+`DOWN`+`LEFT`+`RIGHT` anywhere to show context specific help page and controls
-
-### Video tutorial: video series coming soon
+> [!TIP]
+> On-device help:  
+> Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
+>   
+> Video tutorials coming soon
 
 ## 1. Installing Firmware
 
@@ -15,15 +17,15 @@ Release builds provide two firmware images:
 - `M8_Capstan_vX.Y_Model02.hex` — for M8 Model:02
 
 To flash onto your M8:
-1. Install **TyUploader** if not already installed: https://github.com/Koromix/tytools/releases
-2. Connect your M8 to your computer over USB.
-3. Open **TyUploader**, and ensure your device is selected in the dropdown.
-4. Click Upload and choose the Capstan .hex file matching your hardware model (`Model01` or `Model02`).
-
-Notes:
-  - On first boot, Capstan automatically creates the `/Capstan` directory structure on the SD card without modifying any other folders/files on the card.
-  - If coming from a different firmware, you may need to press the M8's reset button on the back. If TyUploader doesn't upload the Capstan .hex, use the reset button first then try again.
-  - To revert back to a different firmware, simply use TyUploader again and choose the firmware you want to install.
+> 1. Install [TyUploader](https://github.com/Koromix/tytools/releases) if not already installed.
+> 2. Connect your M8 to your computer over USB.
+> 3. Open **TyUploader**, and ensure your device is selected in the dropdown.
+> 4. Click Upload and choose the Capstan .hex file matching your hardware model (`Model01` or `Model02`).
+>  
+> Notes:
+> - On first boot, Capstan automatically creates the `/Capstan` directory structure on the SD card without modifying any other folders/files on the card.
+> - If coming from a different firmware, you may need to press the M8's reset button on the back. If TyUploader doesn't upload the Capstan .hex, use the reset button first then try again.
+> - To revert back to a different firmware, simply use TyUploader again and choose the firmware you want to install.
 
 ## 2. Main Features
 
@@ -53,7 +55,7 @@ Notes:
 ### Master Mixing, Effects, MIDI Mapping, & USB Connectivity
 - Master Page Track Control
 - Master Page FX & EQ chain: `Chorus -> Delay -> Reverb -> Tape Saturator -> Compressor -> 3-Band Parametric EQ` (`LOW` `20–250 Hz`, `MID` `250 Hz–4.0 kHz`, `HIGH` `4.0–20.0 kHz`, `-24.0..+12.0 dB`).
-- Transport control, track mixer, navigation, & per-instrument MIDI CC Mapping with learn assignment.
+- MIDI CC mapping with learn assignment for transport control, audio/midi/master track mixing, navigation, & per-instrument controls.
 - Composite USB Device: USB Audio, USB MIDI, USB Serial, and USB Mass Storage Drive mode.
   - 2-channel stereo output: Master L/R
   - 2-channel stereo input
@@ -61,18 +63,22 @@ Notes:
 ## 3. Navigation & Core Controls
 
 Global controls:
-- SHIFT+U/D/L/R - navigate through pages
-- EDIT+U/D/L/R - change value
-- tap EDIT - when on a toggle button toggles on/off
-- OPT+EDIT - resets value to default or off
-- PLAY - start/stop playback
-- SHIFT+PLAY - reset playhead back to zero
-- OPT+U/D - navigate and snap playhead by beat
-- OPT+L/R - navigate playhead by milliseconds
-- (SHIFT+)OPT - cancel action, exit page
-- SHIFT+L - cancel action, exit page
+```
+- SHIFT+U/D/L/R   - navigate through pages
+- EDIT+U/D/L/R    - change value
+- tap EDIT        - when on a toggle button toggles on/off
+- OPT+EDIT        - resets value to default or off
+- PLAY            - start/stop playback
+- SHIFT+PLAY      - reset playhead back to zero
+- OPT+U/D         - navigate and snap playhead by beat
+- OPT+L/R         - navigate playhead by milliseconds
+- (SHIFT+)OPT     - cancel action, exit page
+- SHIFT+L         - cancel action, exit page
+```
 
-### Press `UP`+`DOWN`+`LEFT`+`RIGHT` anywhere to show context specific help page and controls
+> [!TIP]
+> On-device help:  
+> Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
 
 ## 4. SD Card Directory Structure
 
@@ -109,9 +115,11 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
 ## 5. Building from Source
 
 ### Prerequisites
+```
 - Python 3.9+
-- Arduino CLI (`arduino-cli` in `PATH`, `ARDUINO_CLI` environment variable, or installed via Arduino IDE 2.x)
-- Teensyduino 1.62.0 board package (`teensy:avr`) installed in Arduino CLI
+- Arduino CLI (arduino-cli in PATH, ARDUINO_CLI environment variable, or installed via Arduino IDE 2.x)
+- Teensyduino 1.62.0 board package (teensy:avr) installed in Arduino CLI
+```
 
 ### Build Commands
 The [`build_all.py`](build_all.py) script automatically applies the composite USB Teensy core patch from [`tools/teensy_msc/patch.py`](tools/teensy_msc/patch.py), compiles both hardware targets, and runs the automated verification suite ([`tools/recorder_sim/verify_firmware.py`](tools/recorder_sim/verify_firmware.py)):
@@ -138,3 +146,7 @@ See [`docs/architecture.md`](docs/architecture.md) and [`docs/HARDWARE.md`](docs
 ## Shoutouts:
 - [minusro's](https://github.com/minusro ) work done with their [L7 looping firmware](https://github.com/minusro/L7).
 - Silen Audio's [Infinite Flow](https://www.silen.software/products/infinite-flow) software synth.
+
+[^1]: This project is not supported by or endorsed in any way by [Dirtywave](https://dirtywave.com/).  
+There is no warranty or guarantees of support of any kind.  
+There is always some risk of unforeseen bugs or unintended results (however unlikely), so please use caution and understanding when installing this and other custom firmware projects.
