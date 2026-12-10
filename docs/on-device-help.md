@@ -19,7 +19,8 @@ TUNER
   - OPT+EDIT - reset back to 440 Hz
 
 TRANSPORT
-- tap EDIT - 4+ taps set BPM to tap tempo
+- SHIFT+U/D - when on AUDIO and MIDI pages first navigates cursor through main page area
+- tap EDIT - 4+ taps on BPM to set to tap tempo
 - 2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times
 - SHIFT+EDIT - on record button toggles punch in
 - OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point
@@ -29,6 +30,7 @@ TRANSPORT
 - OPT+EDIT - on play button resets to 1.0x fwrd playback
 
 AUDIO
+- SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages
 - 2xOPT - change timeline zoom (except when noted)
 - 2xOPT - on VOL/BAL cycles through track FX
 - 2xSHIFT - invoke CHORD/NOTE input tool
@@ -46,6 +48,7 @@ AUDIO
     - then EDIT again to confirm
 
 MIDI
+- SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages
 - 2xOPT - change timeline zoom (except when noted)
 - 2xEDIT - on track waveform to invoke piano roll editor
 - 2xSHIFT - invoke CHORD/NOTE input tool
@@ -62,7 +65,7 @@ MIDI
     - then EDIT again to confirm
 
 INSTRUMENT
-- SHIFT+R - go to instrument MIDI learn assignments
+- SHIFT+R/L - flip between instrument MIDI learn assignments and edit views
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - Currently available instruments:
   - 2-OP FM

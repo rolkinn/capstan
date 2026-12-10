@@ -37,7 +37,8 @@ PROGMEM static const char HELP_BODY_TUNER[] =
 
 PROGMEM static const char HELP_TITLE_TRANSPORT[] = "TRANSPORT";
 PROGMEM static const char HELP_BODY_TRANSPORT[] =
-    "0|tap EDIT - 4+ taps set BPM to tap tempo\n"
+    "0|SHIFT+U/D - when on AUDIO and MIDI pages first navigates cursor through main page area\n"
+    "0|tap EDIT - 4+ taps on BPM to set to tap tempo\n"
     "0|2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times\n"
     "0|SHIFT+EDIT - on record button toggles punch in\n"
     "0|OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point\n"
@@ -48,6 +49,7 @@ PROGMEM static const char HELP_BODY_TRANSPORT[] =
 
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
+    "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xOPT - on VOL/BAL cycles through track FX\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
@@ -66,6 +68,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
 
 PROGMEM static const char HELP_TITLE_MIDI[] = "MIDI";
 PROGMEM static const char HELP_BODY_MIDI[] =
+    "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xEDIT - on track waveform to invoke piano roll editor\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
@@ -83,7 +86,7 @@ PROGMEM static const char HELP_BODY_MIDI[] =
 
 PROGMEM static const char HELP_TITLE_INSTRUMENT[] = "INSTRUMENT";
 PROGMEM static const char HELP_BODY_INSTRUMENT[] =
-    "0|SHIFT+R - go to instrument MIDI learn assignments\n"
+    "0|SHIFT+R/L - flip between instrument MIDI learn assignments and edit views\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
     "0|Currently available instruments:\n"
     "1|2-OP FM\n"
