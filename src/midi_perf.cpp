@@ -142,7 +142,6 @@ FLASHMEM static void resetVoiceLeadRepeatState(bool clearCenter) {
 static int8_t padHeldNote[PAD_COUNT] = {-1, -1, -1, -1, -1, -1};
 static int8_t lastActivePadIdx = -1;
 static bool   lastShiftHeldInPlay = false;
-static bool   optHeldBeforeShift = false;
 static uint8_t playConsumedDirMask = 0;
 static bool    playConsumedOpt     = false;
 
@@ -648,8 +647,8 @@ FLASHMEM static void revoiceActiveGroup(const uint8_t *notes, int count) {
 }
 
 FLASHMEM static void resolveSixChordPad(int padIdx, bool shiftHeld, int &outDeg, bool &outBorrowed) {
-  if (shiftHeld && padIdx == 0) {
-    outDeg = 6; // SHIFT+L reaches 7th diatonic degree (viio / VII)
+  if (shiftHeld && padIdx == 5) {
+    outDeg = 6; // SHIFT+EDIT reaches 7th diatonic degree (viio / VII)
     outBorrowed = false;
     return;
   }
@@ -657,48 +656,57 @@ FLASHMEM static void resolveSixChordPad(int padIdx, bool shiftHeld, int &outDeg,
   outBorrowed = shiftHeld;
 }
 
-FLASHMEM static uint8_t resolveSamplerPadNote(int padIdx0To10, char *outLbl, size_t lblSz) {
+FLASHMEM static int resolveSamplerPadNote(int padIdx0To10, char *outLbl, size_t lblSz) {
   int smpInst = resolvedSamplerInstForTarget(perfTarget);
-  int bankShift = ((int)perfOctave - 4) * 6;
-
   if (smpInst >= 0) {
-    uint8_t popKeys[SAMPLER_NUM_KEYS];
-    int popCnt = 0;
-    for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
-      if (samplerHasSample(smpInst, k)) {
-        popKeys[popCnt++] = (uint8_t)k;
-      }
+    if (padIdx0To10 < 0 || padIdx0To10 >= SAMPLER_NUM_6PAD_BTNS) {
+      if (outLbl && lblSz > 0) outLbl[0] = '\0';
+      return -1;
     }
-    if (popCnt > 0) {
-      int wrapped = (padIdx0To10 + bankShift) % popCnt;
-      if (wrapped < 0) wrapped += popCnt;
-      int kIdx = popKeys[wrapped];
-      if (outLbl && lblSz > 0) {
+    int assignedKey = samplerGet6PadKey(smpInst, padIdx0To10);
+    if (assignedKey < 0 || assignedKey >= SAMPLER_NUM_KEYS) {
+      if (outLbl && lblSz > 0) outLbl[0] = '\0';
+      return -1;
+    }
+    int octShift = ((int)perfOctave - 4) * 12;
+    int kIdx = constrain(assignedKey + octShift, 0, SAMPLER_NUM_KEYS - 1);
+    if (outLbl && lblSz > 0) {
+      if (samplerHasSample(smpInst, kIdx)) {
         const char *sName = samplerSampleDisplayName(smpInst, kIdx);
-        snprintf(outLbl, lblSz, "%s", sName ? sName : samplerKeyNoteName(kIdx));
-        char *dot = strchr(outLbl, '.');
-        if (dot) *dot = '\0';
+        const char *ext = sName ? strrchr(sName, '.') : nullptr;
+        if (sName && ext && ext > sName) {
+          snprintf(outLbl, lblSz, "%.*s", (int)(ext - sName), sName);
+        } else {
+          snprintf(outLbl, lblSz, "%s", sName ? sName : samplerKeyNoteName(kIdx));
+        }
+      } else {
+        snprintf(outLbl, lblSz, "%s", samplerKeyNoteName(kIdx));
       }
-      return (uint8_t)(SAMPLER_BASE_NOTE + kIdx);
     }
+    return (int)SAMPLER_BASE_NOTE + kIdx;
   }
 
+  if (padIdx0To10 < 0) {
+    if (outLbl && lblSz > 0) outLbl[0] = '\0';
+    return -1;
+  }
   uint8_t note = (uint8_t)constrain((int)perfOctave * 12 + padIdx0To10, 0, 127);
   if (outLbl && lblSz > 0) {
     musicFormatNoteOctave(note, musicRoot(), musicScale(), outLbl, lblSz);
   }
-  return note;
+  return (int)note;
 }
 
-FLASHMEM static uint8_t resolveSixNoteOrSmpPad(int padIdx, bool shiftHeld, char *outLbl, size_t lblSz) {
-  int logicalIdx = shiftHeld ? (6 + ((padIdx == 5) ? 4 : padIdx)) : padIdx;
+FLASHMEM static int resolveSixNoteOrSmpPad(int padIdx, bool shiftHeld, char *outLbl, size_t lblSz) {
   if (perfMode == PERF_MODE_6PAD_NOTE) {
-    uint8_t n = musicScaleDegreeNote(logicalIdx, perfOctave, musicRoot(), musicScale());
+    int degIdx = !shiftHeld ? padIdx : ((padIdx == 5) ? 6 : (7 + padIdx));
+    uint8_t n = musicScaleDegreeNote(degIdx, perfOctave, musicRoot(), musicScale());
     if (outLbl && lblSz > 0) {
       musicFormatNoteOctave(n, musicRoot(), musicScale(), outLbl, lblSz);
     }
-    return n;
+    return (int)n;
   }
+  int logicalIdx = shiftHeld ? (6 + padIdx) : padIdx;
   return resolveSamplerPadNote(logicalIdx, outLbl, lblSz);
 }
 
@@ -755,6 +763,44 @@ FLASHMEM static void refreshActivePerfChordIfAny() {
   }
 }
 
+FLASHMEM static void shiftActiveNoteOrSmpOctave(int octDiff) {
+  if (octDiff == 0) return;
+  if (perfMode != PERF_MODE_6PAD_NOTE && perfMode != PERF_MODE_6PAD_SMP) return;
+  if ((!groupPhysicallyHeld && !groupLatched) || activeGroupCount == 0) return;
+
+  int smpInst = (perfMode == PERF_MODE_6PAD_SMP) ? resolvedSamplerInstForTarget(perfTarget) : -1;
+  int minNote = (smpInst >= 0) ? (int)SAMPLER_BASE_NOTE : 0;
+  int maxNote = (smpInst >= 0) ? ((int)SAMPLER_BASE_NOTE + SAMPLER_NUM_KEYS - 1) : 127;
+
+  if (groupPhysicallyHeld && !isPerfArticArp(perfArtic)) {
+    uint8_t newNotes[MAX_PERF_HELD];
+    int nCnt = 0;
+    for (int p = 0; p < PAD_COUNT; p++) {
+      if (padHeldNote[p] >= 0) {
+        int resolved = resolveSixNoteOrSmpPad(p, lastShiftHeldInPlay, nullptr, 0);
+        int nextN = (resolved >= 0) ? resolved : constrain((int)padHeldNote[p] + octDiff * 12, minNote, maxNote);
+        padHeldNote[p] = (int8_t)nextN;
+        if (nCnt < MAX_PERF_HELD) newNotes[nCnt++] = (uint8_t)nextN;
+      }
+    }
+    if (nCnt > 0) {
+      revoiceActiveGroup(newNotes, nCnt);
+      return;
+    }
+  }
+
+  for (int p = 0; p < PAD_COUNT; p++) {
+    if (padHeldNote[p] >= 0) {
+      padHeldNote[p] = (int8_t)constrain((int)padHeldNote[p] + octDiff * 12, minNote, maxNote);
+    }
+  }
+  uint8_t shifted[MAX_PERF_HELD];
+  for (int i = 0; i < (int)activeGroupCount; i++) {
+    shifted[i] = (uint8_t)constrain((int)activeGroupNotes[i] + octDiff * 12, minNote, maxNote);
+  }
+  revoiceActiveGroup(shifted, activeGroupCount);
+}
+
 FLASHMEM static void releaseUnlatchedGroup() {
   groupPhysicallyHeld = false;
   const bool oneShotFinished =
@@ -780,6 +826,10 @@ FLASHMEM bool isMidiPerfOverlayOpen() {
 
 FLASHMEM bool isMidiPerfSetupMode() {
   return perfOpen && perfSetupMode;
+}
+
+FLASHMEM bool isMidiPerfCompassMode() {
+  return perfMode == PERF_MODE_COMPASS;
 }
 
 FLASHMEM bool isMidiPerfBackgroundLatchActive() {
@@ -813,7 +863,6 @@ FLASHMEM void midiPerfStopAll() {
   compassChordCount = 0;
   activeCompassHarmonySlot = -1;
   activeCompassHarmonyBorr = false;
-  optHeldBeforeShift = false;
   playConsumedDirMask = 0;
   playConsumedOpt = false;
   resetVoiceLeadRepeatState(true);
@@ -837,7 +886,6 @@ FLASHMEM void openMidiPerfOverlay(Page fromPage) {
   entrySettleUntilMs = 0;
   diagSettleUntilMs = 0;
   lastShiftHeldInPlay = false;
-  optHeldBeforeShift = false;
   playConsumedDirMask = 0;
   playConsumedOpt = false;
   for (int i = 0; i < PAD_COUNT; i++) padHeldNote[i] = -1;
@@ -857,7 +905,6 @@ FLASHMEM void closeMidiPerfOverlay(bool silenceLatched) {
   pendingEntryDirMask = 0;
   entrySettleUntilMs = 0;
   diagSettleUntilMs = 0;
-  optHeldBeforeShift = false;
   for (int i = 0; i < PAD_COUNT; i++) {
     if (padHeldNote[i] >= 0) {
       if (!perfLatch) perfSoundNoteOff((uint8_t)padHeldNote[i]);
@@ -1295,12 +1342,6 @@ FLASHMEM static void handleCompassPlayInput(uint8_t now, uint32_t ms) {
 FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, uint8_t now) {
   const bool shiftHeld = (now & BTN_SHIFT) != 0;
   const bool playModHeld = (now & BTN_PLAY) != 0;
-  if (!shiftHeld || !(now & BTN_OPT)) {
-    optHeldBeforeShift = false;
-  } else if ((pressed & BTN_SHIFT) && !(pressed & BTN_OPT)) {
-    optHeldBeforeShift = true;
-  }
-  const bool shiftReservesOpt = shiftHeld && !optHeldBeforeShift;
   if (shiftHeld != lastShiftHeldInPlay) {
     lastShiftHeldInPlay = shiftHeld;
     uiForceRedraw();
@@ -1309,7 +1350,6 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
   if (perfMode == PERF_MODE_6PAD_CHORD) {
     // 1-finger chord pads: pressing any pad triggers its full chord
     for (int p = 0; p < PAD_COUNT; p++) {
-      if (shiftReservesOpt && p == 4) continue; // SHIFT then OPT is reserved for Exit
       if (p == 4 && (playModHeld || playConsumedOpt)) continue; // PLAY+OPT resets V.LEAD anchor
       if (playModHeld && p < 4) continue;       // PLAY+Dir adjusts live inversion/voicing
       if (p < 4 && (playConsumedDirMask & PAD_BITS[p])) continue;
@@ -1332,7 +1372,6 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     }
     uint8_t activePadMask = 0;
     for (int p = 0; p < PAD_COUNT; p++) {
-      if (shiftReservesOpt && p == 4) continue;
       if (p == 4 && (playModHeld || playConsumedOpt) && lastActivePadIdx != p) continue;
       if (playModHeld && p < 4 && lastActivePadIdx != p) continue;
       if (p < 4 && (playConsumedDirMask & PAD_BITS[p]) && lastActivePadIdx != p) continue;
@@ -1351,7 +1390,6 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     // Collect all held pads into the arpeggiator chord pool
     bool changed = false;
     for (int p = 0; p < PAD_COUNT; p++) {
-      if (shiftReservesOpt && p == 4) continue;
       if (p == 4 && (playModHeld || playConsumedOpt)) continue;
       if (playModHeld && p < 4) continue;
       if ((pressed & PAD_BITS[p]) || (released & PAD_BITS[p])) changed = true;
@@ -1361,13 +1399,14 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
     uint8_t heldList[MAX_PERF_HELD];
     int hCnt = 0;
     for (int p = 0; p < PAD_COUNT; p++) {
-      if (shiftReservesOpt && p == 4) continue;
       if (p == 4 && (playModHeld || playConsumedOpt) && lastActivePadIdx != p) continue;
       if (playModHeld && p < 4 && lastActivePadIdx != p) continue;
       if (now & PAD_BITS[p]) {
-        uint8_t n = resolveSixNoteOrSmpPad(p, shiftHeld, nullptr, 0);
-        if (hCnt < MAX_PERF_HELD) heldList[hCnt++] = n;
-        lastActivePadIdx = (int8_t)p;
+        int n = resolveSixNoteOrSmpPad(p, shiftHeld, nullptr, 0);
+        if (n >= 0) {
+          if (hCnt < MAX_PERF_HELD) heldList[hCnt++] = (uint8_t)n;
+          lastActivePadIdx = (int8_t)p;
+        }
       }
     }
     if (hCnt > 0) {
@@ -1394,19 +1433,20 @@ FLASHMEM static void handleSixPadPlayInput(uint8_t pressed, uint8_t released, ui
         anyChange = true;
       }
     }
-    if (shiftReservesOpt && p == 4) continue;
     if (p == 4 && (playModHeld || playConsumedOpt)) continue;
     if (playModHeld && p < 4) continue;
     if (pressed & PAD_BITS[p]) {
-      if (perfLatch && !groupPhysicallyHeld) {
-        perfReleaseAllSounding();
+      int n = resolveSixNoteOrSmpPad(p, shiftHeld, nullptr, 0);
+      if (n >= 0) {
+        if (perfLatch && !groupPhysicallyHeld) {
+          perfReleaseAllSounding();
+        }
+        padHeldNote[p] = (int8_t)n;
+        lastActivePadIdx = (int8_t)p;
+        groupLatched = perfLatch;
+        perfSoundNoteOn((uint8_t)n, perfVel);
+        anyChange = true;
       }
-      uint8_t n = resolveSixNoteOrSmpPad(p, shiftHeld, nullptr, 0);
-      padHeldNote[p] = (int8_t)n;
-      lastActivePadIdx = (int8_t)p;
-      groupLatched = perfLatch;
-      perfSoundNoteOn(n, perfVel);
-      anyChange = true;
     }
   }
   bool anyPadStillDown = false;
@@ -1471,8 +1511,12 @@ FLASHMEM void midiPerfSetupAdjust(int dx, int dy, int delta) {
       int totalTargets = NUM_MIDI_TRACKS + NUM_INSTRUMENTS;
       perfTarget = (uint8_t)(((int)perfTarget + delta + totalTargets) % totalTargets);
     } else if (setupCol == 2) {
+      int8_t prevOct = perfOctave;
       perfOctave = (int8_t)constrain((int)perfOctave + delta, 1, 6);
       musicResetVoiceLead(perfVLeadState);
+      if (perfOctave != prevOct) {
+        shiftActiveNoteOrSmpOctave((int)perfOctave - (int)prevOct);
+      }
       refreshActivePerfChordIfAny();
     } else if (setupCol == 3) {
       perfVel = (uint8_t)constrain((int)perfVel + step, 10, 127);
@@ -1549,8 +1593,12 @@ FLASHMEM void midiPerfSetupReset() {
       midiPerfStopAll();
       perfTarget = defaultPerfTargetForPage(currentPage());
     } else if (setupCol == 2) {
+      int8_t prevOct = perfOctave;
       perfOctave = 4;
       musicResetVoiceLead(perfVLeadState);
+      if (perfOctave != prevOct) {
+        shiftActiveNoteOrSmpOctave((int)perfOctave - (int)prevOct);
+      }
       refreshActivePerfChordIfAny();
     } else if (setupCol == 3) {
       perfVel = 100;
@@ -1616,18 +1664,7 @@ FLASHMEM void midiPerfPlayLiveAdjust(int dx, int dy) {
         int octDiff = (int)nextOct - (int)perfOctave;
         perfOctave = nextOct;
         musicResetVoiceLead(perfVLeadState);
-        if (perfMode == PERF_MODE_6PAD_NOTE && (groupPhysicallyHeld || groupLatched) && activeGroupCount > 0) {
-          for (int p = 0; p < PAD_COUNT; p++) {
-            if (padHeldNote[p] >= 0) {
-              padHeldNote[p] = (int8_t)constrain((int)padHeldNote[p] + octDiff * 12, 0, 127);
-            }
-          }
-          uint8_t shifted[MAX_PERF_HELD];
-          for (int i = 0; i < (int)activeGroupCount; i++) {
-            shifted[i] = (uint8_t)constrain((int)activeGroupNotes[i] + octDiff * 12, 0, 127);
-          }
-          revoiceActiveGroup(shifted, activeGroupCount);
-        }
+        shiftActiveNoteOrSmpOctave(octDiff);
         changed = true;
       }
     }
@@ -1865,11 +1902,6 @@ FLASHMEM static void formatSixPadCell(int padIdx, bool shiftHeld,
   snprintf(outTag, tagSz, "%s", PAD_TAGS[padIdx]);
   outRom[0] = '\0';
 
-  if (shiftHeld && !optHeldBeforeShift && padIdx == 4) {
-    snprintf(outVal, valSz, "EXIT");
-    return;
-  }
-
   if (perfMode == PERF_MODE_6PAD_CHORD) {
     int deg = 0;
     bool borr = false;
@@ -1898,7 +1930,7 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
 
   uint64_t hk = hashInit();
   hk = hashMix(hk, (uint64_t)(20 + rowIdx) | ((uint64_t)perfMode << 8) |
-                   ((uint64_t)shiftHeld << 12) | ((uint64_t)optHeldBeforeShift << 13) |
+                   ((uint64_t)shiftHeld << 12) |
                    ((uint64_t)(lastActivePadIdx + 2) << 16) |
                    ((uint64_t)musicRoot() << 24) | ((uint64_t)musicScale() << 29) |
                    ((uint64_t)perfFlavor << 35) | ((uint64_t)perfOctave << 40) |
@@ -1906,6 +1938,13 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
   hk = hashMix(hk, (uint64_t)perfInvMode | ((uint64_t)perfArtic << 8));
   for (int p = 0; p < PAD_COUNT; p++) {
     hk = hashMix(hk, (uint64_t)(uint8_t)(padHeldNote[p] + 2));
+  }
+  int smpInstForHash = (perfMode == PERF_MODE_6PAD_SMP) ? resolvedSamplerInstForTarget(perfTarget) : -1;
+  if (smpInstForHash >= 0) {
+    hk = hashMix(hk, samplerKeyMask(smpInstForHash));
+    for (int b = 0; b < SAMPLER_NUM_6PAD_BTNS; b++) {
+      hk = hashMix(hk, (uint64_t)(uint8_t)(samplerGet6PadKey(smpInstForHash, b) + 2));
+    }
   }
   const int bandIdx = rowIdx;
   if (!full && hk == prevPerfBandKey[bandIdx]) return;
@@ -1917,10 +1956,10 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
   auto drawPadBox = [&](int padIdx, int x, int w) FLASHMEM {
     char tag[8], rom[10], val[16];
     formatSixPadCell(padIdx, shiftHeld, tag, sizeof(tag), rom, sizeof(rom), val, sizeof(val));
-    bool isExit = (shiftHeld && !optHeldBeforeShift && padIdx == 4);
-    bool hot = !isExit && ((padHeldNote[padIdx] >= 0) ||
+    bool assigned = (val[0] != '\0');
+    bool hot = assigned && ((padHeldNote[padIdx] >= 0) ||
                (lastActivePadIdx == padIdx && (groupPhysicallyHeld || groupLatched)));
-    drawPerfPadCell(s, x, w, rowH, tag, rom, val, false, hot, shiftHeld, isExit);
+    drawPerfPadCell(s, x, w, rowH, tag, rom, val, false, hot, shiftHeld, false);
   };
 
   if (rowIdx == 0) {
@@ -2120,7 +2159,12 @@ FLASHMEM void drawMidiPerfOverlay(bool full) {
     const int y6 = SY(206), h6 = SY(22);
     const char *hint = perfSetupMode
                            ? "2xSHIFT:PLAY   SHIFT+OPT:EXIT"
-                           : "SHIFT:ALT  2xSHIFT:SETUP  SHIFT+OPT:EXIT";
+                           : (perfMode == PERF_MODE_COMPASS)
+                                 ? "SHIFT:ALT  2xSHIFT:SETUP  SHIFT+OPT:EXIT"
+                                 : "SHIFT:ALT  2xSHIFT:SETUP  (EXIT IN SETUP)";
+    if (textWidth(hint) > ovW - SX(8)) {
+      hint = "SHIFT:ALT 2xSHIFT:SETUP (EXIT IN SETUP)";
+    }
     uint64_t hk = hashStr(hashInit(), hint);
     if (full || hk != prevPerfBandKey[6]) {
       prevPerfBandKey[6] = hk;

@@ -14,7 +14,7 @@
 
 // Firmware version formatted as "x.y" (updated only when explicitly requested)
 #ifndef CAPSTAN_VERSION
-#define CAPSTAN_VERSION "1.9"
+#define CAPSTAN_VERSION "2.0"
 #endif
 
 // Compile-time debug flag (0 in normal/release builds, 1 via `python build_all.py --debug`)
@@ -160,7 +160,7 @@ constexpr float GAIN_GLIDE_MS = 1.5f;
 constexpr float MASTER_GLIDE_MS = 15.0f;
 
 // Audio threshold range (dBFS)
-constexpr int MIN_THRESH_DB = -80, MAX_THRESH_DB = -6, DEFAULT_THRESH_DB = -60;
+constexpr int MIN_THRESH_DB = -80, MAX_THRESH_DB = -6, DEFAULT_THRESH_DB = -50;
 
 // WAV header offset (sector aligned)
 constexpr uint32_t WAV_DATA_OFFSET = 512;

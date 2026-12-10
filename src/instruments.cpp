@@ -2044,6 +2044,7 @@ FLASHMEM bool fmSynthSaveSong(FsFile &f) {
     fxExt.comp[i] = instCompPct[i];
   }
   if (f.write(&fxExt, sizeof(fxExt)) != (int)sizeof(fxExt)) return false;
+  if (!samplerSave6PadSongData(f)) return false;
   f.truncate();
   f.sync();
   return true;
@@ -2069,6 +2070,7 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
     samplerLoadSongData(f);
     instMidiMapLoadSongData(f);
     sf2LoadSongData(f);
+    uint64_t posBeforeFx = f.curPosition();
     DiskInstFxExtChunk fxExt{};
     int fxRd = f.read(&fxExt, sizeof(fxExt));
     if (fxRd == (int)sizeof(fxExt) && memcmp(fxExt.magic, "IFX1", 4) == 0 && fxExt.version == 1) {
@@ -2077,7 +2079,10 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
         instTapePct[i] = (uint8_t)constrain((int)fxExt.tape[i], 0, (int)INST_FX_MAX);
         instCompPct[i] = (uint8_t)constrain((int)fxExt.comp[i], 0, (int)INST_FX_MAX);
       }
+    } else if (fxRd > 0) {
+      f.seekSet(posBeforeFx);
     }
+    samplerLoad6PadSongData(f);
     return true;
   }
   if (df.version == 2) {
@@ -2154,6 +2159,9 @@ FLASHMEM static bool saveInstrumentFileToPath(int instIdx, const char *fullPath,
     fxExt.tape = instTapePct[instIdx];
     fxExt.comp = instCompPct[instIdx];
     ok = (f.write(&fxExt, sizeof(fxExt)) == (int)sizeof(fxExt));
+  }
+  if (ok) {
+    ok = samplerSave6PadSingleInstData(f, instIdx);
   }
   f.truncate();
   f.sync();
@@ -2243,11 +2251,17 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   } else {
     sf2ClearSlot(instIdx);
   }
+  uint64_t posBeforeFx = f.curPosition();
   DiskSingleInstFxExtChunk fxExt{};
   int fxRd = f.read(&fxExt, sizeof(fxExt));
   if (fxRd == (int)sizeof(fxExt) && memcmp(fxExt.magic, "IF1X", 4) == 0 && fxExt.version == 1) {
     instTapePct[instIdx] = (uint8_t)constrain((int)fxExt.tape, 0, (int)INST_FX_MAX);
     instCompPct[instIdx] = (uint8_t)constrain((int)fxExt.comp, 0, (int)INST_FX_MAX);
+  } else if (fxRd > 0) {
+    f.seekSet(posBeforeFx);
+  }
+  if ((InstType)patches[instIdx].type == InstType::Sampler) {
+    samplerLoad6PadSingleInstData(f, instIdx);
   }
   f.close();
   return true;
@@ -2574,7 +2588,8 @@ FLASHMEM void instPreviewPlayPress() {
 
   uint8_t note = instPreviewPickNote(slot);
   if (note == 0xFFu) return;
-  if (!fmSynthNoteOn(slot, note, 104, 0, true)) return;
+  uint8_t prevVel = (iType == InstType::Sampler) ? 127u : 104u;
+  if (!fmSynthNoteOn(slot, note, prevVel, 0, true)) return;
   instPreviewPlaySlot = (int8_t)slot;
   instPreviewPlayNote = note;
   instPreviewPlayHeld = true;

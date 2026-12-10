@@ -21,6 +21,7 @@ enum PerfArticMode : uint8_t {
 
 bool isMidiPerfOverlayOpen();
 bool isMidiPerfSetupMode();
+bool isMidiPerfCompassMode();
 bool isMidiPerfBackgroundLatchActive();
 const char *midiPerfHeaderTitle();
 

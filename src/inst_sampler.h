@@ -6,6 +6,7 @@ namespace looper {
 
 constexpr int SAMPLER_NUM_KEYS = 48;          // 4 octaves: C3..B6
 constexpr uint8_t SAMPLER_BASE_NOTE = 36;     // MIDI note 36 = C3 .. 83 = B6
+constexpr int SAMPLER_NUM_6PAD_BTNS = 12;     // 0..5: L,U,R,D,OPT,EDIT; 6..11: SHIFT+L,U,R,D,OPT,EDIT
 constexpr int SAMPLER_DIR_MAX = 96;           // Max directory path length (up to 95 chars)
 constexpr int SAMPLER_FILE_MAX = 44;          // Max .WAV filename length (up to 43 chars)
 constexpr int SAMPLER_PATH_MAX = 140;         // Combined full path buffer size
@@ -111,6 +112,14 @@ bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRelPath);
 void samplerClearKey(int instIdx, int keyIdx);
 bool samplerIsKeyPlaying(int instIdx, int keyIdx);
 
+// Per-slot 6-SMPLR button <-> piano key assignments (-1 = unassigned, 0..47 = keyIdx C3..B6)
+int samplerGet6PadKey(int instIdx, int btnIdx);
+int samplerGetKey6PadBtn(int instIdx, int keyIdx);
+void samplerSet6PadKey(int instIdx, int btnIdx, int keyIdx);
+bool samplerClearKey6Pad(int instIdx, int keyIdx);
+const char *sampler6PadShortChar(int btnIdx);
+bool sampler6PadIsShift(int btnIdx);
+
 // Slot lifecycle & clipboard hooks (called by instruments.cpp)
 void samplerResetAll();
 void samplerClearSlot(int instIdx);
@@ -136,6 +145,10 @@ bool samplerSaveSongData(FsFile &f);
 bool samplerLoadSongData(FsFile &f);
 bool samplerSaveSingleInstData(FsFile &f, int instIdx);
 bool samplerLoadSingleInstData(FsFile &f, int instIdx);
+bool samplerSave6PadSongData(FsFile &f);
+bool samplerLoad6PadSongData(FsFile &f);
+bool samplerSave6PadSingleInstData(FsFile &f, int instIdx);
+bool samplerLoad6PadSingleInstData(FsFile &f, int instIdx);
 
 // SD Card Sample Browser Modal state & actions
 constexpr int SAMPLER_BROWSER_VISIBLE_ROWS = 7;

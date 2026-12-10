@@ -1,0 +1,110 @@
+GLOBAL | TUNER | TRANSPORT | AUDIO | MIDI | INSTRUMENT | CHORD/NOTE INPUT | PIANO ROLL EDITOR | MASTER
+
+GLOBAL
+- SHIFT+U/D/L/R - navigate through pages
+- EDIT+U/D/L/R - change value
+- tap EDIT - when on a toggle button toggles on/off
+- OPT+EDIT - resets value to default or off
+- PLAY - start/stop playback
+- SHIFT+PLAY - reset playhead back to zero
+- OPT+U/D - navigate and snap playhead by beat
+- OPT+L/R - navigate playhead by milliseconds
+- (SHIFT+)OPT - cancel action, exit page
+- SHIFT+L - cancel action, exit page
+- U+D+L+R - opens context help
+
+TUNER
+- in A4 REF box:
+  - SHIFT+EDIT - uses SOURCE audio to set new reference pitch
+  - OPT+EDIT - reset back to 440 Hz
+
+TRANSPORT
+- tap EDIT - 4+ taps set BPM to tap tempo
+- 2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times
+- SHIFT+EDIT - on record button toggles punch in
+- OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point
+- SHIFT+EDIT - on << and >> buttons to seek playhead to punch/loop in and out points
+- EDIT+U/D - on play button will toggle between fwrd and rev 1.0x playback speeds
+- EDIT+L/R - on play button will change playback speed
+- OPT+EDIT - on play button resets to 1.0x fwrd playback
+
+AUDIO
+- 2xOPT - change timeline zoom (except when noted)
+- 2xOPT - on VOL/BAL cycles through track FX
+- 2xSHIFT - invoke CHORD/NOTE input tool
+- SHIFT+EDIT - on track header box will toggle punch recording on/off
+- SHIFT+OPT - start track editor selection. then:
+  - OPT - toggle between defining start/end points
+  - when selecting start/end - use cursor in top timeline bar to define point
+  - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
+  - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
+  - then SHIFT+OPT to confirm region and open track edit options
+  - OPT - at any point after this cancels operation
+  - if COPY/CUT chosen:
+    - use EDIT to select destination track
+    - then define start point
+    - then EDIT again to confirm
+
+MIDI
+- 2xOPT - change timeline zoom (except when noted)
+- 2xEDIT - on track waveform to invoke piano roll editor
+- 2xSHIFT - invoke CHORD/NOTE input tool
+- SHIFT+EDIT - on track header box will toggle punch recording on/off
+- SHIFT+OPT - start track editor selection. then:
+  - OPT - toggle between defining start/end points
+  - when selecting start/end - use cursor in top timeline bar to define point
+  - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
+  - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
+  - OPT - at any point after this cancels operation
+  - if COPY/CUT chosen:
+    - use EDIT to select destination track
+    - then define start point
+    - then EDIT again to confirm
+
+INSTRUMENT
+- SHIFT+R - go to instrument MIDI learn assignments
+- 2xSHIFT - invoke CHORD/NOTE input tool
+- Currently available instruments:
+  - 2-OP FM
+  - PHASE DIST
+  - SAMPLER
+  - NOISE TEXTURE DRONE
+  - SOUNDFONT
+
+CHORD/NOTE INPUT
+- 2xSHIFT - toggle between PLAY and SETUP views
+- COMPASS mode: maps keys combo to all 7 chord degrees
+- 6-CHORD mode: maps keys to chord degrees
+- 6-NOTE mode: maps keys to scale notes
+- 6-SMPLR mode: maps keys to sampler instr
+- COMPASS, 6-CHORD play modes:
+  - hold SHIFT - common borrowed chords from parallel keys
+  - PLAY+U/D - changes chord voicings
+  - PLAY+L/R - changes chord inversions and turn off v.lead
+  - PLAY+OPT - turns on v.lead and resets v.lead back to home position
+
+PIANO ROLL EDITOR
+- U/D/L/R - navigate cursor across grid
+- EDIT - start note placement
+  - L/R - change note length (hold SHIFT for larger adjustments)
+  - U/D - change note pitch
+  - SHIFT+U/D - change note velocity
+  - EDIT again to confirm note placement
+- if cursor on existing note:
+  - EDIT - allow changing note length and pitch
+  - OPT+EDIT - delete note
+  - SHIFT+EDIT - add note to multiselection
+    - EDIT+U/D/L/R - change all notes pitch and position
+- OPT+U/D - cycle through chord degrees
+- OPT+L - toggle bass note on/off
+- OPT+R - toggle extended note on/off
+- PLAY+U/D - cycle through chord voicings
+- PLAY+L/R - cycle through chord inversions
+- 2xSHIFT - open top quick bar
+- if cursor on empty space:
+  - OPT+EDIT - reset all chord/voicings to single note entry
+
+MASTER
+- 2xOPT - in track columns toggles between AUDIO and MIDI tracks
+- EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed
+- 2xOPT - in bottom FX/EQ row will toggle between FX/EQ

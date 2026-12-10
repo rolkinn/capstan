@@ -81,6 +81,17 @@ PROGMEM static const char HELP_BODY_MIDI[] =
     "2|then define start point\n"
     "2|then EDIT again to confirm\n";
 
+PROGMEM static const char HELP_TITLE_INSTRUMENT[] = "INSTRUMENT";
+PROGMEM static const char HELP_BODY_INSTRUMENT[] =
+    "0|SHIFT+R - go to instrument MIDI learn assignments\n"
+    "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
+    "0|Currently available instruments:\n"
+    "1|2-OP FM\n"
+    "1|PHASE DIST\n"
+    "1|SAMPLER\n"
+    "1|NOISE TEXTURE DRONE\n"
+    "1|SOUNDFONT\n";
+
 PROGMEM static const char HELP_TITLE_CHORD_INPUT[] = "CHORD/NOTE INPUT";
 PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
     "0|2xSHIFT - toggle between PLAY and SETUP views\n"
@@ -134,6 +145,7 @@ PROGMEM static const HelpPageDef HELP_PAGES[HELP_PAGE_COUNT] = {
   {HELP_TITLE_TRANSPORT,   HELP_BODY_TRANSPORT,   false},
   {HELP_TITLE_AUDIO,       HELP_BODY_AUDIO,       false},
   {HELP_TITLE_MIDI,        HELP_BODY_MIDI,        true},
+  {HELP_TITLE_INSTRUMENT,  HELP_BODY_INSTRUMENT,  true},
   {HELP_TITLE_CHORD_INPUT, HELP_BODY_CHORD_INPUT, true},
   {HELP_TITLE_PIANO_ROLL,  HELP_BODY_PIANO_ROLL,  true},
   {HELP_TITLE_MASTER,      HELP_BODY_MASTER,      false}
@@ -376,9 +388,10 @@ FLASHMEM static HelpPageId resolveHelpPageForCurrentContext() {
     }
   }
 
-  if (pg == Page::Audio)  return HELP_PAGE_AUDIO;
-  if (pg == Page::Midi)   return HELP_PAGE_MIDI;
-  if (pg == Page::Master) return HELP_PAGE_MASTER;
+  if (pg == Page::Audio)          return HELP_PAGE_AUDIO;
+  if (pg == Page::Midi)           return HELP_PAGE_MIDI;
+  if (pg == Page::InstrumentEdit) return HELP_PAGE_INSTRUMENT;
+  if (pg == Page::Master)         return HELP_PAGE_MASTER;
   return HELP_PAGE_GLOBAL;
 }
 

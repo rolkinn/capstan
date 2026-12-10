@@ -269,7 +269,7 @@ def verify_dma_and_storage_source_invariants():
         ))
         and "if (row == PSET_REC_SRC) return 2;" in page_song_cpp
         and "MIN_THRESH_DB = -80" in config_h
-        and "DEFAULT_THRESH_DB = -60" in config_h
+        and "DEFAULT_THRESH_DB = -50" in config_h
         and all(removed not in page_song_cpp for removed in (
             '"REC LINE/USB/INSTR"',
             '"AUDIO INPUT SOURCE"',
@@ -757,6 +757,72 @@ def verify_dma_and_storage_source_invariants():
         "Sampler instrument defines 48-key (C3..B6) scrollable horizontal keyboard, PRESS toggle (STOP/ONCE/REP/REPTHRU), SD WAV browser, and RAM1-staged streaming",
     )
 
+    midi_perf_cpp = (SRC_DIR / "midi_perf.cpp").read_text(encoding="utf-8")
+    check(
+        "SAMPLER_NUM_6PAD_BTNS = 12" in inst_sampler_h
+        and '"SPA1"' in inst_sampler_cpp
+        and '"SP1A"' in inst_sampler_cpp
+        and "samplerSave6PadSongData(" in instruments_cpp
+        and "samplerLoad6PadSongData(" in instruments_cpp
+        and "samplerSave6PadSingleInstData(" in instruments_cpp
+        and "samplerLoad6PadSingleInstData(" in instruments_cpp
+        and '"6-SMPLR assign:"' in page_inst_edit_cpp
+        and "samplerGetKey6PadBtn(" in page_inst_edit_cpp
+        and "samplerClearKey6Pad(" in page_inst_edit_cpp
+        and "samplerGet6PadKey(" in midi_perf_cpp
+        and "(EXIT IN SETUP)" in midi_perf_cpp,
+        "Sampler instrument integrates 12-pad 6-SMPLR assignments (SHIFT+EDIT assign modal w/ SHIFT+OPT, SH+L/U/R/D/O/E key badges, SPA1/SP1A persistence, and blank unassigned pads)",
+    )
+
+    ui_help_h = (SRC_DIR / "ui_help.h").read_text(encoding="utf-8")
+    ui_help_cpp = (SRC_DIR / "ui_help.cpp").read_text(encoding="utf-8")
+    check(
+        "HELP_PAGE_MIDI        = 4" in ui_help_h
+        and "HELP_PAGE_INSTRUMENT  = 5" in ui_help_h
+        and "HELP_PAGE_COUNT       = 9" in ui_help_h
+        and 'HELP_TITLE_INSTRUMENT[] = "INSTRUMENT"' in ui_help_cpp
+        and "{HELP_TITLE_INSTRUMENT,  HELP_BODY_INSTRUMENT,  true}" in ui_help_cpp
+        and "Page::InstrumentEdit) return HELP_PAGE_INSTRUMENT;" in ui_help_cpp,
+        "On-device context help includes INSTRUMENT page to the right of MIDI, invoked from InstrumentEdit",
+    )
+
+    help_doc_path = ROOT / "docs" / "on-device-help.md"
+    help_titles_map = dict(
+        re.findall(r'PROGMEM\s+static\s+const\s+char\s+(HELP_TITLE_\w+)\[\]\s*=\s*"([^"]+)";', ui_help_cpp)
+    )
+    help_bodies_map = {}
+    for body_sym, raw_lits in re.findall(
+        r'PROGMEM\s+static\s+const\s+char\s+(HELP_BODY_\w+)\[\]\s*=\s*((?:"[^"]*"\s*)+);', ui_help_cpp
+    ):
+        joined = "".join(s.replace("\\n", "\n") for s in re.findall(r'"([^"]*)"', raw_lits))
+        help_bodies_map[body_sym] = [ln for ln in joined.split("\n") if ln]
+    pages_block_m = re.search(r"HELP_PAGES\[HELP_PAGE_COUNT\]\s*=\s*\{(.*?)\};", ui_help_cpp, re.S)
+    page_pairs = (
+        re.findall(r"\{\s*(HELP_TITLE_\w+)\s*,\s*(HELP_BODY_\w+)\s*,", pages_block_m.group(1))
+        if pages_block_m
+        else []
+    )
+    expected_help_sections = [" | ".join(help_titles_map.get(t, "") for t, _ in page_pairs)]
+    for t_sym, b_sym in page_pairs:
+        sec_lines = [help_titles_map.get(t_sym, "")]
+        for item in help_bodies_map.get(b_sym, []):
+            if len(item) >= 2 and item[0] in "012" and item[1] == "|":
+                lvl = int(item[0])
+                sec_lines.append(("  " * lvl) + "- " + item[2:])
+            else:
+                sec_lines.append("- " + item)
+        expected_help_sections.append("\n".join(sec_lines))
+    expected_help_md = "\n\n".join(expected_help_sections).strip()
+    actual_help_md = (
+        help_doc_path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+        if help_doc_path.exists()
+        else ""
+    )
+    check(
+        len(page_pairs) == 9 and actual_help_md == expected_help_md,
+        "docs/on-device-help.md exists and matches src/ui_help.cpp page order, hierarchy, and content 1-to-1",
+    )
+
     # 1r. Noise Texture Drone Instrument (DRONE OSC + NOISE BED + CRACKLE & MOD)
     inst_nd_h = (SRC_DIR / "inst_noisedrone.h").read_text(encoding="utf-8")
     inst_nd_cpp = (SRC_DIR / "inst_noisedrone.cpp").read_text(encoding="utf-8")
@@ -918,7 +984,7 @@ def verify_dma_and_storage_source_invariants():
         and "4500.0f" in inst_fm2op_cpp
         and "4500.0f" in inst_pd_cpp
         and "4500.0f" in inst_nd_cpp
-        and "SAMPLER_VOICE_BASE_GAIN = 0.25f" in inst_smp_cpp
+        and "SAMPLER_VOICE_BASE_GAIN = 1.0f" in inst_smp_cpp
         and "declickRem" in inst_smp_cpp
         and "NUM_SAMPLER_STREAMS = 8" in inst_smp_cpp
         and '"OUT: OUTPUT LEVEL"' in page_inst_edit_cpp
@@ -1144,7 +1210,7 @@ def verify_wav_and_binary_headers():
         80,
         b"\x00" * 8,
     )
-    song_v3_trk = struct.pack("<bbBBbBBBB7sI", 80, 0, 0, 0, -60, 0, 0, 0, 0, b"\x00" * 7, 44100)
+    song_v3_trk = struct.pack("<bbBBbBBBB7sI", 80, 0, 0, 0, -50, 0, 0, 0, 0, b"\x00" * 7, 44100)
     check(
         len(song_v3_hdr) == 72
         and len(song_v3_trk) == 20
@@ -1363,6 +1429,13 @@ def verify_public_release_cleanliness():
         if not p.exists():
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
+        if p.name == "README.md":
+            text = re.sub(
+                r"^\[\^1\]:\s*This project is not supported by or endorsed in any way by .*$",
+                "",
+                text,
+                flags=re.M,
+            )
         for label, pat in forbidden:
             m = pat.search(text)
             if m:

@@ -818,7 +818,7 @@ FLASHMEM static void confirmSamplerBrowserSelection() {
   if (samplerBrowserConfirm()) {
     swallowModalKeys = true;
     saveSessionWhenIdle();
-    fmSynthAudition(instListCursor, (uint8_t)(SAMPLER_BASE_NOTE + targetKey), 110, 600);
+    fmSynthAudition(instListCursor, (uint8_t)(SAMPLER_BASE_NOTE + targetKey), 127, 600);
     if (!samplerIsKeyPlaying(instListCursor, targetKey)) {
       uiShowToast("WAV FORMAT ERR");
     }
@@ -945,7 +945,7 @@ FLASHMEM static void triggerSamplerKeyAuditionHold(uint32_t ms) {
   int keyIdx = constrain(fmEditCol, 0, SAMPLER_NUM_KEYS - 1);
   uint8_t note = (uint8_t)(SAMPLER_BASE_NOTE + keyIdx);
   if (samplerHasSample(instIdx, keyIdx)) {
-    fmSynthNoteOn(instIdx, note, 110);
+    fmSynthNoteOn(instIdx, note, 127);
     if (samplerIsKeyPlaying(instIdx, keyIdx)) {
       samplerHeldInst = instIdx;
       samplerHeldNote = (int)note;
@@ -1254,10 +1254,10 @@ FLASHMEM void pollKeys() {
 
     uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 85);
     if (activeDir) {
-      int step = ((activeDir & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
-                 ((activeDir & (BTN_UP | BTN_LEFT)) ? 1 : 0);
-      if (step != 0) {
-        samplerKeyModalMove(step);
+      int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
+      int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
+      if (dx != 0 || dy != 0) {
+        samplerKeyModalMove(dx, dy);
       }
     }
     if (pressed & BTN_EDIT) {
@@ -1692,9 +1692,11 @@ FLASHMEM void pollKeys() {
       optUsedAsModifier = true;
     }
 
-    // SHIFT then OPT: Close Live Performance Overlay (holding OPT first + pressing SHIFT must NOT exit)
-    if ((pressed & BTN_OPT) && (now & BTN_SHIFT) && !(pressed & BTN_SHIFT) &&
-        !(now & (BTN_EDIT | BTN_PLAY | DIR_MASK))) {
+    // SHIFT+OPT: Close Live Performance Overlay in Setup view or COMPASS Play view
+    const bool allowShiftOptExit = isMidiPerfSetupMode()
+        ? (((pressed & BTN_OPT) && (now & BTN_SHIFT)) || ((pressed & BTN_SHIFT) && (now & BTN_OPT)))
+        : (isMidiPerfCompassMode() && (pressed & BTN_OPT) && (now & BTN_SHIFT) && !(pressed & BTN_SHIFT));
+    if (allowShiftOptExit && !(now & (BTN_EDIT | BTN_PLAY | DIR_MASK))) {
       optUsedAsModifier = true;
       shiftUsedAsModifier = true;
       lastOptTapMs = 0;
@@ -2544,9 +2546,9 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
 
   if (isSamplerKeyModalOpen()) {
     if (!storageIsSamplerKeyRecordingOpen() && !effShift) {
-      int step = ((dirBit & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
-                 ((dirBit & (BTN_UP | BTN_LEFT)) ? 1 : 0);
-      if (step != 0) samplerKeyModalMove(step);
+      int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
+      int dy = ((dirBit & BTN_DOWN) ? 1 : 0) - ((dirBit & BTN_UP) ? 1 : 0);
+      if (dx != 0 || dy != 0) samplerKeyModalMove(dx, dy);
     }
     return;
   }

@@ -37,6 +37,11 @@ PROGMEM static const uint8_t SAMPLER_BLACK_KEY[12] = {
   0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0
 };
 
+PROGMEM static const char *const SAMPLER_6PAD_SHORT_CHARS[SAMPLER_NUM_6PAD_BTNS] = {
+  "L", "U", "R", "D", "O", "E",
+  "L", "U", "R", "D", "O", "E"
+};
+
 PROGMEM static const FmPatch SAMPLER_DEFAULT_PATCH = {
   "SMP_01", (uint8_t)InstType::Sampler, 0, (uint8_t)SamplerPressMode::Once,
   { { 0, 100, 100, 0, {0, 0, 0} },
@@ -54,6 +59,7 @@ static uint8_t samplerKeyDirIdx[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS];
 static char samplerKeyFile[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS][SAMPLER_FILE_MAX];
 static uint64_t samplerPopulatedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerFailedMask[NUM_INSTRUMENTS] = {};
+static int8_t samplerPadKey[NUM_INSTRUMENTS][SAMPLER_NUM_6PAD_BTNS];
 
 static constexpr const char *CLIP_SAMPLER_PATH = "/Capstan/_CLIPSMP.TMP";
 static int8_t clipboardSamplerSrcSlot = -1; // -1 = none, 0..7 = live slot, -2 = spilled to CLIP_SAMPLER_PATH
@@ -1338,6 +1344,11 @@ FLASHMEM static void spillClipboardIfSlot(int instIdx) {
       memcpy(stage, samplerKeyFile[instIdx][k], sizeof(stage));
       ok = (f.write(stage, sizeof(stage)) == (int)sizeof(stage));
     }
+    if (ok) {
+      int8_t padStage[SAMPLER_NUM_6PAD_BTNS];
+      memcpy(padStage, samplerPadKey[instIdx], sizeof(padStage));
+      ok = (f.write(padStage, sizeof(padStage)) == (int)sizeof(padStage));
+    }
     f.close();
     clipboardSamplerSrcSlot = ok ? -2 : -1;
   } else {
@@ -1408,6 +1419,63 @@ FLASHMEM void samplerClearKey(int instIdx, int keyIdx) {
   samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
 }
 
+FLASHMEM const char *sampler6PadShortChar(int btnIdx) {
+  if (btnIdx < 0 || btnIdx >= SAMPLER_NUM_6PAD_BTNS) return "";
+  return SAMPLER_6PAD_SHORT_CHARS[btnIdx];
+}
+
+FLASHMEM bool sampler6PadIsShift(int btnIdx) {
+  return btnIdx >= 6 && btnIdx < SAMPLER_NUM_6PAD_BTNS;
+}
+
+FLASHMEM int samplerGet6PadKey(int instIdx, int btnIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return -1;
+  if (btnIdx < 0 || btnIdx >= SAMPLER_NUM_6PAD_BTNS) return -1;
+  int k = (int)samplerPadKey[instIdx][btnIdx];
+  return (k >= 0 && k < SAMPLER_NUM_KEYS) ? k : -1;
+}
+
+FLASHMEM int samplerGetKey6PadBtn(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return -1;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return -1;
+  for (int b = 0; b < SAMPLER_NUM_6PAD_BTNS; b++) {
+    if ((int)samplerPadKey[instIdx][b] == keyIdx) return b;
+  }
+  return -1;
+}
+
+FLASHMEM void samplerSet6PadKey(int instIdx, int btnIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  if (btnIdx < 0 || btnIdx >= SAMPLER_NUM_6PAD_BTNS) return;
+  spillClipboardIfSlot(instIdx);
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) {
+    samplerPadKey[instIdx][btnIdx] = -1;
+    return;
+  }
+  for (int b = 0; b < SAMPLER_NUM_6PAD_BTNS; b++) {
+    if ((int)samplerPadKey[instIdx][b] == keyIdx) {
+      samplerPadKey[instIdx][b] = -1;
+    }
+  }
+  samplerPadKey[instIdx][btnIdx] = (int8_t)keyIdx;
+}
+
+FLASHMEM bool samplerClearKey6Pad(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return false;
+  bool cleared = false;
+  for (int b = 0; b < SAMPLER_NUM_6PAD_BTNS; b++) {
+    if ((int)samplerPadKey[instIdx][b] == keyIdx) {
+      if (!cleared) {
+        spillClipboardIfSlot(instIdx);
+        cleared = true;
+      }
+      samplerPadKey[instIdx][b] = -1;
+    }
+  }
+  return cleared;
+}
+
 FLASHMEM void samplerRemoveClipboardFile() {
   if (clipboardSamplerSrcSlot == -2) {
     clipboardSamplerSrcSlot = -1;
@@ -1425,6 +1493,7 @@ FLASHMEM void samplerResetAll() {
   memset(samplerKeyDirIdx, 0xFF, sizeof(samplerKeyDirIdx));
   memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
+  memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
   clipboardSamplerSrcSlot = -1;
   samplerRemoveClipboardFile();
 }
@@ -1436,6 +1505,7 @@ FLASHMEM void samplerClearSlot(int instIdx) {
   memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
   memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
   samplerPopulatedMask[instIdx] = 0;
+  memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
 }
 
 FLASHMEM void samplerCopySlot(int instIdx) {
@@ -1454,10 +1524,12 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
       memcpy(samplerKeyDirIdx[instIdx], samplerKeyDirIdx[clipboardSamplerSrcSlot], sizeof(samplerKeyDirIdx[instIdx]));
       memcpy(samplerKeyFile[instIdx], samplerKeyFile[clipboardSamplerSrcSlot], sizeof(samplerKeyFile[instIdx]));
       samplerPopulatedMask[instIdx] = samplerPopulatedMask[clipboardSamplerSrcSlot];
+      memcpy(samplerPadKey[instIdx], samplerPadKey[clipboardSamplerSrcSlot], sizeof(samplerPadKey[instIdx]));
     }
   } else if (clipboardSamplerSrcSlot == -2) {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
     memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
+    memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
     FsFile f = SD.sdfs.open(CLIP_SAMPLER_PATH, O_RDONLY);
     if (f.isOpen()) {
       f.read(samplerKeyDirIdx[instIdx], SAMPLER_NUM_KEYS);
@@ -1467,6 +1539,10 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
           memcpy(samplerKeyFile[instIdx][k], stage, sizeof(stage));
         }
       }
+      int8_t padStage[SAMPLER_NUM_6PAD_BTNS];
+      if (f.read(padStage, sizeof(padStage)) == (int)sizeof(padStage)) {
+        memcpy(samplerPadKey[instIdx], padStage, sizeof(padStage));
+      }
       f.close();
       SD.sdfs.remove(CLIP_SAMPLER_PATH);
     }
@@ -1475,6 +1551,7 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
     memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
     samplerPopulatedMask[instIdx] = 0;
+    memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
   }
   clipboardSamplerSrcSlot = -1;
   samplerRemoveClipboardFile();
@@ -1560,6 +1637,7 @@ FLASHMEM bool samplerLoadSongData(FsFile &f) {
   memset(samplerKeyDirIdx, 0xFF, sizeof(samplerKeyDirIdx));
   memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
+  memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
   if (!f.isOpen()) return false;
 
   uint64_t startPos = f.curPosition();
@@ -1709,6 +1787,120 @@ FLASHMEM bool samplerLoadSingleInstData(FsFile &f, int instIdx) {
   if (dirPoolOverflow) {
     uiShowToast("DIR POOL FULL");
     uiForceRedraw();
+  }
+  return true;
+}
+
+struct DiskSampler6PadSongChunk {
+  char magic[4];       // "SPA1"
+  uint16_t version;    // 1
+  uint8_t numInst;     // NUM_INSTRUMENTS (8)
+  uint8_t numBtns;     // SAMPLER_NUM_6PAD_BTNS (12)
+  int8_t padKey[NUM_INSTRUMENTS][SAMPLER_NUM_6PAD_BTNS];
+};
+
+struct DiskSampler6PadSingleChunk {
+  char magic[4];       // "SP1A"
+  uint16_t version;    // 1
+  uint8_t numBtns;     // SAMPLER_NUM_6PAD_BTNS (12)
+  uint8_t reserved;
+  int8_t padKey[SAMPLER_NUM_6PAD_BTNS];
+};
+
+FLASHMEM bool samplerSave6PadSongData(FsFile &f) {
+  if (!f.isOpen()) return false;
+  bool anySampler = false;
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if ((InstType)fmSynthPatch(i).type == InstType::Sampler) {
+      anySampler = true;
+      break;
+    }
+  }
+  if (!anySampler) return true;
+
+  DiskSampler6PadSongChunk chunk{};
+  memcpy(chunk.magic, "SPA1", 4);
+  chunk.version = 1;
+  chunk.numInst = (uint8_t)NUM_INSTRUMENTS;
+  chunk.numBtns = (uint8_t)SAMPLER_NUM_6PAD_BTNS;
+  memcpy(chunk.padKey, samplerPadKey, sizeof(chunk.padKey));
+  return f.write(&chunk, sizeof(chunk)) == (int)sizeof(chunk);
+}
+
+FLASHMEM bool samplerLoad6PadSongData(FsFile &f) {
+  memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
+  if (!f.isOpen()) return false;
+
+  uint64_t startPos = f.curPosition();
+  DiskSampler6PadSongChunk chunk{};
+  int hdrRd = f.read(&chunk, 8);
+  if (hdrRd < 8 || memcmp(chunk.magic, "SPA1", 4) != 0 || chunk.version != 1) {
+    if (hdrRd > 0) f.seekSet(startPos);
+    return true;
+  }
+
+  int instCnt = min((int)chunk.numInst, NUM_INSTRUMENTS);
+  int btnCnt = min((int)chunk.numBtns, SAMPLER_NUM_6PAD_BTNS);
+  for (int i = 0; i < (int)chunk.numInst; i++) {
+    int8_t rowBuf[32];
+    memset(rowBuf, 0xFF, sizeof(rowBuf));
+    int toRead = (int)chunk.numBtns;
+    int readPos = 0;
+    while (readPos < toRead) {
+      int step = min((int)sizeof(rowBuf), toRead - readPos);
+      if (f.read(rowBuf, step) != step) return true;
+      if (i < instCnt && readPos == 0) {
+        uint64_t usedKeys = 0;
+        bool isSmp = ((InstType)fmSynthPatch(i).type == InstType::Sampler);
+        for (int b = 0; b < min(step, btnCnt); b++) {
+          int k = (int)rowBuf[b];
+          if (isSmp && k >= 0 && k < SAMPLER_NUM_KEYS && !(usedKeys & (1ULL << k))) {
+            samplerPadKey[i][b] = (int8_t)k;
+            usedKeys |= (1ULL << k);
+          }
+        }
+      }
+      readPos += step;
+    }
+  }
+  return true;
+}
+
+FLASHMEM bool samplerSave6PadSingleInstData(FsFile &f, int instIdx) {
+  if (!f.isOpen() || instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+
+  DiskSampler6PadSingleChunk chunk{};
+  memcpy(chunk.magic, "SP1A", 4);
+  chunk.version = 1;
+  chunk.numBtns = (uint8_t)SAMPLER_NUM_6PAD_BTNS;
+  chunk.reserved = 0;
+  memcpy(chunk.padKey, samplerPadKey[instIdx], sizeof(chunk.padKey));
+  return f.write(&chunk, sizeof(chunk)) == (int)sizeof(chunk);
+}
+
+FLASHMEM bool samplerLoad6PadSingleInstData(FsFile &f, int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
+  if (!f.isOpen()) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+
+  uint64_t startPos = f.curPosition();
+  DiskSampler6PadSingleChunk chunk{};
+  int rd = f.read(&chunk, sizeof(chunk));
+  if (rd != (int)sizeof(chunk) || memcmp(chunk.magic, "SP1A", 4) != 0 || chunk.version != 1) {
+    if (rd > 0) f.seekSet(startPos);
+    return true;
+  }
+
+  uint64_t usedKeys = 0;
+  int btnCnt = min((int)chunk.numBtns, SAMPLER_NUM_6PAD_BTNS);
+  for (int b = 0; b < btnCnt; b++) {
+    int k = (int)chunk.padKey[b];
+    if (k >= 0 && k < SAMPLER_NUM_KEYS && !(usedKeys & (1ULL << k))) {
+      samplerPadKey[instIdx][b] = (int8_t)k;
+      usedKeys |= (1ULL << k);
+    }
   }
   return true;
 }
@@ -2098,8 +2290,8 @@ FLASHMEM __attribute__((noinline)) void samplerRenderPreviewBlock(int32_t *outL,
           wavPreviewStreamIdx = -1;
           streamOn = false;
         } else {
-          sampleL = ((int32_t)st->lastL) >> 1;
-          sampleR = ((int32_t)st->lastR) >> 1;
+          sampleL = (int32_t)st->lastL;
+          sampleR = (int32_t)st->lastR;
         }
       } else {
         uint32_t pk0 = st->ring[t & SAMPLER_RING_MASK];
@@ -2117,8 +2309,8 @@ FLASHMEM __attribute__((noinline)) void samplerRenderPreviewBlock(int32_t *outL,
         int32_t interpR = s0R + (((s1R - s0R) * frac) >> 16);
         st->lastL = (int16_t)interpL;
         st->lastR = (int16_t)interpR;
-        sampleL = interpL >> 1;
-        sampleR = interpR >> 1;
+        sampleL = interpL;
+        sampleR = interpR;
 
         st->fracFp += st->baseStepFp;
         uint32_t adv = st->fracFp >> 16;
@@ -2161,7 +2353,7 @@ FLASHMEM static void samplerValidatePatch(FmPatch &p) {
 }
 
 static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
-                               int32_t *outL, int32_t *outR, int numFrames) {
+                               int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   (void)p;
   uint32_t sIdx = v.opPhase[0];
   uint32_t sGen = v.opPhase[1];
@@ -2178,17 +2370,18 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
     return;
   }
 
+  const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
   uint32_t stepFp = st.baseStepFp;
   if (rt.pitchBendRatio != 1.0f) {
     stepFp = max(1u, (uint32_t)((float)stepFp * rt.pitchBendRatio + 0.5f));
   }
-  static constexpr float SAMPLER_VOICE_BASE_GAIN = 0.25f;
+  static constexpr float SAMPLER_VOICE_BASE_GAIN = 1.0f;
   const float voiceGain = v.velScale * SAMPLER_VOICE_BASE_GAIN;
 
   int startIdx = (v.startSampleOffset < (uint8_t)numFrames) ? (int)v.startSampleOffset : 0;
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
-    if (!instAdvanceVoiceEnvelopes(v)) {
+    if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
       st.active = false;
       st.prevOutL = 0;
       st.prevOutR = 0;
@@ -2241,7 +2434,7 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
     }
 
     float outSampleL = 0.0f, outSampleR = 0.0f;
-    instApplyVoiceStereoFilterAndAmp(v, rawL, rawR, voiceGain, outSampleL, outSampleR);
+    instApplyVoiceStereoFilterAndAmpWithRates(v, er, rawL, rawR, voiceGain, outSampleL, outSampleR);
     int32_t outSL = (int32_t)(outSampleL * 32768.0f);
     int32_t outSR = (int32_t)(outSampleR * 32768.0f);
     if (st.declickRem > 0) {

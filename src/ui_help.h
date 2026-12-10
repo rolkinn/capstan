@@ -8,10 +8,11 @@ enum HelpPageId : uint8_t {
   HELP_PAGE_TRANSPORT   = 2,
   HELP_PAGE_AUDIO       = 3,
   HELP_PAGE_MIDI        = 4,
-  HELP_PAGE_CHORD_INPUT = 5,
-  HELP_PAGE_PIANO_ROLL  = 6,
-  HELP_PAGE_MASTER      = 7,
-  HELP_PAGE_COUNT       = 8
+  HELP_PAGE_INSTRUMENT  = 5,
+  HELP_PAGE_CHORD_INPUT = 6,
+  HELP_PAGE_PIANO_ROLL  = 7,
+  HELP_PAGE_MASTER      = 8,
+  HELP_PAGE_COUNT       = 9
 };
 
 bool isHelpOverlayOpen();

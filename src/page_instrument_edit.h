@@ -17,7 +17,7 @@ bool isSamplerKeyModalOpen();
 uint8_t samplerKeyModalState();
 void openSamplerKeyModal(int instIdx, int keyIdx);
 void closeSamplerKeyModal();
-void samplerKeyModalMove(int delta);
+void samplerKeyModalMove(int dx, int dy);
 void samplerKeyModalConfirm();
 void drawSamplerKeyModal(bool full);
 

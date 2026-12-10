@@ -1100,10 +1100,10 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
     snprintf(disp, sizeof(disp), "%s%s", saveKeyboardBuf, (len < MAX_SONG_NAME_LEN) ? "_" : "");
     char countStr[12];
     snprintf(countStr, sizeof(countStr), "%d/%d", len, MAX_SONG_NAME_LEN);
-    const char *prompt = isInst ? "INST NAME:"
-                       : (tgt == KeyboardTarget::PlaylistNew) ? "PLAYLIST:"
-                       : (tgt == KeyboardTarget::PlaylistRename) ? "RENAME:"
-                                                                 : "SAVE AS:";
+    const char *prompt = isInst ? "INST NAME: "
+                       : (tgt == KeyboardTarget::PlaylistNew) ? "PLAYLIST: "
+                       : (tgt == KeyboardTarget::PlaylistRename) ? "RENAME: "
+                                                                 : "SAVE AS: ";
 
     uint64_t bk = hashStr(hashInit(), disp);
     bk = hashStr(bk, prompt);
@@ -1111,10 +1111,12 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
     if (full || bk != prevKbBannerKey) {
       prevKbBannerKey = bk;
       const int bw = SX(308), bh = SY(24);
+      const int promptX = SX(8);
+      const int dispX = promptX + textWidth(prompt) + FONT_GAP;
       Surface s(bw, bh);
       s.drawBox(DARK, ACCENT);
-      s.drawText(SX(8), TY(bh), prompt, LIGHT);
-      s.drawText(SX(86), TY(bh), disp, ACCENT);
+      s.drawText(promptX, TY(bh), prompt, LIGHT);
+      s.drawText(dispX, TY(bh), disp, ACCENT);
       int cw = textWidth(countStr);
       s.drawText(bw - SX(8) - cw, TY(bh), countStr, DIM);
       s.blit(SX(6), SY(28));

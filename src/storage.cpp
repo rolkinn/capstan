@@ -3222,7 +3222,7 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
   prefillTrackStreams(tf);
   midiSeqOnTransportStart(tf, bpm);
 
-  float threshLin = 0.0316f;
+  float threshLin = 0.003162278f;
   if (recTrk >= 0) {
     threshLin = expf((float)tracks[recTrk].threshDb * 0.115129255f);
   }

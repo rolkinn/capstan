@@ -89,7 +89,7 @@ struct Track {
   volatile bool solo = false;
   volatile AudioRecSrc recSrc = AudioRecSrc::Off;
   TrigMode trigMode = TrigMode::Manual;
-  int8_t threshDb = DEFAULT_THRESH_DB;             // -60 .. -6 dB
+  int8_t threshDb = DEFAULT_THRESH_DB;             // -80 .. -6 dB
 
   uint32_t recordedFrames = 0;                     // valid stereo frames on tape (0 .. MAX_REC_FRAMES)
   int8_t volume = VOLUME_UNITY;                    // 0 (off) .. VOLUME_MAX (100), default 80
@@ -161,7 +161,7 @@ struct Transport {
   // Threshold trigger state
   volatile bool waitAudioThresh = false;
   volatile bool waitMidiThresh = false;
-  volatile float audioThreshLinear = 0.0316f;      // linear amplitude threshold (0..1)
+  volatile float audioThreshLinear = 0.003162278f; // linear amplitude threshold (0..1)
 };
 
 struct Recording {
