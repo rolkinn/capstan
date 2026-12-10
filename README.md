@@ -78,7 +78,8 @@ Global controls:
 
 > [!TIP]
 > On-device help:  
-> Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls
+> Press `UP+DOWN+LEFT+RIGHT` anywhere to show context specific help page and controls  
+> these are also available to read here: [`docs/on-device-help.md`](docs/on-device-help.md)
 
 ## 4. SD Card Directory Structure
 
