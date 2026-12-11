@@ -469,9 +469,13 @@ FLASHMEM void drawTrackArmBadgeCell(int x, int y, int w, int h, int trackIdx,
     circleCol = COLOR_OVERDUB;
   }
 
+  const bool punchOn = (circleCol != 0) && songSettings().punchEnabled;
+  const uint16_t punchFg = sel ? pageAccent : LIGHT;
+
   uint64_t k = hashMix(hashInit(), (uint64_t)badgeBg | ((uint64_t)badgeFg << 16) |
                                        ((uint64_t)badgeBorder << 32) | ((uint64_t)circleCol << 48));
-  k = hashMix(k, (uint32_t)trackIdx);
+  k = hashMix(k, (uint64_t)(uint32_t)trackIdx | ((uint64_t)(punchOn ? 1u : 0u) << 32) |
+                     ((uint64_t)punchFg << 40));
   if (armTag && armTag[0]) {
     k = hashStr(k, armTag);
   }
@@ -485,20 +489,45 @@ FLASHMEM void drawTrackArmBadgeCell(int x, int y, int w, int h, int trackIdx,
   s.drawBox(badgeBg, badgeBorder);
   int tx = (w - textWidth(badge)) / 2;
   if (circleCol != 0) {
+    const int r = SY(3);
     if (armTag && armTag[0]) {
-      const int r = SY(3);
-      const int diam = 2 * r + 1;
-      const int gap = SX(2);
-      const int tagW = textWidth(armTag);
-      const int totW = diam + gap + tagW;
-      const int startX = max(PX + 1, (w - totW) / 2);
-      const int topY = SY(5);
-      s.drawCircle(startX + r, topY + FONT_H / 2, r, circleCol);
-      s.drawText(startX + diam + gap, topY, armTag, badgeFg);
+      if (punchOn) {
+        const int cx = w / 2;
+        const int barY = SY(3);
+        const int cy = barY + FONT_H / 2;
+        const int barW = textWidth("|");
+        const int leftX = max(PX + 1, cx - r - SX(2) - barW);
+        const int rightX = min(w - PX - 1 - barW, cx + r + SX(2));
+        s.drawCircle(cx, cy, r, circleCol);
+        s.drawText(leftX, barY, "|", punchFg);
+        s.drawText(rightX, barY, "|", punchFg);
+        s.drawText((w - textWidth(armTag)) / 2, SY(15), armTag, badgeFg);
+        s.drawText(tx, SY(27), badge, badgeFg);
+      } else {
+        const int diam = 2 * r + 1;
+        const int gap = SX(2);
+        const int tagW = textWidth(armTag);
+        const int totW = diam + gap + tagW;
+        const int startX = max(PX + 1, (w - totW) / 2);
+        const int topY = SY(5);
+        s.drawCircle(startX + r, topY + FONT_H / 2, r, circleCol);
+        s.drawText(startX + diam + gap, topY, armTag, badgeFg);
+        s.drawText(tx, SY(21), badge, badgeFg);
+      }
     } else {
-      s.drawCircle(w / 2, SY(10), SY(3), circleCol);
+      const int cx = w / 2;
+      const int cy = SY(10);
+      s.drawCircle(cx, cy, r, circleCol);
+      if (punchOn) {
+        const int barW = textWidth("|");
+        const int barY = cy - FONT_H / 2;
+        const int leftX = max(PX + 1, cx - r - SX(2) - barW);
+        const int rightX = min(w - PX - 1 - barW, cx + r + SX(2));
+        s.drawText(leftX, barY, "|", punchFg);
+        s.drawText(rightX, barY, "|", punchFg);
+      }
+      s.drawText(tx, SY(21), badge, badgeFg);
     }
-    s.drawText(tx, SY(21), badge, badgeFg);
   } else {
     s.drawText(tx, TY(h), badge, badgeFg);
   }

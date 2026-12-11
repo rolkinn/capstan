@@ -14,5 +14,6 @@ bool midiInIsSuspended();
 void midiInSongPosition(uint16_t pos16, uint32_t us, MidiSource from);
 void midiInService();
 void midiInResetClockState();
+uint8_t midiInFilterOutgoingTransport(uint8_t status, uint8_t portMask);
 bool midiClockFollowing();
 int midiFollowSource();

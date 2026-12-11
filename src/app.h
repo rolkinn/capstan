@@ -383,6 +383,8 @@ void appSetPlaybackSpeedQuarter(int speedQuarter);
 void appStepPlaybackSpeed(int deltaSteps);
 void appEnsureValidRecordingSpeed();
 void appSeekTape(uint32_t frame);
+void appResetShiftPlayCycle();
+void appCycleShiftPlayPlayhead();
 void appStepTape(int32_t deltaFrames);
 void appStepTapeMs(int32_t deltaMs);
 void appStepTapeBar32nd(int dir, int64_t fromFrame = -1);

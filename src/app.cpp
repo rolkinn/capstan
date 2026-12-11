@@ -1465,8 +1465,60 @@ FLASHMEM void appStepPlaybackSpeed(int deltaSteps) {
   appSetPlaybackSpeedQuarter(nextSq);
 }
 
+static uint8_t lastShiftPlayStage = 0;
+static uint32_t lastShiftPlayMs = 0;
+
+FLASHMEM void appResetShiftPlayCycle() {
+  lastShiftPlayMs = 0;
+}
+
 FLASHMEM void appSeekTape(uint32_t frame) {
   storageSeekTape(frame);
+}
+
+FLASHMEM void appCycleShiftPlayPlayhead() {
+  const SongSettings &ps = songSettings();
+  const uint32_t targets[3] = {
+    0u,
+    min(ps.punchInFrame, (uint32_t)MAX_REC_FRAMES),
+    min(ps.punchOutFrame, (uint32_t)MAX_REC_FRAMES)
+  };
+  const uint32_t cur = transport.tapeFrame;
+  const uint32_t nowMs = millis();
+  uint8_t nextStage = 0;
+
+  if (transport.mode == TransportMode::Running) {
+    if (lastShiftPlayMs != 0 && (uint32_t)(nowMs - lastShiftPlayMs) <= 2500u) {
+      uint8_t baseStage = (lastShiftPlayStage < 3u) ? lastShiftPlayStage : 0u;
+      uint32_t baseFrame = targets[baseStage];
+      nextStage = (uint8_t)((baseStage + 1u) % 3u);
+      for (int step = 0; step < 2 && targets[nextStage] == baseFrame; step++) {
+        nextStage = (uint8_t)((nextStage + 1u) % 3u);
+      }
+    } else {
+      nextStage = 0;
+    }
+  } else {
+    int curStage = -1;
+    for (int i = 0; i < 3; i++) {
+      if (cur == targets[i]) {
+        curStage = i;
+        break;
+      }
+    }
+    if (curStage < 0) {
+      nextStage = 0;
+    } else {
+      nextStage = (uint8_t)((curStage + 1) % 3);
+      for (int step = 0; step < 2 && targets[nextStage] == cur; step++) {
+        nextStage = (uint8_t)((nextStage + 1u) % 3u);
+      }
+    }
+  }
+
+  appSeekTape(targets[nextStage]);
+  lastShiftPlayStage = nextStage;
+  lastShiftPlayMs = nowMs ? nowMs : 1u;
 }
 
 FLASHMEM void appStepTape(int32_t deltaFrames) {

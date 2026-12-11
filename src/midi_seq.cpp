@@ -664,7 +664,7 @@ void midiSeqInputEvent(uint8_t status, uint8_t d1, uint8_t d2, uint8_t fromSourc
   restoreIrq(irq);
 
   if (triggeredStart) {
-    midiSendClockNow(0xFA);
+    midiSendClockNow((tf == 0) ? 0xFA : 0xFB);
   }
 
   // Immediate 250 us ISR Live MIDI Thru & Internal Synth dispatch for non-intercepted messages
@@ -802,7 +802,7 @@ FLASHMEM void midiSeqInjectLocalNote(int targetMidiTrack, int targetInstIdx, boo
   restoreIrq(irq);
 
   if (triggeredStart) {
-    midiSendClockNow(0xFA);
+    midiSendClockNow((tf == 0) ? 0xFA : 0xFB);
   }
 
   if (outDest > 0) {

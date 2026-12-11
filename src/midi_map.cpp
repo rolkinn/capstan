@@ -7,6 +7,7 @@
 #include "page_system_settings.h"
 #include "master_fx.h"
 #include "midi_in.h"
+#include "midi_perf.h"
 #include "track_edit.h"
 #include "instruments.h"
 #include "inst_fm2op.h"
@@ -694,7 +695,15 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
           midiNoteEditorCommitIfPlacing();
         }
         if (inputConsumeShiftForPlay()) {
-          appSeekTape(0);
+          appCycleShiftPlayPlayhead();
+          if (isMidiNoteEditorOpen()) {
+            midiNoteEditorSyncToPlayhead();
+          }
+          if (transport.mode == TransportMode::Stopped) {
+            midiPerfStopAll();
+          } else if (isMidiPerfOverlayOpen()) {
+            midiPerfOnTransportRewind();
+          }
           trackEditOnPlayheadAdjusted();
           uiForceRedraw();
         } else {
@@ -706,7 +715,15 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
           midiNoteEditorCommitIfPlacing();
         }
         if (inputConsumeShiftForPlay()) {
-          appSeekTape(0);
+          appCycleShiftPlayPlayhead();
+          if (isMidiNoteEditorOpen()) {
+            midiNoteEditorSyncToPlayhead();
+          }
+          if (transport.mode == TransportMode::Stopped) {
+            midiPerfStopAll();
+          } else if (isMidiPerfOverlayOpen()) {
+            midiPerfOnTransportRewind();
+          }
           trackEditOnPlayheadAdjusted();
           uiForceRedraw();
         } else if (transport.mode == TransportMode::Stopped) {

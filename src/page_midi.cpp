@@ -75,6 +75,70 @@ FLASHMEM static void cancelMidiPendingWaveMute() {
   pendingWaveEditTapMs = 0;
 }
 
+FLASHMEM static void toggleMidiWaveSolo(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  MidiTrack &mt = midiTracks[t];
+  const bool wasMuted = mt.muted;
+
+  bool onlyThisSolo = mt.solo;
+  if (onlyThisSolo) {
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      if (i != t && midiTracks[i].solo) {
+        onlyThisSolo = false;
+        break;
+      }
+    }
+    if (onlyThisSolo) {
+      for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+        if (tracks[i].solo) {
+          onlyThisSolo = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (onlyThisSolo && !wasMuted) {
+    mt.solo = false;
+  } else {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      tracks[i].solo = false;
+    }
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      midiTracks[i].solo = (i == t);
+    }
+    mt.muted = false;
+  }
+  midiSeqSilenceMutedTracks();
+  saveSessionWhenIdle();
+}
+
+FLASHMEM static void toggleMidiWaveMute(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  MidiTrack &mt = midiTracks[t];
+  if (mt.muted) {
+    mt.muted = false;
+  } else {
+    mt.muted = true;
+    mt.solo = false;
+    midiSeqSilenceMutedTracks();
+  }
+  saveSessionWhenIdle();
+}
+
+FLASHMEM static void toggleMidiWavePunchAndArm(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  SongSettings &ps = songSettings();
+  const bool bothOn = (midiTracks[t].armMode != ArmMode::Off) && ps.punchEnabled;
+  const bool enable = !bothOn;
+  if (ps.punchEnabled != enable) {
+    ps.punchEnabled = enable;
+    storageSyncLoopState();
+    onInfoPunchOrLoopToggled(enable);
+  }
+  armMidiTrack(t, enable ? ArmMode::Record : ArmMode::Off);
+}
+
 FLASHMEM static void applyPendingMidiWaveMute() {
   if (pendingWaveEditTapTrack < 0 || pendingWaveEditTapTrack >= NUM_MIDI_TRACKS) {
     cancelMidiPendingWaveMute();
@@ -84,9 +148,7 @@ FLASHMEM static void applyPendingMidiWaveMute() {
   cancelMidiPendingWaveMute();
   MidiTrack &tr = midiTracks[t];
   if (tr.eventCount > 0) {
-    tr.muted = !tr.muted;
-    if (tr.muted) midiSeqSilenceMutedTracks();
-    saveSessionWhenIdle();
+    toggleMidiWaveSolo(t);
   } else {
     armMidiTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
   }
@@ -136,6 +198,8 @@ FLASHMEM static void midiInvalidateCache() {
 
 FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx &ctx, bool full) {
   const MidiTrack &mt = midiTracks[t];
+  const bool anySolo = anyTrackSolo();
+  const bool silencedBySolo = anySolo && !mt.solo;
   const int y = SY(26) + visSlot * SY(41);
   const int h = SY(39);
   const bool rowSel = (midiRow == t);
@@ -145,7 +209,7 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
   // Cell 0: Track Badge & Arm Mode ("01".."08" + record circle when armed)
   if (staticDue || prevMidiTrackKey[visSlot][MID_CELL_ARM] == 0) {
     drawTrackArmBadgeCell(SX(2), y, SX(28), h, t, mt.armMode,
-                          mt.muted, selC == MID_CELL_ARM,
+                          mt.muted || silencedBySolo, selC == MID_CELL_ARM,
                           COLOR_MIDI, prevMidiTrackKey[visSlot][MID_CELL_ARM], full);
   }
 
@@ -190,6 +254,7 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
     uint16_t evColor = mt.muted ? DIM
                      : (mt.armMode == ArmMode::Record && mt.recWindowActive) ? COLOR_REC
                      : (mt.armMode == ArmMode::Overdub && mt.recWindowActive) ? COLOR_OVERDUB
+                     : silencedBySolo ? DIM
                      : COLOR_MIDI;
 
     uint64_t k = hashInit();
@@ -203,7 +268,10 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
     k = hashMix(k, (uint32_t)evColor | ((uint32_t)mt.recWindowActive << 16) | ((uint32_t)transport.mode << 24));
     k = hashMix(k, mt.overviewVersion);
     k = hashMix(k, mt.eventCount);
-    k = hashMix(k, (uint32_t)(mt.muted ? 1u : 0u) | ((uint32_t)musicRoot() << 4) | ((uint32_t)musicScale() << 10));
+    k = hashMix(k, (uint32_t)(mt.muted ? 1u : 0u) |
+                   ((uint32_t)(mt.solo ? 1u : 0u) << 1) |
+                   ((uint32_t)(silencedBySolo ? 1u : 0u) << 2) |
+                   ((uint32_t)musicRoot() << 4) | ((uint32_t)musicScale() << 10));
     k = hashMix(k, (uint64_t)mt.activeNoteMask[0] | ((uint64_t)mt.activeNoteMask[1] << 32));
     k = hashMix(k, (uint64_t)mt.activeNoteMask[2] | ((uint64_t)mt.activeNoteMask[3] << 32));
     k = hashMix(k, hlActive ? ((uint64_t)(uint32_t)(hlX0 + 10000) |
@@ -477,8 +545,11 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
       }
       s.fillRect(offX + playCol, offY, 1, innerH, mt.recWindowActive ? COLOR_REC : INK);
 
+      const bool hasLeftStatus = mt.muted || mt.solo || (mt.eventCount == 0);
       if (mt.muted) {
         s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "MUTED", DIM, BG);
+      } else if (mt.solo) {
+        s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "SOLO", COLOR_WARN, BG);
       } else if (mt.eventCount == 0) {
         s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "EMPTY", DIM, BG);
       }
@@ -489,7 +560,7 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
         char act[48];
         act[0] = '\0';
         size_t pos = 0;
-        const int maxTextW = cw - SX(10);
+        const int maxTextW = cw - (hasLeftStatus ? SX(48) : SX(10));
         for (uint8_t n = 0; n < 128; n++) {
           if (mt.activeNoteMask[n >> 5] & (1u << (n & 31))) {
             char noteName[8];
@@ -744,7 +815,11 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
   if (midiCell == MID_CELL_WAVE) {
     if (shiftHeld) {
       cancelMidiPendingWaveMute();
-      appSeekTape(0);
+      if (tr.eventCount > 0) {
+        toggleMidiWaveMute(t);
+      } else {
+        toggleMidiWavePunchAndArm(t);
+      }
       uiForceRedraw();
     } else {
       uint32_t nowMs = millis();
@@ -1103,6 +1178,13 @@ FLASHMEM void midiNoteEditorClearSelection() {
 FLASHMEM void midiNoteEditorFlushSelectionForPlay() {
   if (!noteEdActive || selNoteCount <= 0) return;
   commitSelectedNotes(true);
+}
+
+FLASHMEM void midiNoteEditorSyncToPlayhead() {
+  if (!noteEdActive || noteEdPlacing) return;
+  double totalBeats = framesToBeats(transport.tapeFrame, bpm);
+  int64_t maxIdx32 = max((int64_t)1, (int64_t)(framesToBeats(MAX_REC_FRAMES, bpm) * 8.0 + 1e-6));
+  noteEdIdx32 = constrain((int64_t)(totalBeats * 8.0 + 0.5), 0LL, maxIdx32 - 1LL);
 }
 
 FLASHMEM void openMidiNoteEditor(int track) {

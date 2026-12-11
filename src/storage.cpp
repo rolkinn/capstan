@@ -2845,6 +2845,7 @@ FLASHMEM static bool padTrackFileToBytePos(FsFile &f, uint64_t targetBytePos, bo
 }
 
 FLASHMEM void storageSeekTape(uint32_t tapeFrame) {
+  appResetShiftPlayCycle();
   tapeFrame = min(tapeFrame, MAX_REC_FRAMES);
   bool wasRunning = (transport.mode == TransportMode::Running);
   bool wasRecWindow = false;
@@ -3105,7 +3106,7 @@ FLASHMEM void storageSyncArmedAudioTrack() {
         transport.clockGridDirty = true;
         transport.mode = TransportMode::Running;
         transport.running = true;
-        midiSendNow(0xFA);
+        midiSendNow((curTf == 0) ? 0xFA : 0xFB);
       }
       interrupts();
     }
@@ -3160,27 +3161,24 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
   const bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
   const bool rev = (transport.speedQuarter < 0);
 
-  uint32_t maxContent = 0;
-  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
-    if (tracks[t].recordedFrames > maxContent) maxContent = tracks[t].recordedFrames;
-  }
-  for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
-    uint32_t cnt = 0;
-    const MidiEvent *evs = midiSeqEvents(t, cnt);
-    if (cnt > 0 && evs) {
-      uint32_t endF = midiTicksToFrames(evs[cnt - 1].tick, bpm);
-      if (endF > maxContent) maxContent = endF;
-    }
-  }
-
   if (rev) {
     if (tf >= MAX_REC_FRAMES) {
       tf = loopOn ? (transport.punchOutFrame > 0 ? (uint32_t)transport.punchOutFrame - 1u : 0u) : (MAX_REC_FRAMES - 1u);
-    } else if (anyArmed && transport.punchEnabled && tf < transport.punchOutFrame) {
-      tf = (transport.punchOutFrame > 0) ? ((uint32_t)transport.punchOutFrame - 1u) : 0u;
     } else if (loopOn && (tf <= transport.punchInFrame || tf >= transport.punchOutFrame)) {
       tf = (transport.punchOutFrame > 0) ? ((uint32_t)transport.punchOutFrame - 1u) : 0u;
     } else if (!loopOn && tf == 0) {
+      uint32_t maxContent = 0;
+      for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+        if (tracks[t].recordedFrames > maxContent) maxContent = tracks[t].recordedFrames;
+      }
+      for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
+        uint32_t cnt = 0;
+        const MidiEvent *evs = midiSeqEvents(t, cnt);
+        if (cnt > 0 && evs) {
+          uint32_t endF = midiTicksToFrames(evs[cnt - 1].tick, bpm);
+          if (endF > maxContent) maxContent = endF;
+        }
+      }
       if (maxContent > 0) {
         tf = min(maxContent, MAX_REC_FRAMES - 1u);
       } else if (anyArmed && transport.punchEnabled && transport.punchOutFrame > 0) {
@@ -3190,14 +3188,8 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
   } else {
     if (tf >= MAX_REC_FRAMES) {
       tf = loopOn ? (uint32_t)transport.punchInFrame : 0;
-    } else if (anyArmed && transport.punchEnabled && tf > transport.punchInFrame) {
-      tf = 0;
     } else if (loopOn && tf >= transport.punchOutFrame) {
       tf = transport.punchInFrame;
-    } else if (!anyArmed && !loopOn) {
-      if (maxContent > 0 && tf >= maxContent) {
-        tf = 0;
-      }
     }
   }
   transport.tapeFrame = tf;
@@ -3249,7 +3241,7 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
     transport.clockGridDirty = true;
     transport.mode = TransportMode::Running;
     transport.running = true;
-    midiSendNow(0xFA);
+    midiSendNow((tf == 0) ? 0xFA : 0xFB);
   }
   interrupts();
 }

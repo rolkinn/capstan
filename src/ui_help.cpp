@@ -12,7 +12,7 @@
 
 // ============================================================================
 // PROGMEM Help Page Titles & Structured Multi-Line Bodies (0 bytes in DTCM)
-// Format per line: "<indent 0..2>|<item text>\n"
+// Format per line: "<indent 0..3>|<item text>\n"
 // ============================================================================
 
 PROGMEM static const char HELP_TITLE_GLOBAL[] = "GLOBAL";
@@ -22,7 +22,7 @@ PROGMEM static const char HELP_BODY_GLOBAL[] =
     "0|tap EDIT - when on a toggle button toggles on/off\n"
     "0|OPT+EDIT - resets value to default or off\n"
     "0|PLAY - start/stop playback\n"
-    "0|SHIFT+PLAY - reset playhead back to zero\n"
+    "0|SHIFT+PLAY - cycle playhead: zero, punch/loop start, end\n"
     "0|OPT+U/D - navigate and snap playhead by beat\n"
     "0|OPT+L/R - navigate playhead by milliseconds\n"
     "0|(SHIFT+)OPT - cancel action, exit page\n"
@@ -31,12 +31,14 @@ PROGMEM static const char HELP_BODY_GLOBAL[] =
 
 PROGMEM static const char HELP_TITLE_TUNER[] = "TUNER";
 PROGMEM static const char HELP_BODY_TUNER[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|in A4 REF box:\n"
     "1|SHIFT+EDIT - uses SOURCE audio to set new reference pitch\n"
     "1|OPT+EDIT - reset back to 440 Hz\n";
 
 PROGMEM static const char HELP_TITLE_TRANSPORT[] = "TRANSPORT";
 PROGMEM static const char HELP_BODY_TRANSPORT[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|SHIFT+U/D - when on AUDIO and MIDI pages first navigates cursor through main page area\n"
     "0|tap EDIT - 4+ taps on BPM to set to tap tempo\n"
     "0|2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times\n"
@@ -49,43 +51,59 @@ PROGMEM static const char HELP_BODY_TRANSPORT[] =
 
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xOPT - on VOL/BAL cycles through track FX\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
     "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
-    "0|SHIFT+OPT - start track editor selection. then:\n"
-    "1|OPT - toggle between defining start/end points\n"
-    "1|when selecting start/end - use cursor in top timeline bar to define point\n"
-    "1|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
-    "1|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
-    "1|then SHIFT+OPT to confirm region and open track edit options\n"
-    "1|OPT - at any point after this cancels operation\n"
-    "1|if COPY/CUT chosen:\n"
-    "2|use EDIT to select destination track\n"
-    "2|then define start point\n"
-    "2|then EDIT again to confirm\n";
+    "0|on track waveform box with no recording:\n"
+    "1|EDIT - toggle arm recording on/off\n"
+    "1|SHIFT+EDIT - toggle punch+arm recording on/off\n"
+    "0|on track waveform box:\n"
+    "1|EDIT - toggle track SOLO on/off\n"
+    "1|SHIFT+EDIT - toggle track MUTED on/off\n"
+    "1|SHIFT+OPT - start track editor selection. then:\n"
+    "2|OPT - toggle between defining start/end points\n"
+    "2|when selecting start/end - use cursor in top timeline bar to define point\n"
+    "2|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
+    "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
+    "2|then SHIFT+OPT to confirm region and open track edit options\n"
+    "2|OPT - at any point after this cancels operation\n"
+    "2|if COPY/CUT chosen:\n"
+    "3|use EDIT to select destination track\n"
+    "3|then define start point\n"
+    "3|then EDIT again to confirm\n";
 
 PROGMEM static const char HELP_TITLE_MIDI[] = "MIDI";
 PROGMEM static const char HELP_BODY_MIDI[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xEDIT - on track waveform to invoke piano roll editor\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
     "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
-    "0|SHIFT+OPT - start track editor selection. then:\n"
-    "1|OPT - toggle between defining start/end points\n"
-    "1|when selecting start/end - use cursor in top timeline bar to define point\n"
-    "1|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
-    "1|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
-    "1|OPT - at any point after this cancels operation\n"
-    "1|if COPY/CUT chosen:\n"
-    "2|use EDIT to select destination track\n"
-    "2|then define start point\n"
-    "2|then EDIT again to confirm\n";
+    "0|on track waveform box with no recording:\n"
+    "1|EDIT - toggle arm recording on/off\n"
+    "1|SHIFT+EDIT - toggle punch+arm recording on/off\n"
+    "0|on track waveform box:\n"
+    "1|EDIT - toggle track SOLO on/off\n"
+    "1|SHIFT+EDIT - toggle track MUTED on/off\n"
+    "1|SHIFT+OPT - start track editor selection. then:\n"
+    "2|OPT - toggle between defining start/end points\n"
+    "2|when selecting start/end - use cursor in top timeline bar to define point\n"
+    "2|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
+    "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
+    "2|then SHIFT+OPT to confirm region and open track edit options\n"
+    "2|OPT - at any point after this cancels operation\n"
+    "2|if COPY/CUT chosen:\n"
+    "3|use EDIT to select destination track\n"
+    "3|then define start point\n"
+    "3|then EDIT again to confirm\n";
 
 PROGMEM static const char HELP_TITLE_INSTRUMENT[] = "INSTRUMENT";
 PROGMEM static const char HELP_BODY_INSTRUMENT[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|SHIFT+R/L - flip between instrument MIDI learn assignments and edit views\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
     "0|Currently available instruments:\n"
@@ -97,6 +115,7 @@ PROGMEM static const char HELP_BODY_INSTRUMENT[] =
 
 PROGMEM static const char HELP_TITLE_CHORD_INPUT[] = "CHORD/NOTE INPUT";
 PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|2xSHIFT - toggle between PLAY and SETUP views\n"
     "0|COMPASS mode: maps keys combo to all 7 chord degrees\n"
     "0|6-CHORD mode: maps keys to chord degrees\n"
@@ -110,6 +129,7 @@ PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
 
 PROGMEM static const char HELP_TITLE_PIANO_ROLL[] = "PIANO ROLL EDITOR";
 PROGMEM static const char HELP_BODY_PIANO_ROLL[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|U/D/L/R - navigate cursor across grid\n"
     "0|EDIT - start note placement\n"
     "1|L/R - change note length (hold SHIFT for larger adjustments)\n"
@@ -132,6 +152,7 @@ PROGMEM static const char HELP_BODY_PIANO_ROLL[] =
 
 PROGMEM static const char HELP_TITLE_MASTER[] = "MASTER";
 PROGMEM static const char HELP_BODY_MASTER[] =
+    "0|[see also pg1 GLOBAL help]\n"
     "0|2xOPT - in track columns toggles between AUDIO and MIDI tracks\n"
     "0|EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed\n"
     "0|2xOPT - in bottom FX/EQ row will toggle between FX/EQ\n";
@@ -264,7 +285,7 @@ FLASHMEM static int layoutHelpBody(const char *body, int scrollStart,
 
   while (*p != '\0') {
     int lvl = 0;
-    if (p[0] >= '0' && p[0] <= '2' && p[1] == '|') {
+    if (p[0] >= '0' && p[0] <= '3' && p[1] == '|') {
       lvl = p[0] - '0';
       p += 2;
     }
@@ -473,7 +494,7 @@ FLASHMEM void drawHelpOverlay(bool full) {
   const HelpPageDef &def = HELP_PAGES[pgIdx];
   const uint16_t accent = def.isMidiAccent ? COLOR_MIDI : ACCENT;
 
-  // 1. Top Help Page Switcher Banner: [ < TITLE >                1/8 ]
+  // 1. Top Help Page Switcher Banner: [ < TITLE >                1/9 ]
   uint64_t bk = hashStr(hashInit(), def.title);
   bk = hashMix(bk, (uint64_t)pgIdx | ((uint64_t)accent << 8));
   if (full || bk != prevHelpBannerKey) {

@@ -599,6 +599,8 @@ def verify_dma_and_storage_source_invariants():
             '"CLR"',
             '"CROP"',
             '"TRIM"',
+            '"EXPORT MIDI CLIP"',
+            '"LOAD MIDI CLIP"',
             '"EXPORT AUDIO CLIP"',
             '"LOAD AUDIO CLIP"',
         ))
@@ -806,7 +808,7 @@ def verify_dma_and_storage_source_invariants():
     for t_sym, b_sym in page_pairs:
         sec_lines = [help_titles_map.get(t_sym, "")]
         for item in help_bodies_map.get(b_sym, []):
-            if len(item) >= 2 and item[0] in "012" and item[1] == "|":
+            if len(item) >= 2 and item[0] in "0123" and item[1] == "|":
                 lvl = int(item[0])
                 sec_lines.append(("  " * lvl) + "- " + item[2:])
             else:

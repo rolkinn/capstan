@@ -68,6 +68,8 @@ FLASHMEM static void audioInvalidateCache() {
 
 FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCtx &ctx, bool full) {
   const Track &tr = tracks[t];
+  const bool anySolo = anyTrackSolo();
+  const bool silencedBySolo = anySolo && !tr.solo;
   const int y = SY(26) + visSlot * SY(41);
   const int h = SY(39);
   const bool rowSel = (audioRow == t);
@@ -77,7 +79,7 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
   // Cell 0: Track Badge & Arm Mode ("01".."08" + record circle & mono L/R/LR tag when armed)
   if (staticDue || prevAudioTrackKey[visSlot][AUD_CELL_ARM] == 0) {
     drawTrackArmBadgeCell(SX(2), y, SX(28), h, t, tr.armMode,
-                          tr.state == TrackState::Muted, selC == AUD_CELL_ARM,
+                          tr.state == TrackState::Muted || silencedBySolo, selC == AUD_CELL_ARM,
                           ACCENT, prevAudioTrackKey[visSlot][AUD_CELL_ARM], full,
                           audioTrackArmTag(t));
   }
@@ -112,7 +114,7 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
     trSmooth[t] = max(pk, trSmooth[t] * 0.78f);
     if (trSmooth[t] < 0.002f) trSmooth[t] = 0.0f;
     int mw = constrain((int)(sqrtf(trSmooth[t]) * (float)innerW), 0, innerW);
-    const uint16_t meterFg = (tr.state == TrackState::Muted) ? DIM : ACCENT;
+    const uint16_t meterFg = (tr.state == TrackState::Muted || silencedBySolo) ? DIM : ACCENT;
     const uint64_t meterKey = ((uint64_t)(uint32_t)t << 32) | ((uint64_t)(uint16_t)mw << 16) | (uint64_t)meterFg;
 
 #if defined(ARDUINO_TEENSY_MICROMOD)
@@ -150,6 +152,7 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       uint16_t waveColor = (tr.state == TrackState::Muted) ? DIM
                          : (tr.armMode == ArmMode::Record && recHere) ? COLOR_REC
                          : (tr.armMode == ArmMode::Overdub && recHere) ? COLOR_OVERDUB
+                         : silencedBySolo ? DIM
                          : ACCENT;
       uint16_t phColor = recHere ? COLOR_REC : INK;
 
@@ -166,7 +169,8 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
                      ((uint64_t)(punchOn ? 1u : 0u) << 32));
       k = hashMix(k, (uint32_t)waveColor | ((uint32_t)phColor << 16));
       k = hashMix(k, tr.overviewVersion);
-      k = hashMix(k, (uint8_t)tr.state);
+      k = hashMix(k, (uint32_t)tr.state | ((uint32_t)(tr.solo ? 1u : 0u) << 8) |
+                     ((uint32_t)(silencedBySolo ? 1u : 0u) << 9));
       k = hashMix(k, recTenths);
       k = hashMix(k, hlActive ? ((uint64_t)(uint32_t)(hlX0 + 10000) |
                                  ((uint64_t)(uint32_t)(hlX1 + 10000) << 32) |
@@ -261,10 +265,12 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
         }
         s.fillRect(offX + playCol, offY, 1, innerH, phColor);
 
-        if (tr.state == TrackState::Empty) {
-          s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "EMPTY", DIM, BG);
-        } else if (tr.state == TrackState::Muted) {
+        if (tr.state == TrackState::Muted) {
           s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "MUTED", DIM, BG);
+        } else if (tr.solo) {
+          s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "SOLO", COLOR_WARN, BG);
+        } else if (tr.state == TrackState::Empty) {
+          s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "EMPTY", DIM, BG);
         }
 
         if (needFullBox) {
@@ -600,6 +606,85 @@ FLASHMEM static void audioOnOptAdjust(int dx, int dy, int delta) {
   }
 }
 
+FLASHMEM static void toggleAudioWaveSolo(int t) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  Track &tr = tracks[t];
+  const bool lockedAutoMute =
+      (recording.mode != Recording::Idle && recording.track == t && recording.autoMute);
+  const bool wasMuted = (tr.state == TrackState::Muted);
+
+  bool onlyThisSolo = tr.solo;
+  if (onlyThisSolo) {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      if (i != t && tracks[i].solo) {
+        onlyThisSolo = false;
+        break;
+      }
+    }
+    if (onlyThisSolo) {
+      for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+        if (midiTracks[i].solo) {
+          onlyThisSolo = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (onlyThisSolo && (!wasMuted || lockedAutoMute)) {
+    tr.solo = false;
+  } else {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      tracks[i].solo = (i == t);
+    }
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      midiTracks[i].solo = false;
+    }
+    if (wasMuted && !lockedAutoMute) {
+      tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
+    }
+  }
+  midiSeqSilenceMutedTracks();
+  saveSessionWhenIdle();
+}
+
+FLASHMEM static void toggleAudioWaveMute(int t) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  Track &tr = tracks[t];
+  if (recording.mode != Recording::Idle && recording.track == t && recording.autoMute) {
+    tr.state = TrackState::Muted;
+    if (tr.solo) {
+      tr.solo = false;
+      midiSeqSilenceMutedTracks();
+      saveSessionWhenIdle();
+    }
+    return;
+  }
+  if (tr.state == TrackState::Muted) {
+    tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
+  } else {
+    tr.state = TrackState::Muted;
+    if (tr.solo) {
+      tr.solo = false;
+      midiSeqSilenceMutedTracks();
+    }
+  }
+  saveSessionWhenIdle();
+}
+
+FLASHMEM static void toggleAudioWavePunchAndArm(int t) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  SongSettings &ps = songSettings();
+  const bool bothOn = (tracks[t].armMode != ArmMode::Off) && ps.punchEnabled;
+  const bool enable = !bothOn;
+  if (ps.punchEnabled != enable) {
+    ps.punchEnabled = enable;
+    storageSyncLoopState();
+    onInfoPunchOrLoopToggled(enable);
+  }
+  armAudioTrack(t, enable ? ArmMode::Record : ArmMode::Off);
+}
+
 FLASHMEM static void audioOnEditPress(bool shiftHeld) {
   if (trackEditPhase() == TrackEditPhase::PickPasteTrack) {
     if (!shiftHeld && audioRow >= 0 && audioRow < TRACK_ROWS) {
@@ -622,23 +707,20 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
   int t = audioRow;
   Track &tr = tracks[t];
   if (audioCell == AUD_CELL_WAVE) {
-    if (shiftHeld) {
-      appSeekTape(0);
-      uiForceRedraw();
+    if (tr.recordedFrames > 0) {
+      if (shiftHeld) {
+        toggleAudioWaveMute(t);
+      } else {
+        toggleAudioWaveSolo(t);
+      }
     } else {
-      if (tr.recordedFrames > 0) {
-        if (recording.mode != Recording::Idle && recording.track == t && recording.autoMute) {
-          tr.state = TrackState::Muted;
-        } else {
-          tr.state = (tr.state == TrackState::Muted) ? TrackState::Playing : TrackState::Muted;
-          saveSessionWhenIdle();
-        }
-        uiForceRedraw();
+      if (shiftHeld) {
+        toggleAudioWavePunchAndArm(t);
       } else {
         armAudioTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
-        uiForceRedraw();
       }
     }
+    uiForceRedraw();
   } else if (audioCell == AUD_CELL_ARM) {
     if (shiftHeld) {
       handleTogglePunchWindow();

@@ -69,7 +69,7 @@ Global controls:
 - tap EDIT        - when on a toggle button toggles on/off
 - OPT+EDIT        - resets value to default or off
 - PLAY            - start/stop playback
-- SHIFT+PLAY      - reset playhead back to zero
+- SHIFT+PLAY      - cycle playhead: zero, punch/loop start, end
 - OPT+U/D         - navigate and snap playhead by beat
 - OPT+L/R         - navigate playhead by milliseconds
 - (SHIFT+)OPT     - cancel action, exit page

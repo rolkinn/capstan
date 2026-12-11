@@ -25,6 +25,7 @@ void midiNoteEditorDir(uint8_t dir, bool shiftHeld);
 void midiNoteEditorEditPress(bool shiftHeld);
 void midiNoteEditorResetPress();
 void midiNoteEditorCommitIfPlacing();
+void midiNoteEditorSyncToPlayhead();
 bool midiNoteEditorHasSelection();
 void midiNoteEditorClearSelection();
 void midiNoteEditorFlushSelectionForPlay();

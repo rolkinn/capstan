@@ -1,10 +1,10 @@
-# Capstan Architecture (`v2.0`)
+# Capstan Architecture (`v2.1`)
 
 > **Hardware Reference**: For pinouts, peripheral buses, display drivers, codec/charger setup, and composite USB details, see [M8 Hardware Reference](./HARDWARE.md).
 
 ## 1. Overview
 
-**Capstan** (`CAPSTAN_VERSION = "2.0"`) is a custom firmware for the **M8 Model:01** (Teensy 4.0) and **M8 Model:02** (Teensy MicroMod) implementing:
+**Capstan** (`CAPSTAN_VERSION = "2.1"`) is a custom firmware for the **M8 Model:01** (Teensy 4.0) and **M8 Model:02** (Teensy MicroMod) implementing:
 - **8-Track Linear Audio Tape Recorder**: 4 Stereo tracks (`A1`–`A4`, 16-bit 44.1 kHz stereo PCM) + 4 Mono tracks (`A5`–`A8`, 16-bit 44.1 kHz mono PCM, `L`/`R`/`LR` input tap), up to **666 seconds** (`29,370,600` frames) per track, with variable-speed playback (`-5.00x` to `+5.00x`, granular scrub above `2.00x`), sound-on-sound overdub, replace recording, `20` `AudioRecSrc` capture taps (`LIN`, `USB`, `M01`–`M08`, `A01`–`A08`, `PRE`, `PST`, plus `SRC` off; `Count = 21`), and `8 fps` 4-bit nibble waveform overviews.
 - **8-Track Linear MIDI Sequencer & Piano Roll Editor**: `480 PPQN` resolution, up to `2,048` events per track (`128 KB` total in `RAM2 DMAMEM`), recording Note On/Off, Control Change (CC), and Pitch Bend, with per-track input (`OFF`, `ALL`, `01`–`16`), output routing (`OFF`, external `C01`–`C16`, or internal instruments `I01`–`I08`), quantization (`4th`/`8th`/`16th`/`32nd`), an interactive 18-row Piano Roll overlay, and Format 0 `.mid` import/export.
 - **8-Slot Multi-Engine Internal Synthesizer, Sampler & SoundFont Host (`I01`–`I08`)**: `32`-voice dynamically shared global polyphony pool (up to `8` voices per instrument), per-voice 2-pole SVF + quadratic ADSR envelopes, `instBusLimiter`, isolated `captureMidiTrack` stem rendering, and **five modular `InstEngineOps` engines**:
@@ -29,7 +29,7 @@
 |---|---|
 | [`Capstan.ino`](../Capstan.ino) | `setup()` / `loop()`, Teensy Audio graph (`AudioInputI2S -> LooperEngine -> AudioOutputI2S`), `CAPSTAN_DEBUG` freeze watchdog (`prio 255`), power button, SD hot-swap |
 | [`build_all.py`](../build_all.py) | Unified build, verification, and release packaging script for Model:01 (`teensy40`) and Model:02 (`teensyMM`) |
-| [`src/config.h`](../src/config.h) | Global constants (`CAPSTAN_VERSION = "2.0"`, `SAMPLE_RATE_HZ = 44100`, `MAX_TAPE_SECONDS = 666`, buffer sizes, Option A HP/Spk gain laws, `MIDI_PPQN = 480`, `SCREEN_BLANK_TIMEOUT_MS`) |
+| [`src/config.h`](../src/config.h) | Global constants (`CAPSTAN_VERSION = "2.1"`, `SAMPLE_RATE_HZ = 44100`, `MAX_TAPE_SECONDS = 666`, buffer sizes, Option A HP/Spk gain laws, `MIDI_PPQN = 480`, `SCREEN_BLANK_TIMEOUT_MS`) |
 | [`src/colors.h`](../src/colors.h) | Compile-time `rgb565()` / `blend565()` palette and per-page / per-track / tick colors |
 | [`src/M8Board.h`](../src/M8Board.h), [`src/M8Board.cpp`](../src/M8Board.cpp), [`src/ili9341_spi.h`](../src/ili9341_spi.h), [`src/ili9341_spi.cpp`](../src/ili9341_spi.cpp), [`src/ili9488_spi.h`](../src/ili9488_spi.h), [`src/ili9488_spi.cpp`](../src/ili9488_spi.cpp) | Hardware abstraction for M8 Model:01 (Variants A & B, `ILI9341Spi` @ `30 MHz`) and Model:02 (`ILI9488Spi` @ `60 MHz` RGB666): I2C keys (`MCP23008`/`SX1508`), headphone sense, speaker amp, `BQ2589x` + `STC3115` + `chargeGuard()`, Pin 1 SD rail, Model:02 D-latch `powerOff()`, TRS MIDI |
 | [`src/engine.h`](../src/engine.h), [`src/engine.cpp`](../src/engine.cpp) | 44.1 kHz Audio ISR (`LooperEngine::update()`): 8-track playback, overdub/replace/resample capture, varispeed (`-5.00x..+5.00x`), punch/loop window, threshold trigger, adaptive LUT woodblock metronome, per-track Vol/Bal/Pan/Solo, 2-ch stereo USB UAC2 I/O |
@@ -77,11 +77,11 @@ flowchart LR
 
 ---
 
-## 4. Teensy 4.0 / MicroMod Memory Layout (`v2.0` Verified ELF Totals)
+## 4. Teensy 4.0 / MicroMod Memory Layout (`v2.1` Verified ELF Totals)
 
 Both Model:01 and Model:02 link with `_flexram_bank_config = 0x5555AAEF` (`5` ITCM banks = `163,840 B` + `11` DTCM banks = `360,448 B` below `_estack = 0x20058000`, plus `512 KiB` `OCRAM2` `RAM2` / `DMAMEM`):
 
-- **FLASH (`code + progmem + .data` + headers)**: `614,584 B` code + `57,744 B` data + `8,628 B` headers on Model:01; `614,288 B` code + `59,708 B` data + `9,008 B` headers on Model:02.
+- **FLASH (`code + progmem + .data` + headers)**: `616,616 B` code + `58,816 B` data + `8,596 B` headers on Model:01; `616,224 B` code + `60,780 B` data + `9,072 B` headers on Model:02.
 - **RAM1 `ITCM` (`_etext`, uncached code)**:
   - **`162,808 B` on both Model:01 and Model:02 (`1,032 B` free in bank 5)**. Holds all `44.1 kHz` / `4 kHz` Audio & MIDI ISR paths (including 128-sample batched Master, Instrument, Audio Track Insert, and Audio Input FX, inlined voice envelope/SVF & reverb allpasses, and zero-I/O Sampler/SoundFont Note-On fast paths) plus hot `Surface` / `GLYPH_LUT` / `ILI9341Spi` / `ILI9488Spi` pixel-pushing primitives, while cold UI pages, SD storage, FX setup, and USB EP0 paths run from `FLASHMEM`.
 - **RAM1 `DTCM` (`.data + .bss`, tightly coupled, uncached)**:

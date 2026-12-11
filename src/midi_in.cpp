@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "midi_seq.h"
 #include "app.h"
+#include "page_midi.h"
 #include "page_system_settings.h"
 #include "ui.h"
 #include <Arduino.h>
@@ -25,11 +26,15 @@ static volatile uint32_t tickCount = 0;
 
 struct ClockEvent {
   uint8_t type;
+  uint8_t from;
   uint32_t param;
 };
 static constexpr uint32_t EVENTS = 16;
 static volatile ClockEvent events[EVENTS];
 static volatile uint32_t eventHead = 0;
+static uint8_t suppressOutTransportPortMask = 0;
+static volatile uint8_t lastOutgoingTransportByte = 0;
+static volatile uint32_t lastOutgoingTransportUs = 0;
 
 // Internal event type tags queued from ISR/poll to midiInService() in loop()
 enum MidiTransportEvt : uint8_t {
@@ -63,9 +68,10 @@ static uint8_t msgDataLen(uint8_t status) {
   return 0;
 }
 
-static void pushClockEvent(uint8_t type, uint32_t param = 0) {
+static void pushClockEvent(uint8_t type, MidiSource from, uint32_t param = 0) {
   volatile ClockEvent &e = events[eventHead % EVENTS];
   e.type = type;
+  e.from = (uint8_t)from;
   e.param = param;
   eventHead++;
 }
@@ -89,10 +95,19 @@ static bool transportSourceAllows(MidiSource from) {
 FLASHMEM void midiInSuspend(bool off) { suspended = off; }
 bool midiInIsSuspended() { return suspended; }
 
+FLASHMEM uint8_t midiInFilterOutgoingTransport(uint8_t status, uint8_t portMask) {
+  portMask &= (uint8_t)~suppressOutTransportPortMask;
+  if (portMask != 0 && status >= 0xFA && status <= 0xFC) {
+    lastOutgoingTransportByte = status;
+    lastOutgoingTransportUs = micros();
+  }
+  return portMask;
+}
+
 FLASHMEM void midiInSongPosition(uint16_t pos16, uint32_t us, MidiSource from) {
   (void)us;
   if (suspended || !transportSourceAllows(from)) return;
-  pushClockEvent(0xF2, pos16);
+  pushClockEvent(0xF2, from, pos16);
 }
 
 FLASHMEM void midiInSysEx(const uint8_t *data, uint16_t len, uint32_t us, MidiSource from) {
@@ -104,27 +119,27 @@ FLASHMEM void midiInSysEx(const uint8_t *data, uint16_t len, uint32_t us, MidiSo
   switch (cmd) {
     case 0x01: // Stop
     case 0x09: // Pause
-      pushClockEvent(EVT_MMC_STOP);
+      pushClockEvent(EVT_MMC_STOP, from);
       break;
     case 0x02: // Play
     case 0x03: // Deferred Play
-      pushClockEvent(EVT_MMC_PLAY);
+      pushClockEvent(EVT_MMC_PLAY, from);
       break;
     case 0x04: // Fast Forward
-      pushClockEvent(EVT_MMC_FF);
+      pushClockEvent(EVT_MMC_FF, from);
       break;
     case 0x05: // Rewind
-      pushClockEvent(EVT_MMC_REW);
+      pushClockEvent(EVT_MMC_REW, from);
       break;
     case 0x06: // Record Strobe (Punch In / Toggle Rec)
     case 0x08: // Record Pause
-      pushClockEvent(EVT_MMC_REC_STROBE);
+      pushClockEvent(EVT_MMC_REC_STROBE, from);
       break;
     case 0x07: // Record Exit (Punch Out / Disarm)
-      pushClockEvent(EVT_MMC_REC_EXIT);
+      pushClockEvent(EVT_MMC_REC_EXIT, from);
       break;
     case 0x0D: // MMC Reset
-      pushClockEvent(EVT_MMC_RESET);
+      pushClockEvent(EVT_MMC_RESET, from);
       break;
     case 0x44: // MMC Locate: F0 7F <dev> 06 44 06 01 <hr> <mn> <sc> <fr> <ff> F7
       if (len >= 12 && data[5] == 0x06 && data[6] == 0x01) {
@@ -135,7 +150,7 @@ FLASHMEM void midiInSysEx(const uint8_t *data, uint16_t len, uint32_t us, MidiSo
         uint32_t totalMs = (hr * 3600u + mn * 60u + sc) * 1000u + (fr * 1000u) / 30u;
         uint64_t targetFrame = ((uint64_t)totalMs * SAMPLE_RATE_HZ + 500ULL) / 1000ULL;
         if (targetFrame > MAX_REC_FRAMES) targetFrame = MAX_REC_FRAMES;
-        pushClockEvent(EVT_MMC_LOCATE, (uint32_t)targetFrame);
+        pushClockEvent(EVT_MMC_LOCATE, from, (uint32_t)targetFrame);
       }
       break;
   }
@@ -143,6 +158,11 @@ FLASHMEM void midiInSysEx(const uint8_t *data, uint16_t len, uint32_t us, MidiSo
 
 FLASHMEM __attribute__((noinline)) static void handleMidiRealtimeTransportSlow(
     uint8_t b, uint32_t us, MidiSource from) {
+  if (songSettings().clockSource == ClockSource::Internal &&
+      b == lastOutgoingTransportByte &&
+      (uint32_t)(us - lastOutgoingTransportUs) < 15000u) {
+    return;
+  }
   if (clockSourceAllows(from)) {
     bool active = sourceKnown && (int32_t)(us - sourceUs) < (int32_t)(FOLLOW_TIMEOUT_MS * 1000);
     if (!active || from == source || songSettings().clockSource != ClockSource::ExternalAuto) {
@@ -152,7 +172,7 @@ FLASHMEM __attribute__((noinline)) static void handleMidiRealtimeTransportSlow(
     }
   }
   if (transportSourceAllows(from)) {
-    pushClockEvent(b);
+    pushClockEvent(b, from);
   }
 }
 
@@ -307,35 +327,40 @@ FLASHMEM void midiInService() {
     ClockEvent e;
     irq = saveIrq();
     e.type = events[seenEvents % EVENTS].type;
+    e.from = events[seenEvents % EVENTS].from;
     e.param = events[seenEvents % EVENTS].param;
     restoreIrq(irq);
 
     noteUserActivity();
     if (!transportEnabled || isSysPlaylistPlayLocked()) continue;
 
+    const uint8_t srcPortMask = (e.from == MIDI_USB) ? MIDI_PORT_USB : MIDI_PORT_TRS;
+
     switch (e.type) {
-      case 0xFA: // MIDI Start
-        if (extEnabled) {
-          theirsRunning = true;
-          startedUs = micros();
-        }
-        appSeekTape(0);
-        appStartTransport(!extEnabled);
-        uiForceRedraw();
-        break;
+      case 0xFA: // MIDI Start (plays from current playhead position)
       case 0xFB: // MIDI Continue
         if (extEnabled) {
           theirsRunning = true;
           startedUs = micros();
         }
-        appStartTransport(!extEnabled);
+        if (transport.mode == TransportMode::Stopped) {
+          if (isMidiNoteEditorOpen()) {
+            midiNoteEditorCommitIfPlacing();
+            midiNoteEditorFlushSelectionForPlay();
+          }
+          suppressOutTransportPortMask = srcPortMask;
+          appStartTransport(!extEnabled);
+          suppressOutTransportPortMask = 0;
+        }
         uiForceRedraw();
         break;
       case 0xFC: // MIDI Stop
         if (extEnabled) {
           theirsRunning = false;
         }
+        suppressOutTransportPortMask = srcPortMask;
         appStopTransport();
+        suppressOutTransportPortMask = 0;
         uiForceRedraw();
         break;
       case 0xF2: // Song Position Pointer (in 16th notes = 1/4 beat)
@@ -347,12 +372,22 @@ FLASHMEM void midiInService() {
         }
         break;
       case EVT_MMC_PLAY:
-        appStartTransport(!extEnabled);
+        if (transport.mode == TransportMode::Stopped) {
+          if (isMidiNoteEditorOpen()) {
+            midiNoteEditorCommitIfPlacing();
+            midiNoteEditorFlushSelectionForPlay();
+          }
+          suppressOutTransportPortMask = srcPortMask;
+          appStartTransport(!extEnabled);
+          suppressOutTransportPortMask = 0;
+        }
         uiForceRedraw();
         break;
       case EVT_MMC_STOP:
         if (transport.mode != TransportMode::Stopped) {
+          suppressOutTransportPortMask = srcPortMask;
           appStopTransport();
+          suppressOutTransportPortMask = 0;
         } else {
           appSeekTape(0);
         }
@@ -392,7 +427,9 @@ FLASHMEM void midiInService() {
         uiForceRedraw();
         break;
       case EVT_MMC_RESET:
+        suppressOutTransportPortMask = srcPortMask;
         appStopTransport();
+        suppressOutTransportPortMask = 0;
         appSeekTape(0);
         uiForceRedraw();
         break;

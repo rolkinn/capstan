@@ -511,8 +511,8 @@ PROGMEM static const TrackEditOpDesc TRACK_EDIT_OPS[TE_OP_COUNT] = {
   {TE_OP_CLR_NOTES,   "CLR NOTES",             opMidiClearEnabled,    opExecClrNotes},
   {TE_OP_CLR_CC_PB,   "CLR CC/PB",             opMidiClearEnabled,    opExecClrCcPb},
   {TE_OP_CLR_ALL,     "CLR ALL",               opMidiClearEnabled,    opExecClrAll},
-  {TE_OP_EXPORT_CLIP, "EXPORT CLIP",           opEnabledInActionMenu, opExecExportClip},
-  {TE_OP_LOAD_CLIP,   "LOAD CLIP",             opEnabledInActionMenu, opExecLoadClip}
+  {TE_OP_EXPORT_CLIP, "EXPORT MIDI CLIP",      opEnabledInActionMenu, opExecExportClip},
+  {TE_OP_LOAD_CLIP,   "LOAD MIDI CLIP",        opEnabledInActionMenu, opExecLoadClip}
 };
 
 FLASHMEM static TrackEditContext buildContext() {
@@ -809,7 +809,7 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
   //   Row 3 on MIDI / Row 1 on Audio: COPY / CUT / PASTE / DUPL
   //   Row 4 on MIDI ([ CROP ] [ TRIM ]) / Row 2 on Audio ([ REV ] [ CLR ] [ CROP ] [ TRIM ])
   //   Row 5 (MIDI only): CLR NOTES / CLR CC/PB / CLR ALL
-  //   Row 6 on MIDI ([ EXPORT CLIP ] [ LOAD CLIP ]) / Row 3 on Audio ([ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ])
+  //   Row 6 on MIDI ([ EXPORT MIDI CLIP ] [ LOAD MIDI CLIP ]) / Row 3 on Audio ([ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ])
   if (dy != 0) {
     const int numRows = isMidi ? 7 : 4;
     const int minEditOp = isMidi ? (int)TE_OP_CROP : (int)TE_OP_REV;
@@ -982,8 +982,8 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
 
   const bool isMidi = (tePage == Page::Midi);
   const uint16_t pageAccent = isMidi ? COLOR_MIDI : ACCENT;
-  const int ovX = isMidi ? SX(32) : SX(8);
-  const int ovW = isMidi ? SX(256) : SX(304);
+  const int ovX = SX(8);
+  const int ovW = SX(304);
   const int hdrH = isMidi ? SY(18) : SY(22);
   const int rowH = isMidi ? SY(20) : SY(24);
   const int numVisRows = isMidi ? 7 : 4;
@@ -1021,7 +1021,7 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
     }
   }
 
-  const int px = isMidi ? SX(10) : SX(6);
+  const int px = SX(6);
   const int pw = ovW - 2 * px;
   const int ph = rowH - SY(4);
   const int gap = SX(4);
@@ -1273,7 +1273,7 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
     }
   }
 
-  // 7. Bottom Row: [ EXPORT CLIP ] [ LOAD CLIP ] (on MIDI) or [ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ] (on Audio)
+  // 7. Bottom Row: [ EXPORT MIDI CLIP ] [ LOAD MIDI CLIP ] (on MIDI) or [ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ] (on Audio)
   {
     const int ryLoad = hdrY + hdrH + (isMidi ? 6 : 3) * rowH;
     const int numCols = 2;

@@ -1154,6 +1154,25 @@ FLASHMEM void pollKeys() {
 
     if (pressed & BTN_PLAY) {
       playUsedAsModifier = false;
+      if (now & BTN_SHIFT) {
+        shiftUsedAsModifier = true;
+        playUsedAsModifier = true;
+        if (isMidiNoteEditorOpen()) {
+          midiNoteEditorCommitIfPlacing();
+          midiNoteEditorFlushSelectionForPlay();
+        }
+        appCycleShiftPlayPlayhead();
+        if (isMidiNoteEditorOpen()) {
+          midiNoteEditorSyncToPlayhead();
+        }
+        if (transport.mode == TransportMode::Stopped) {
+          midiPerfStopAll();
+        } else if (isMidiPerfOverlayOpen()) {
+          midiPerfOnTransportRewind();
+        }
+        trackEditOnPlayheadAdjusted();
+        uiForceRedraw();
+      }
     }
     if ((released & BTN_PLAY) && !playUsedAsModifier) {
       if (isMidiNoteEditorOpen()) {
@@ -1727,7 +1746,7 @@ FLASHMEM void pollKeys() {
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
       lastShiftTapMs = 0;
-      appSeekTape(0);
+      appCycleShiftPlayPlayhead();
       if (transport.mode == TransportMode::Stopped) {
         midiPerfStopAll();
       } else {
@@ -1953,7 +1972,8 @@ FLASHMEM void pollKeys() {
       playUsedAsModifier = true;
       midiNoteEditorCommitIfPlacing();
       midiNoteEditorFlushSelectionForPlay();
-      appSeekTape(0);
+      appCycleShiftPlayPlayhead();
+      midiNoteEditorSyncToPlayhead();
       uiForceRedraw();
     } else if (released & BTN_PLAY) {
       if (playUsedAsModifier) {
@@ -2368,10 +2388,10 @@ FLASHMEM void pollKeys() {
   // Handle PLAY button
   if (pressed & BTN_PLAY) {
     if (now & BTN_SHIFT) {
-      // SHIFT + PLAY: Return playhead to zero
+      // SHIFT + PLAY: Cycle playhead through zero, punch/loop start, punch/loop end
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
-      appSeekTape(0);
+      appCycleShiftPlayPlayhead();
       if (transport.mode == TransportMode::Stopped) {
         midiPerfStopAll();
       }

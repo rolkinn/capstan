@@ -471,6 +471,9 @@ void midiSendNow(uint8_t status, uint8_t portMask) {
   if (masterExportActive) return;
   if (status >= 0xF8) {
     portMask &= midiActiveClockOutPorts();
+    if (__builtin_expect(status >= 0xFA && status <= 0xFC, 0)) {
+      portMask = midiInFilterOutgoingTransport(status, portMask);
+    }
   }
   if (!portMask) return;
   uint32_t irq = saveIrq();
@@ -634,7 +637,7 @@ FLASHMEM __attribute__((noinline)) static void stepCountInSample(
       transport.sampleInBeat = curTf % safeSpb;
       tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
       nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
-      midiSendNow(0xFA);
+      midiSendNow((curTf == 0) ? 0xFA : 0xFB);
     } else {
       startClick(((transport.countInTotalBeats - transport.countInRemainingBeats) % BEATS_PER_BAR) == 0);
       transport.countInRemainingBeats = transport.countInRemainingBeats - 1;
@@ -668,7 +671,7 @@ FLASHMEM __attribute__((noinline)) static void checkResampleWaitThresholdSample(
     transport.sampleInBeat = curTf % safeSpb;
     tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
     nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
-    midiSendNow(0xFA);
+    midiSendNow((curTf == 0) ? 0xFA : 0xFB);
   }
 }
 
@@ -719,7 +722,7 @@ FLASHMEM __attribute__((noinline)) static void checkWaitThresholdInputBlock(
     transport.mode = TransportMode::Running;
     transport.running = true;
     transport.sampleInBeat = 0;
-    midiSendNow(0xFA); // MIDI Start
+    midiSendNow((transport.tapeFrame == 0) ? 0xFA : 0xFB);
   }
 }
 

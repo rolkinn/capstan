@@ -6,7 +6,7 @@ GLOBAL
 - tap EDIT - when on a toggle button toggles on/off
 - OPT+EDIT - resets value to default or off
 - PLAY - start/stop playback
-- SHIFT+PLAY - reset playhead back to zero
+- SHIFT+PLAY - cycle playhead: zero, punch/loop start, end
 - OPT+U/D - navigate and snap playhead by beat
 - OPT+L/R - navigate playhead by milliseconds
 - (SHIFT+)OPT - cancel action, exit page
@@ -14,11 +14,13 @@ GLOBAL
 - U+D+L+R - opens context help
 
 TUNER
+- [see also pg1 GLOBAL help]
 - in A4 REF box:
   - SHIFT+EDIT - uses SOURCE audio to set new reference pitch
   - OPT+EDIT - reset back to 440 Hz
 
 TRANSPORT
+- [see also pg1 GLOBAL help]
 - SHIFT+U/D - when on AUDIO and MIDI pages first navigates cursor through main page area
 - tap EDIT - 4+ taps on BPM to set to tap tempo
 - 2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times
@@ -30,41 +32,57 @@ TRANSPORT
 - OPT+EDIT - on play button resets to 1.0x fwrd playback
 
 AUDIO
+- [see also pg1 GLOBAL help]
 - SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages
 - 2xOPT - change timeline zoom (except when noted)
 - 2xOPT - on VOL/BAL cycles through track FX
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
-- SHIFT+OPT - start track editor selection. then:
-  - OPT - toggle between defining start/end points
-  - when selecting start/end - use cursor in top timeline bar to define point
-  - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
-  - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
-  - then SHIFT+OPT to confirm region and open track edit options
-  - OPT - at any point after this cancels operation
-  - if COPY/CUT chosen:
-    - use EDIT to select destination track
-    - then define start point
-    - then EDIT again to confirm
+- on track waveform box with no recording:
+  - EDIT - toggle arm recording on/off
+  - SHIFT+EDIT - toggle punch+arm recording on/off
+- on track waveform box:
+  - EDIT - toggle track SOLO on/off
+  - SHIFT+EDIT - toggle track MUTED on/off
+  - SHIFT+OPT - start track editor selection. then:
+    - OPT - toggle between defining start/end points
+    - when selecting start/end - use cursor in top timeline bar to define point
+    - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
+    - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
+    - then SHIFT+OPT to confirm region and open track edit options
+    - OPT - at any point after this cancels operation
+    - if COPY/CUT chosen:
+      - use EDIT to select destination track
+      - then define start point
+      - then EDIT again to confirm
 
 MIDI
+- [see also pg1 GLOBAL help]
 - SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages
 - 2xOPT - change timeline zoom (except when noted)
 - 2xEDIT - on track waveform to invoke piano roll editor
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
-- SHIFT+OPT - start track editor selection. then:
-  - OPT - toggle between defining start/end points
-  - when selecting start/end - use cursor in top timeline bar to define point
-  - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
-  - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
-  - OPT - at any point after this cancels operation
-  - if COPY/CUT chosen:
-    - use EDIT to select destination track
-    - then define start point
-    - then EDIT again to confirm
+- on track waveform box with no recording:
+  - EDIT - toggle arm recording on/off
+  - SHIFT+EDIT - toggle punch+arm recording on/off
+- on track waveform box:
+  - EDIT - toggle track SOLO on/off
+  - SHIFT+EDIT - toggle track MUTED on/off
+  - SHIFT+OPT - start track editor selection. then:
+    - OPT - toggle between defining start/end points
+    - when selecting start/end - use cursor in top timeline bar to define point
+    - when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment
+    - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
+    - then SHIFT+OPT to confirm region and open track edit options
+    - OPT - at any point after this cancels operation
+    - if COPY/CUT chosen:
+      - use EDIT to select destination track
+      - then define start point
+      - then EDIT again to confirm
 
 INSTRUMENT
+- [see also pg1 GLOBAL help]
 - SHIFT+R/L - flip between instrument MIDI learn assignments and edit views
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - Currently available instruments:
@@ -75,6 +93,7 @@ INSTRUMENT
   - SOUNDFONT
 
 CHORD/NOTE INPUT
+- [see also pg1 GLOBAL help]
 - 2xSHIFT - toggle between PLAY and SETUP views
 - COMPASS mode: maps keys combo to all 7 chord degrees
 - 6-CHORD mode: maps keys to chord degrees
@@ -87,6 +106,7 @@ CHORD/NOTE INPUT
   - PLAY+OPT - turns on v.lead and resets v.lead back to home position
 
 PIANO ROLL EDITOR
+- [see also pg1 GLOBAL help]
 - U/D/L/R - navigate cursor across grid
 - EDIT - start note placement
   - L/R - change note length (hold SHIFT for larger adjustments)
@@ -108,6 +128,7 @@ PIANO ROLL EDITOR
   - OPT+EDIT - reset all chord/voicings to single note entry
 
 MASTER
+- [see also pg1 GLOBAL help]
 - 2xOPT - in track columns toggles between AUDIO and MIDI tracks
 - EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed
 - 2xOPT - in bottom FX/EQ row will toggle between FX/EQ
