@@ -88,6 +88,8 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
 ```text
 /Capstan/
 ├── SYSTEM.DAT                        # Brightness, Metronome Vol, Last Song, Global MIDI CC Map
+├── MIDI_MAPS/
+│   └── <PRESET>.mmap                 # Saved Global MIDI CC mapping presets
 ├── PLAYLISTS/
 │   └── <PLAYLIST>.plst               # Ordered song setlists for album-style playback
 ├── INSTRUMENT_PRESETS/
