@@ -83,6 +83,17 @@ bool deletePlaylistFile(const char *name);
 int loadPlaylistSongs(const char *playlistName, char outSongs[][MAX_SONG_NAME_LEN + 1], int maxSongs);
 bool savePlaylistSongs(const char *playlistName, const char songs[][MAX_SONG_NAME_LEN + 1], int count);
 
+// Global MIDI mapping preset files (/Capstan/MIDI_MAPS/<NAME>.mmap)
+const char *activeMidiMapPresetName();
+void clearActiveMidiMapPresetName();
+int midiMapPresetCount();
+const char *midiMapPresetNameAt(int index);
+int findMidiMapPresetIndex(const char *name);
+void scanMidiMapPresetFiles();
+bool saveMidiMapPresetFile(const char *name, char *outCleanName = nullptr, size_t outSz = 0);
+bool loadMidiMapPresetFile(const char *name);
+bool deleteMidiMapPresetFile(const char *name);
+
 // Tape transport & recording control from app / UI
 void prefillTrackStreams(uint32_t fromTapeFrame);
 void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi);
@@ -123,6 +134,8 @@ bool storageStartSamplerKeyRecord(int instIdx, int keyIdx,
 void storageTriggerSamplerKeyRecordNow();
 void storageCancelSamplerKeyRecord();
 bool storageFinishSamplerKeyRecordNow();
+bool storageCommitPendingSamplerKeyRecord(const char *sampleName);
+void storageDiscardPendingSamplerKeyRecord();
 bool storageIsSamplerKeyRecordingOpen();
 bool storageIsSamplerKeyRecordTriggered();
 SamplerRecMode storageSamplerKeyRecMode();

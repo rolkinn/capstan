@@ -85,7 +85,6 @@ void midiSeqOnSeek(uint32_t tapeFrame, float bpm);
 void midiSeqAllNotesOff();
 void midiSeqSilenceMutedTracks();
 void midiSeqStepInChannel(int t, int delta);
-void midiSeqCycleInChannel(int t);
 void midiSeqSetOutChannel(int t, uint8_t dest);
 void midiSeqStepOutChannel(int t, int dy, int delta);
 void midiSeqCycleOutChannel(int t);

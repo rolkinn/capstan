@@ -28,6 +28,8 @@ void sysPlaylistPlayOnMasterVolChanged(uint8_t vol);
 void sysPlaylistPlayOnSpeedChanged(int8_t speedQuarter);
 
 bool isSysMidiMapModalOpen();
+uint8_t sysMidiMapModalState();
 void openSysMidiMapModal();
 void closeSysMidiMapModal();
+void commitMidiMapPresetKeyboard(const char *enteredName);
 void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t ms);

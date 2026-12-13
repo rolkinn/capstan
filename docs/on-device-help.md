@@ -38,12 +38,12 @@ AUDIO
 - 2xOPT - on VOL/BAL cycles through track FX
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
-- on track waveform box with no recording:
-  - EDIT - toggle arm recording on/off
-  - SHIFT+EDIT - toggle punch+arm recording on/off
-- on track waveform box:
+- on VOL box:
   - EDIT - toggle track SOLO on/off
   - SHIFT+EDIT - toggle track MUTED on/off
+- on track waveform box:
+  - EDIT - toggle arm recording on/off
+  - SHIFT+EDIT - toggle punch+arm recording on/off
   - SHIFT+OPT - start track editor selection. then:
     - OPT - toggle between defining start/end points
     - when selecting start/end - use cursor in top timeline bar to define point
@@ -63,12 +63,12 @@ MIDI
 - 2xEDIT - on track waveform to invoke piano roll editor
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
-- on track waveform box with no recording:
-  - EDIT - toggle arm recording on/off
-  - SHIFT+EDIT - toggle punch+arm recording on/off
-- on track waveform box:
+- on IN box:
   - EDIT - toggle track SOLO on/off
   - SHIFT+EDIT - toggle track MUTED on/off
+- on track waveform box:
+  - EDIT - toggle arm recording on/off
+  - SHIFT+EDIT - toggle punch+arm recording on/off
   - SHIFT+OPT - start track editor selection. then:
     - OPT - toggle between defining start/end points
     - when selecting start/end - use cursor in top timeline bar to define point
@@ -130,5 +130,8 @@ PIANO ROLL EDITOR
 MASTER
 - [see also pg1 GLOBAL help]
 - 2xOPT - in track columns toggles between AUDIO and MIDI tracks
+- on track VOL / IN box:
+  - EDIT - toggle track SOLO on/off
+  - SHIFT+EDIT - toggle track MUTED on/off
 - EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed
 - 2xOPT - in bottom FX/EQ row will toggle between FX/EQ

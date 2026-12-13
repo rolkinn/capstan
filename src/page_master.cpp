@@ -727,10 +727,17 @@ FLASHMEM static void masterOnEditPress(bool shiftHeld) {
   if (masterRow == MASTER_ROW_TRK_PARAM1) {
     int t = constrain(masterCell, 0, TRACK_ROWS - 1);
     if (!midiMode) {
-      toggleAudioTrackMute(t);
+      if (shiftHeld) {
+        appToggleAudioTrackMute(t);
+      } else {
+        appToggleAudioTrackSolo(t);
+      }
     } else {
-      midiSeqCycleInChannel(t);
-      saveSessionWhenIdle();
+      if (shiftHeld) {
+        appToggleMidiTrackMute(t);
+      } else {
+        appToggleMidiTrackSolo(t);
+      }
     }
     uiForceRedraw();
     return;

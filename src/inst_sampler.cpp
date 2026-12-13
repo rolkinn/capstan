@@ -1419,6 +1419,49 @@ FLASHMEM void samplerClearKey(int instIdx, int keyIdx) {
   samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
 }
 
+// Unassigns the key's sample (and any other key referencing the same file) and deletes the WAV file from SD.
+// Returns: 1 = WAV file deleted from SD, 0 = file was already absent (key cleared), -1 = SD delete error.
+FLASHMEM int samplerDeleteKeySampleFile(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return -1;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return -1;
+  if (!samplerHasSample(instIdx, keyIdx)) return 0;
+
+  char fullPath[SAMPLER_PATH_MAX] = {};
+  resolveKeyFullPath(instIdx, keyIdx, fullPath, sizeof(fullPath));
+  if (fullPath[0] == '\0') {
+    samplerClearKey(instIdx, keyIdx);
+    samplerClearKey6Pad(instIdx, keyIdx);
+    return 0;
+  }
+
+  wavPreviewStop();
+  samplerStopAllStreams();
+
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if (!samplerKeyMask(i)) continue;
+    for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+      if (!samplerHasSample(i, k)) continue;
+      char candPath[SAMPLER_PATH_MAX] = {};
+      resolveKeyFullPath(i, k, candPath, sizeof(candPath));
+      if (strcasecmp(candPath, fullPath) == 0) {
+        samplerClearKey(i, k);
+        if (i == instIdx && k == keyIdx) {
+          samplerClearKey6Pad(i, k);
+        }
+      }
+    }
+  }
+
+  if (!SD.sdfs.exists(fullPath)) {
+    return 0;
+  }
+  bool removed = SD.sdfs.remove(fullPath);
+  if (removed && SD.sdfs.card()) {
+    SD.sdfs.card()->syncDevice();
+  }
+  return removed ? 1 : -1;
+}
+
 FLASHMEM const char *sampler6PadShortChar(int btnIdx) {
   if (btnIdx < 0 || btnIdx >= SAMPLER_NUM_6PAD_BTNS) return "";
   return SAMPLER_6PAD_SHORT_CHARS[btnIdx];

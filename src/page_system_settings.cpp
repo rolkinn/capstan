@@ -112,27 +112,46 @@ static uint64_t prevPlaylistBtnKey[2] = {};
 static uint64_t prevPlaylistConfirmKey = 0;
 
 // MIDI Mappings Modal State
+enum class MidiMapModalView : uint8_t {
+  Closed     = 0,
+  MapEditor  = 1,
+  PresetList = 2
+};
+
 enum MidiMapZone : uint8_t {
-  MIDI_MAP_ZONE_CAT  = 0,
-  MIDI_MAP_ZONE_CLR  = 1,
-  MIDI_MAP_ZONE_LIST = 2
+  MIDI_MAP_ZONE_PRESET = 0, // Top row: Preset box + [LOAD] [SAVE]
+  MIDI_MAP_ZONE_ACT    = 1, // Second row: [CAT: ...] [CLR CAT] [CLR ALL]
+  MIDI_MAP_ZONE_LIST   = 2  // Scrollable 6-row target list
+};
+
+enum MidiMapPresetAction : int {
+  MIDI_MAP_PRESET_ACT_LOAD   = 0,
+  MIDI_MAP_PRESET_ACT_DELETE = 1,
+  MIDI_MAP_PRESET_ACT_COUNT  = 2
 };
 
 static constexpr int MIDI_MAP_VISIBLE_ROWS = 6;
-static bool midiMapModalOpen = false;
+static constexpr int MIDI_MAP_PRESET_VISIBLE_ROWS = 7;
+static MidiMapModalView midiMapModalView = MidiMapModalView::Closed;
 static uint8_t midiMapCat = MIDI_CAT_TRANSPORT;
 static uint8_t midiMapZone = MIDI_MAP_ZONE_LIST;
-static int midiMapClrCol = 0;            // 0 = CLR CAT, 1 = CLR ALL
+static int midiMapPresetCol = 0;          // 0 = LOAD, 1 = SAVE
+static int midiMapActCol = 0;             // 0 = CAT:, 1 = CLR CAT, 2 = CLR ALL
 static uint8_t midiMapClrConfirmMode = 0; // 0 = none, 1 = CLR CAT SURE?, 2 = CLR ALL SURE?
 static uint32_t midiMapClrConfirmUntilMs = 0;
 static int midiMapCursor = 0;
 static int midiMapScroll = 0;
-static int midiMapCol = 0;               // 0 = CH, 1 = CC, 2 = LRN, 3 = CLR
+static int midiMapCol = 0;                // 0 = CH, 1 = CC, 2 = LRN, 3 = CLR
+static int midiMapPresetCursor = 0;
+static int midiMapPresetScroll = 0;
+static int midiMapPresetActCol = MIDI_MAP_PRESET_ACT_LOAD;
+static int midiMapPresetDelConfirmIdx = -1;
+static uint32_t midiMapPresetDelConfirmUntilMs = 0;
 static bool midiMapEditHeld = false;
 static bool midiMapEditModUsed = false;
 static uint64_t prevMidiMapBannerKey = 0;
 static uint64_t prevMidiMapClrRowKey = 0;
-static uint64_t prevMidiMapRowKey[MIDI_MAP_VISIBLE_ROWS] = {};
+static uint64_t prevMidiMapRowKey[MIDI_MAP_PRESET_VISIBLE_ROWS] = {};
 
 FLASHMEM static void invalidateSysMidiMapModalCache() {
   prevMidiMapBannerKey = 0;
@@ -227,21 +246,32 @@ FLASHMEM void drawUsbSavePromptModal(bool full) {
 
 FLASHMEM void drawSysPresetsModal(bool full) {
   const bool songMode = isSysPresetsSongMode();
-  // 1. Header Banner: [GLOBAL INSTR PRESETS] or [SONG INSTR PRESETS]
+  const bool inHdr = isSysPresetsHeaderSelected();
+  // 1. Header Banner: [GLOBAL INSTR PRESETS / SONG INSTR PRESETS] + top-right [NEW] button
   {
     const char *leftTxt = songMode ? "SONG INSTR PRESETS" : "GLOBAL INSTR PRESETS";
     uint64_t bk = hashStr(hashInit(), leftTxt);
+    bk = hashMix(bk, (uint64_t)inHdr | ((uint64_t)ACCENT << 8));
     if (full || bk != prevSysPrstBannerKey) {
       prevSysPrstBannerKey = bk;
       const int bw = SX(308), bh = SY(22);
       Surface s(bw, bh);
-      s.drawBox(DARK, ACCENT);
+      s.drawBox(DARK, inHdr ? ACCENT : MID);
       s.drawText(SX(6), TY(bh), leftTxt, ACCENT);
+
+      const int pw = SX(44), ph = SY(16);
+      const int px = bw - SX(5) - pw;
+      const int py = max(1, (bh - ph) / 2);
+      uint16_t pBg = inHdr ? ACCENT : PANEL;
+      uint16_t pFg = inHdr ? BG : LIGHT;
+      uint16_t pBd = inHdr ? INK : ACCENT;
+      s.drawPill(px, py, pw, ph, "NEW", pFg, pBg, pBd);
+
       s.blit(SX(6), SY(26));
     }
   }
 
-  // 2. Scrollable 7-Row Instrument Presets Table
+  // 2. Scrollable 7-Row Instrument Presets Table ([EDIT] / [DEL])
   const int total = instBrowserEntryCount();
   const int cur = instBrowserCursor();
   const int scroll = instBrowserScroll();
@@ -252,8 +282,9 @@ FLASHMEM void drawSysPresetsModal(bool full) {
     const int rw = SX(308), rh = SY(24);
     const int idx = scroll + r;
     const InstBrowserEntry *ent = instBrowserEntryAt(idx);
-    const bool sel = (ent != nullptr) && (idx == cur);
+    const bool sel = !inHdr && (ent != nullptr) && (idx == cur);
     const bool isDelRow = (ent != nullptr) && isSysPresetDeleteConfirmActive(idx);
+    const int actCol = sel ? sysPresetsActionCol() : -1;
 
     uint16_t bg = isDelRow ? COLOR_REC_DIM : (sel ? DARK : PANEL);
     uint16_t border = isDelRow ? COLOR_REC : (sel ? ACCENT : MID);
@@ -265,7 +296,7 @@ FLASHMEM void drawSysPresetsModal(bool full) {
     uint64_t rk = hashStr(hashInit(), nameTxt);
     rk = hashStr(rk, typeTxt);
     rk = hashMix(rk, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)barCol << 32) |
-                     ((uint64_t)sel << 48) | ((uint64_t)r << 52));
+                     ((uint64_t)(actCol + 2) << 48) | ((uint64_t)sel << 51) | ((uint64_t)r << 52));
     rk = hashMix(rk, isDelRow ? 1ULL : 0ULL);
     if (full || rk != prevSysPrstRowKey[r]) {
       prevSysPrstRowKey[r] = rk;
@@ -274,20 +305,40 @@ FLASHMEM void drawSysPresetsModal(bool full) {
       s.fillRect(PX, PX, SX(3), rh - 2 * PX, barCol);
 
       if (nameTxt[0] != '\0') {
+        char dispName[24];
+        snprintf(dispName, sizeof(dispName), "%s", nameTxt);
+        if (ent) {
+          const int maxNameW = SX(110);
+          while (textWidth(dispName) > maxNameW && strlen(dispName) > 3) {
+            dispName[strlen(dispName) - 1] = '\0';
+          }
+        }
         uint16_t fg = !ent ? DIM : (sel ? INK : ACCENT);
-        s.drawText(SX(10), TY(rh), nameTxt, fg);
+        s.drawText(SX(8), TY(rh), dispName, fg);
       }
       if (ent && typeTxt[0] != '\0') {
-        s.drawText(SX(136), TY(rh), typeTxt, COLOR_PLAY);
+        s.drawText(SX(122), TY(rh), typeTxt, COLOR_PLAY);
       }
       if (ent) {
-        const int pw = SX(48), ph = SY(16);
-        const int px = rw - SX(6) - pw, py = (rh - ph) / 2;
+        const int ph = SY(16);
+        const int py = (rh - ph) / 2;
+        const int dW = SX(44), eW = SX(38);
+        const int dX = rw - SX(5) - dW;
+        const int eX = dX - SX(3) - eW;
+
+        const bool eSel = (actCol == SYS_PRESET_ACT_EDIT);
+        uint16_t eBg = eSel ? ACCENT : PANEL;
+        uint16_t eFg = eSel ? BG : LIGHT;
+        uint16_t eBd = eSel ? INK : MID;
+        s.drawPill(eX, py, eW, ph, "EDIT", eFg, eBg, eBd);
+
+        const bool dSel = (actCol == SYS_PRESET_ACT_DELETE);
         const char *delLbl = isDelRow ? "SURE?" : "DEL";
-        uint16_t pBg = sel ? (isDelRow ? COLOR_REC : ACCENT) : (isDelRow ? COLOR_REC_DIM : PANEL);
-        uint16_t pFg = sel ? BG : (isDelRow ? COLOR_REC : LIGHT);
-        uint16_t pBd = sel ? INK : (isDelRow ? COLOR_REC : MID);
-        s.drawPill(px, py, pw, ph, delLbl, pFg, pBg, pBd);
+        uint16_t dBg = dSel ? (isDelRow ? COLOR_REC : COLOR_WARN)
+                            : (isDelRow ? COLOR_REC_DIM : PANEL);
+        uint16_t dFg = dSel ? BG : (isDelRow ? COLOR_REC : LIGHT);
+        uint16_t dBd = dSel ? INK : (isDelRow ? COLOR_REC : MID);
+        s.drawPill(dX, py, dW, ph, delLbl, dFg, dBg, dBd);
       }
       s.blit(SX(6), y);
     }
@@ -1742,16 +1793,73 @@ FLASHMEM static void syncMidiMapScroll(int catCount) {
   midiMapScroll = constrain(midiMapScroll, 0, max(0, catCount - MIDI_MAP_VISIBLE_ROWS));
 }
 
+FLASHMEM static void cancelMidiMapPresetRowConfirm() {
+  midiMapPresetDelConfirmIdx = -1;
+}
+
+FLASHMEM static void armMidiMapPresetRowConfirm(int idx) {
+  midiMapPresetDelConfirmIdx = idx;
+  midiMapPresetDelConfirmUntilMs = millis() + 3000u;
+}
+
+FLASHMEM static bool isMidiMapPresetRowConfirmActive(int idx = -1) {
+  if (midiMapPresetDelConfirmIdx < 0) return false;
+  if ((int32_t)(midiMapPresetDelConfirmUntilMs - millis()) <= 0) {
+    midiMapPresetDelConfirmIdx = -1;
+    return false;
+  }
+  return (idx < 0) || (midiMapPresetDelConfirmIdx == idx);
+}
+
+FLASHMEM static void syncMidiMapPresetScroll() {
+  const int total = midiMapPresetCount();
+  midiMapPresetCursor = constrain(midiMapPresetCursor, 0, max(0, total - 1));
+  if (midiMapPresetCursor < midiMapPresetScroll) {
+    midiMapPresetScroll = midiMapPresetCursor;
+  } else if (midiMapPresetCursor >= midiMapPresetScroll + MIDI_MAP_PRESET_VISIBLE_ROWS) {
+    midiMapPresetScroll = midiMapPresetCursor - MIDI_MAP_PRESET_VISIBLE_ROWS + 1;
+  }
+  midiMapPresetScroll = constrain(midiMapPresetScroll, 0, max(0, total - MIDI_MAP_PRESET_VISIBLE_ROWS));
+}
+
+FLASHMEM static void enterMidiMapPresetListView() {
+  scanMidiMapPresetFiles();
+  cancelMidiMapPresetRowConfirm();
+  const char *activeName = activeMidiMapPresetName();
+  int activeIdx = (activeName && activeName[0] != '\0') ? findMidiMapPresetIndex(activeName) : -1;
+  if (activeIdx >= 0) {
+    midiMapPresetCursor = activeIdx;
+  } else if (midiMapPresetCursor >= midiMapPresetCount()) {
+    midiMapPresetCursor = max(0, midiMapPresetCount() - 1);
+  }
+  midiMapPresetActCol = MIDI_MAP_PRESET_ACT_LOAD;
+  syncMidiMapPresetScroll();
+  midiMapModalView = MidiMapModalView::PresetList;
+  invalidateSysMidiMapModalCache();
+  uiForceRedraw();
+}
+
 FLASHMEM bool isSysMidiMapModalOpen() {
-  return midiMapModalOpen;
+  return midiMapModalView != MidiMapModalView::Closed;
+}
+
+FLASHMEM uint8_t sysMidiMapModalState() {
+  return (uint8_t)midiMapModalView;
 }
 
 FLASHMEM void openSysMidiMapModal() {
   midiMapCancelLearn();
-  midiMapModalOpen = true;
+  scanMidiMapPresetFiles();
+  const char *activeName = activeMidiMapPresetName();
+  if (activeName && activeName[0] != '\0' && findMidiMapPresetIndex(activeName) < 0) {
+    clearActiveMidiMapPresetName();
+  }
+  midiMapModalView = MidiMapModalView::MapEditor;
   midiMapZone = MIDI_MAP_ZONE_LIST;
-  midiMapClrCol = 0;
+  midiMapPresetCol = 0;
+  midiMapActCol = 0;
   midiMapClrConfirmMode = 0;
+  cancelMidiMapPresetRowConfirm();
   int firstTarget = 0, catCount = 0;
   midiMapCategoryBounds((MidiMapCategory)midiMapCat, firstTarget, catCount);
   syncMidiMapScroll(catCount);
@@ -1762,16 +1870,147 @@ FLASHMEM void openSysMidiMapModal() {
 }
 
 FLASHMEM void closeSysMidiMapModal() {
-  if (!midiMapModalOpen) return;
+  if (midiMapModalView == MidiMapModalView::Closed) return;
   midiMapCancelLearn();
   midiMapFlushSaveIfDirty();
   midiMapClrConfirmMode = 0;
-  midiMapModalOpen = false;
+  cancelMidiMapPresetRowConfirm();
+  midiMapModalView = MidiMapModalView::Closed;
   midiMapEditHeld = false;
   midiMapEditModUsed = false;
   invalidateSysMidiMapModalCache();
   memset(prevSysSettingsKey, 0, sizeof(prevSysSettingsKey));
   uiForceRedraw();
+}
+
+FLASHMEM void commitMidiMapPresetKeyboard(const char *enteredName) {
+  midiMapFlushSaveIfDirty();
+  char outName[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+  bool ok = saveMidiMapPresetFile(enteredName, outName, sizeof(outName));
+  closeSaveKeyboard();
+  midiMapModalView = MidiMapModalView::MapEditor;
+  cancelMidiMapPresetRowConfirm();
+  if (ok && outName[0] != '\0') {
+    int idx = findMidiMapPresetIndex(outName);
+    if (idx >= 0) midiMapPresetCursor = idx;
+    char msg[32];
+    snprintf(msg, sizeof(msg), "SAVED: %s", outName);
+    uiShowToast(msg);
+  } else {
+    uiShowToast("SAVE FAILED");
+  }
+  invalidateSysMidiMapModalCache();
+  uiForceRedraw();
+}
+
+FLASHMEM static void drawSysMidiMapPresetsModal(bool full) {
+  syncMidiMapPresetScroll();
+  const int total = midiMapPresetCount();
+  const int cur = midiMapPresetCursor;
+  const int scroll = midiMapPresetScroll;
+  const char *activePreset = activeMidiMapPresetName();
+
+  // 1. Header Banner: [MIDI MAP PRESETS]
+  {
+    uint64_t bk = hashStr(hashInit(), "MIDI MAP PRESETS");
+    bk = hashMix(bk, (uint64_t)total);
+    if (full || bk != prevMidiMapBannerKey) {
+      prevMidiMapBannerKey = bk;
+      const int bw = SX(308), bh = SY(22);
+      Surface s(bw, bh);
+      s.drawBox(DARK, ACCENT);
+      s.drawText(SX(6), TY(bh), "MIDI MAP PRESETS", ACCENT);
+      char cntTxt[20];
+      snprintf(cntTxt, sizeof(cntTxt), "%d SAVED", total);
+      int tw = textWidth(cntTxt);
+      s.drawText(bw - SX(6) - tw, TY(bh), cntTxt, DIM);
+      s.blit(SX(6), SY(26));
+    }
+  }
+
+  // 2. Scrollable 7-Row MIDI Map Presets Table ([LOAD] / [DEL])
+  PROGMEM static const char *const ACT_LABELS[MIDI_MAP_PRESET_ACT_COUNT] = {"LOAD", "DEL"};
+  const int pillW[MIDI_MAP_PRESET_ACT_COUNT] = {SX(46), SX(46)};
+
+  for (int r = 0; r < MIDI_MAP_PRESET_VISIBLE_ROWS; r++) {
+    const int y = SY(50) + r * SY(26);
+    const int rw = SX(308), rh = SY(24);
+    const int idx = scroll + r;
+    const bool hasPreset = (idx < total);
+    const bool sel = hasPreset && (idx == cur);
+    const bool isDelRow = hasPreset && isMidiMapPresetRowConfirmActive(idx);
+    const int activeCol = sel ? midiMapPresetActCol : -1;
+
+    const char *nameTxt = hasPreset ? midiMapPresetNameAt(idx)
+                                    : ((total == 0 && r == 0) ? "NO SAVED PRESETS" : "");
+    const bool isLoaded = hasPreset && activePreset && activePreset[0] != '\0' &&
+                          (strcasecmp(nameTxt, activePreset) == 0);
+
+    uint16_t bg = isDelRow ? COLOR_REC_DIM : (sel ? DARK : PANEL);
+    uint16_t border = isDelRow ? COLOR_REC : (sel ? ACCENT : MID);
+    uint16_t barCol = isDelRow ? COLOR_REC
+                    : sel      ? ACCENT
+                    : hasPreset ? (isLoaded ? ACCENT : COLOR_PLAY) : DIM;
+
+    uint64_t rk = hashStr(hashInit(), nameTxt);
+    rk = hashMix(rk, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)barCol << 32) |
+                     ((uint64_t)(activeCol + 2) << 48) | ((uint64_t)hasPreset << 54) |
+                     ((uint64_t)isLoaded << 55) | ((uint64_t)r << 56));
+    rk = hashMix(rk, isDelRow ? 1ULL : 0ULL);
+    if (full || rk != prevMidiMapRowKey[r]) {
+      prevMidiMapRowKey[r] = rk;
+      Surface s(rw, rh);
+      s.drawBox(bg, border);
+      s.fillRect(PX, PX, SX(3), rh - 2 * PX, barCol);
+
+      int pillX[MIDI_MAP_PRESET_ACT_COUNT] = {};
+      if (sel && hasPreset) {
+        int curRight = rw - SX(5);
+        for (int c = MIDI_MAP_PRESET_ACT_COUNT - 1; c >= 0; c--) {
+          curRight -= pillW[c];
+          pillX[c] = curRight;
+          curRight -= SX(3);
+        }
+      }
+
+      if (nameTxt[0] != '\0') {
+        char dispName[32];
+        snprintf(dispName, sizeof(dispName), "%s", nameTxt);
+        if (sel && hasPreset) {
+          int maxTxtW = max(SX(40), pillX[0] - SX(12));
+          while (textWidth(dispName) > maxTxtW && strlen(dispName) > 3) {
+            dispName[strlen(dispName) - 1] = '\0';
+          }
+        }
+        uint16_t fg = !hasPreset ? DIM : (sel ? INK : ACCENT);
+        s.drawText(SX(8), TY(rh), dispName, fg);
+      }
+
+      if (sel && hasPreset) {
+        const int ph = SY(16);
+        const int py = (rh - ph) / 2;
+        for (int c = 0; c < MIDI_MAP_PRESET_ACT_COUNT; c++) {
+          const bool cSel = (activeCol == c);
+          const bool isDelPill = (c == MIDI_MAP_PRESET_ACT_DELETE && isDelRow);
+          const char *lbl = isDelPill ? "SURE?" : ACT_LABELS[c];
+          uint16_t pBg = cSel ? (isDelPill ? COLOR_REC
+                               : (c == MIDI_MAP_PRESET_ACT_DELETE) ? COLOR_WARN
+                                                                   : COLOR_PLAY)
+                              : (isDelPill ? COLOR_REC_DIM : PANEL);
+          uint16_t pFg = cSel ? BG : (isDelPill ? COLOR_REC : LIGHT);
+          uint16_t pBd = cSel ? INK : (isDelPill ? COLOR_REC : MID);
+          s.drawPill(pillX[c], py, pillW[c], ph, lbl, pFg, pBg, pBd);
+        }
+      } else if (hasPreset && isLoaded) {
+        const char *actTxt = "LOADED";
+        int aw = textWidth(actTxt);
+        s.drawText(rw - SX(6) - aw, TY(rh), actTxt, ACCENT);
+      }
+
+      s.blit(SX(6), y);
+    }
+    keepStreaming();
+  }
 }
 
 FLASHMEM static void drawSysMidiMapModal(bool full) {
@@ -1780,53 +2019,92 @@ FLASHMEM static void drawSysMidiMapModal(bool full) {
   syncMidiMapScroll(catCount);
   const uint8_t confirmMode = activeMidiMapClrConfirm();
 
-  // 1. Top Control Banner: [MIDI MAP]   [CAT: ...]
+  // 1. Top Preset Row: [PRESET: <NAME>]   [LOAD]   [SAVE]
   {
-    const char *catLbl = midiMapCategoryLabel((MidiMapCategory)midiMapCat);
-    const bool inCatRow = (midiMapZone == MIDI_MAP_ZONE_CAT);
-    uint64_t bk = hashStr(hashInit(), catLbl);
-    bk = hashMix(bk, (uint64_t)midiMapCat |
-                     ((uint64_t)inCatRow << 8) |
+    const char *presetName = activeMidiMapPresetName();
+    const bool hasPreset = (presetName && presetName[0] != '\0');
+    const bool inPresetRow = (midiMapZone == MIDI_MAP_ZONE_PRESET);
+    uint64_t bk = hashStr(hashInit(), hasPreset ? presetName : "");
+    bk = hashMix(bk, (uint64_t)inPresetRow |
+                     ((uint64_t)(midiMapPresetCol & 1) << 4) |
+                     ((uint64_t)hasPreset << 8) |
                      ((uint64_t)ACCENT << 16));
     if (full || bk != prevMidiMapBannerKey) {
       prevMidiMapBannerKey = bk;
       const int bw = SX(308), bh = SY(22);
       Surface s(bw, bh);
-      s.drawBox(DARK, inCatRow ? ACCENT : MID);
-      s.drawText(SX(6), TY(bh), "MIDI MAP", ACCENT);
+      s.drawBox(DARK, inPresetRow ? ACCENT : MID);
 
       const int py = max(1, (bh - SY(16)) / 2);
       const int ph = SY(16);
-      s.drawPill(SX(154), py, SX(149), ph, catLbl,
-                 inCatRow ? BG : INK,
-                 inCatRow ? ACCENT : PANEL,
-                 inCatRow ? INK : ACCENT);
+
+      // Left inset box displaying loaded preset name
+      const int boxX = SX(5), boxW = SX(189);
+      const uint16_t boxBd = hasPreset ? ACCENT_DARK : MID;
+      s.fillRect(boxX, py, boxW, ph, PANEL);
+      s.fillRect(boxX, py, boxW, PX, boxBd);
+      s.fillRect(boxX, py + ph - PX, boxW, PX, boxBd);
+      s.fillRect(boxX, py, PX, ph, boxBd);
+      s.fillRect(boxX + boxW - PX, py, PX, ph, boxBd);
+      s.fillRect(boxX + PX, py + PX, SX(3), ph - 2 * PX, hasPreset ? ACCENT : DIM);
+
+      const char *prefix = "PRESET: ";
+      const int prefixX = boxX + SX(7);
+      s.drawText(prefixX, TY(bh), prefix, hasPreset ? LIGHT : DIM);
+      const int nameX = prefixX + textWidth(prefix) + FONT_GAP;
+      const int maxNameW = max(SX(20), (boxX + boxW - SX(5)) - nameX);
+      char dispPreset[MAX_MIDI_MAP_PRESET_NAME_LEN + 4];
+      snprintf(dispPreset, sizeof(dispPreset), "%s", hasPreset ? presetName : "NONE");
+      while (textWidth(dispPreset) > maxNameW && strlen(dispPreset) > 3) {
+        dispPreset[strlen(dispPreset) - 1] = '\0';
+      }
+      s.drawText(nameX, TY(bh), dispPreset, hasPreset ? ACCENT : DIM);
+
+      PROGMEM static const char *const BTN_LABELS[2] = {"LOAD", "SAVE"};
+      const int btnX[2] = {SX(198), SX(252)};
+      const int btnW[2] = {SX(50),  SX(51)};
+      for (int b = 0; b < 2; b++) {
+        const bool bSel = inPresetRow && (midiMapPresetCol == b);
+        uint16_t pBg = bSel ? ((b == 1) ? COLOR_PLAY : ACCENT) : PANEL;
+        uint16_t pFg = bSel ? BG : LIGHT;
+        uint16_t pBd = bSel ? INK : MID;
+        s.drawPill(btnX[b], py, btnW[b], ph, BTN_LABELS[b], pFg, pBg, pBd);
+      }
 
       s.blit(SX(6), SY(26));
     }
   }
 
-  // 2. Clear Action Row: [CLR CAT]   [CLR ALL]
+  // 2. Category & Clear Action Row: [CAT: ...]   [CLR CAT]   [CLR ALL]
   {
-    const bool inClrRow = (midiMapZone == MIDI_MAP_ZONE_CLR);
-    uint64_t ck = hashMix(hashInit(),
-                          (uint64_t)inClrRow |
-                          ((uint64_t)(midiMapClrCol & 1) << 4) |
-                          ((uint64_t)confirmMode << 8) |
-                          ((uint64_t)ACCENT << 16));
+    const char *catLbl = midiMapCategoryLabel((MidiMapCategory)midiMapCat);
+    const bool inActRow = (midiMapZone == MIDI_MAP_ZONE_ACT);
+    uint64_t ck = hashStr(hashInit(), catLbl);
+    ck = hashMix(ck, (uint64_t)midiMapCat |
+                     ((uint64_t)inActRow << 8) |
+                     ((uint64_t)(midiMapActCol & 3) << 12) |
+                     ((uint64_t)confirmMode << 16) |
+                     ((uint64_t)ACCENT << 24));
     if (full || ck != prevMidiMapClrRowKey) {
       prevMidiMapClrRowKey = ck;
       const int bw = SX(308), bh = SY(22);
       Surface s(bw, bh);
-      s.drawBox(DARK, inClrRow ? ACCENT : MID);
+      s.drawBox(DARK, inActRow ? ACCENT : MID);
 
       const int py = max(1, (bh - SY(16)) / 2);
       const int ph = SY(16);
-      const int btnX[2] = {SX(6), SX(158)};
-      const int btnW[2] = {SX(144), SX(144)};
+
+      const bool catSel = inActRow && (midiMapActCol == 0);
+      s.drawPill(SX(5), py, SX(149), ph, catLbl,
+                 catSel ? BG : INK,
+                 catSel ? ACCENT : PANEL,
+                 catSel ? INK : ACCENT);
+
+      const int btnX[2] = {SX(158), SX(233)};
+      const int btnW[2] = {SX(71),  SX(70)};
 
       for (int b = 0; b < 2; b++) {
-        const bool bSel = inClrRow && (midiMapClrCol == b);
+        const bool bSel = inActRow && (midiMapActCol == (b + 1));
         const bool isConfirm = (confirmMode == (uint8_t)(b + 1));
         const char *lbl = isConfirm ? "SURE?" : ((b == 0) ? "CLR CAT" : "CLR ALL");
 
@@ -1949,12 +2227,139 @@ FLASHMEM static void drawSysMidiMapModal(bool full) {
 
 FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t ms) {
   (void)ms;
-  if (!midiMapModalOpen) return;
+  if (midiMapModalView == MidiMapModalView::Closed) return;
 
   constexpr uint8_t DIR_MASK = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
   uint8_t dir = pressed & DIR_MASK;
   int dx = ((dir & BTN_RIGHT) ? 1 : 0) - ((dir & BTN_LEFT) ? 1 : 0);
   int dy = ((dir & BTN_DOWN) ? 1 : 0) - ((dir & BTN_UP) ? 1 : 0);
+
+  if (midiMapModalView == MidiMapModalView::PresetList) {
+    midiMapEditHeld = false;
+    midiMapEditModUsed = false;
+
+    if ((pressed & BTN_DOWN) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
+      cancelMidiMapPresetRowConfirm();
+      midiMapModalView = MidiMapModalView::MapEditor;
+      setPage(lastRow2Page());
+      inputClearRepeat();
+      return;
+    }
+
+    const int total = midiMapPresetCount();
+    syncMidiMapPresetScroll();
+
+    // OPT + EDIT: Delete preset shortcut on populated row
+    if (total > 0 &&
+        (((pressed & BTN_EDIT) && (now & BTN_OPT)) || ((pressed & BTN_OPT) && (now & BTN_EDIT)))) {
+      midiMapPresetActCol = MIDI_MAP_PRESET_ACT_DELETE;
+      if (isMidiMapPresetRowConfirmActive(midiMapPresetCursor)) {
+        char delName[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
+        snprintf(delName, sizeof(delName), "%s", midiMapPresetNameAt(midiMapPresetCursor));
+        cancelMidiMapPresetRowConfirm();
+        if (deleteMidiMapPresetFile(delName)) {
+          if (midiMapPresetCursor >= midiMapPresetCount() && midiMapPresetCount() > 0) {
+            midiMapPresetCursor = midiMapPresetCount() - 1;
+          }
+          if (midiMapPresetCount() <= 0) {
+            midiMapPresetActCol = MIDI_MAP_PRESET_ACT_LOAD;
+          }
+          syncMidiMapPresetScroll();
+          char msg[32];
+          snprintf(msg, sizeof(msg), "DELETED: %s", delName);
+          uiShowToast(msg);
+        } else {
+          uiShowToast("DELETE FAILED");
+        }
+      } else {
+        armMidiMapPresetRowConfirm(midiMapPresetCursor);
+        uiShowToast("DELETE PRESET? EDIT AGAIN", 3000);
+      }
+      uiForceRedraw();
+      return;
+    }
+
+    const bool optCancel = (pressed & BTN_OPT) && !(now & (BTN_SHIFT | BTN_EDIT));
+    const bool shiftLeft = (pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT));
+    if (optCancel && isMidiMapPresetRowConfirmActive()) {
+      cancelMidiMapPresetRowConfirm();
+      uiShowToast("", 0);
+      uiForceRedraw();
+      return;
+    }
+    if (optCancel || shiftLeft) {
+      cancelMidiMapPresetRowConfirm();
+      midiMapModalView = MidiMapModalView::MapEditor;
+      invalidateSysMidiMapModalCache();
+      if (!shiftLeft) inputSwallowModalKeys();
+      inputClearRepeat();
+      uiForceRedraw();
+      return;
+    }
+
+    if (!(now & (BTN_SHIFT | BTN_OPT | BTN_EDIT))) {
+      if (dy != 0 || dx != 0) {
+        cancelMidiMapPresetRowConfirm();
+      }
+      if (dy != 0 && total > 0) {
+        midiMapPresetCursor = constrain(midiMapPresetCursor + dy, 0, total - 1);
+        syncMidiMapPresetScroll();
+        uiForceRedraw();
+      }
+      if (dx != 0 && total > 0) {
+        midiMapPresetActCol = constrain(midiMapPresetActCol + dx, 0, MIDI_MAP_PRESET_ACT_COUNT - 1);
+        uiForceRedraw();
+      }
+    }
+
+    if ((pressed & BTN_EDIT) && !(now & (BTN_SHIFT | BTN_OPT))) {
+      if (total <= 0) {
+        uiShowToast("NO SAVED PRESETS");
+        return;
+      }
+      if (midiMapPresetActCol == MIDI_MAP_PRESET_ACT_LOAD) {
+        char loadName[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
+        snprintf(loadName, sizeof(loadName), "%s", midiMapPresetNameAt(midiMapPresetCursor));
+        cancelMidiMapPresetRowConfirm();
+        if (loadMidiMapPresetFile(loadName)) {
+          midiMapModalView = MidiMapModalView::MapEditor;
+          invalidateSysMidiMapModalCache();
+          inputSwallowModalKeys();
+          char msg[32];
+          snprintf(msg, sizeof(msg), "LOADED: %s", loadName);
+          uiShowToast(msg);
+        } else {
+          uiShowToast("LOAD FAILED");
+        }
+        uiForceRedraw();
+      } else {
+        if (isMidiMapPresetRowConfirmActive(midiMapPresetCursor)) {
+          char delName[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
+          snprintf(delName, sizeof(delName), "%s", midiMapPresetNameAt(midiMapPresetCursor));
+          cancelMidiMapPresetRowConfirm();
+          if (deleteMidiMapPresetFile(delName)) {
+            if (midiMapPresetCursor >= midiMapPresetCount() && midiMapPresetCount() > 0) {
+              midiMapPresetCursor = midiMapPresetCount() - 1;
+            }
+            if (midiMapPresetCount() <= 0) {
+              midiMapPresetActCol = MIDI_MAP_PRESET_ACT_LOAD;
+            }
+            syncMidiMapPresetScroll();
+            char msg[32];
+            snprintf(msg, sizeof(msg), "DELETED: %s", delName);
+            uiShowToast(msg);
+          } else {
+            uiShowToast("DELETE FAILED");
+          }
+        } else {
+          armMidiMapPresetRowConfirm(midiMapPresetCursor);
+          uiShowToast("DELETE PRESET? EDIT AGAIN", 3000);
+        }
+        uiForceRedraw();
+      }
+    }
+    return;
+  }
 
   if (pressed & BTN_EDIT) {
     midiMapEditHeld = true;
@@ -2014,13 +2419,13 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
     return;
   }
 
-  // EDIT + Direction: Adjust Category in Header, or Channel/CC in Table Row
+  // EDIT + Direction: Adjust Category on [CAT: ...] pill, or Channel/CC in Table Row
   if ((now & BTN_EDIT) && !(now & (BTN_SHIFT | BTN_OPT)) && (dx != 0 || dy != 0)) {
     midiMapEditModUsed = true;
     midiMapCancelLearn();
     midiMapClrConfirmMode = 0;
     int delta = (dx != 0) ? dx : -dy;
-    if (midiMapZone == MIDI_MAP_ZONE_CAT) {
+    if (midiMapZone == MIDI_MAP_ZONE_ACT && midiMapActCol == 0) {
       midiMapCat = (uint8_t)((midiMapCat + delta + MIDI_CAT_COUNT) % MIDI_CAT_COUNT);
       midiMapCursor = 0;
       midiMapScroll = 0;
@@ -2041,13 +2446,13 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
     if (dy != 0) {
       midiMapCancelLearn();
       midiMapClrConfirmMode = 0;
-      if (midiMapZone == MIDI_MAP_ZONE_CAT) {
+      if (midiMapZone == MIDI_MAP_ZONE_PRESET) {
         if (dy > 0) {
-          midiMapZone = MIDI_MAP_ZONE_CLR;
+          midiMapZone = MIDI_MAP_ZONE_ACT;
         }
-      } else if (midiMapZone == MIDI_MAP_ZONE_CLR) {
+      } else if (midiMapZone == MIDI_MAP_ZONE_ACT) {
         if (dy < 0) {
-          midiMapZone = MIDI_MAP_ZONE_CAT;
+          midiMapZone = MIDI_MAP_ZONE_PRESET;
         } else if (dy > 0 && catCount > 0) {
           midiMapZone = MIDI_MAP_ZONE_LIST;
           midiMapCursor = 0;
@@ -2055,7 +2460,7 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
         }
       } else {
         if (dy < 0 && midiMapCursor <= 0) {
-          midiMapZone = MIDI_MAP_ZONE_CLR;
+          midiMapZone = MIDI_MAP_ZONE_ACT;
         } else {
           midiMapCursor = constrain(midiMapCursor + dy, 0, max(0, catCount - 1));
           syncMidiMapScroll(catCount);
@@ -2065,8 +2470,10 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
     }
     if (dx != 0) {
       midiMapClrConfirmMode = 0;
-      if (midiMapZone == MIDI_MAP_ZONE_CLR) {
-        midiMapClrCol = constrain(midiMapClrCol + dx, 0, 1);
+      if (midiMapZone == MIDI_MAP_ZONE_PRESET) {
+        midiMapPresetCol = constrain(midiMapPresetCol + dx, 0, 1);
+      } else if (midiMapZone == MIDI_MAP_ZONE_ACT) {
+        midiMapActCol = constrain(midiMapActCol + dx, 0, 2);
       } else if (midiMapZone == MIDI_MAP_ZONE_LIST) {
         midiMapCol = constrain(midiMapCol + dx, 0, 3);
       }
@@ -2074,13 +2481,30 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
     }
   }
 
-  // Immediate EDIT press on [CLR CAT] / [CLR ALL] (Zone 1) or [LRN] / [CLR] (Zone 2)
+  // Immediate EDIT press on [LOAD]/[SAVE] (Zone 0), [CLR CAT]/[CLR ALL] (Zone 1), or [LRN]/[CLR] (Zone 2)
   if ((pressed & BTN_EDIT) && !(now & (BTN_SHIFT | BTN_OPT))) {
-    if (midiMapZone == MIDI_MAP_ZONE_CLR) {
+    if (midiMapZone == MIDI_MAP_ZONE_PRESET) {
+      midiMapEditModUsed = true;
+      midiMapCancelLearn();
+      midiMapFlushSaveIfDirty();
+      midiMapClrConfirmMode = 0;
+      if (midiMapPresetCol == 0) {
+        enterMidiMapPresetListView();
+        inputSwallowModalKeys();
+      } else {
+        const char *curPreset = activeMidiMapPresetName();
+        const bool hasPreset = (curPreset && curPreset[0] != '\0');
+        openMidiMapPresetKeyboard(hasPreset ? curPreset : "", !hasPreset);
+        inputSwallowModalKeys();
+      }
+      return;
+    }
+
+    if (midiMapZone == MIDI_MAP_ZONE_ACT && midiMapActCol >= 1) {
       midiMapEditModUsed = true;
       midiMapCancelLearn();
       uint8_t curConfirm = activeMidiMapClrConfirm();
-      if (midiMapClrCol == 0) {
+      if (midiMapActCol == 1) {
         if (curConfirm == 1) {
           midiMapClrConfirmMode = 0;
           midiMapClearCategory((MidiMapCategory)midiMapCat);
@@ -2135,7 +2559,7 @@ FLASHMEM void handleSysMidiMapModalInput(uint8_t pressed, uint8_t now, uint32_t 
   if (editJustReleased && !midiMapEditModUsed && !(now & (BTN_SHIFT | BTN_OPT))) {
     midiMapCancelLearn();
     midiMapClrConfirmMode = 0;
-    if (midiMapZone == MIDI_MAP_ZONE_CAT) {
+    if (midiMapZone == MIDI_MAP_ZONE_ACT && midiMapActCol == 0) {
       midiMapCat = (uint8_t)((midiMapCat + 1) % MIDI_CAT_COUNT);
       midiMapCursor = 0;
       midiMapScroll = 0;
@@ -2172,7 +2596,11 @@ FLASHMEM static void sysSettingsDrawPage(bool full) {
     drawPlaylistPlayModal(full);
     return;
   }
-  if (midiMapModalOpen) {
+  if (midiMapModalView == MidiMapModalView::PresetList) {
+    drawSysMidiMapPresetsModal(full);
+    return;
+  }
+  if (midiMapModalView == MidiMapModalView::MapEditor) {
     drawSysMidiMapModal(full);
     return;
   }

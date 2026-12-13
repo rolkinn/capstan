@@ -14,7 +14,7 @@
 
 // Firmware version formatted as "x.y" (updated only when explicitly requested)
 #ifndef CAPSTAN_VERSION
-#define CAPSTAN_VERSION "2.1"
+#define CAPSTAN_VERSION "2.2"
 #endif
 
 // Compile-time debug flag (0 in normal/release builds, 1 via `python build_all.py --debug`)
@@ -27,6 +27,7 @@ namespace looper {
 constexpr const char *ROOT_DIR = "/Capstan";
 constexpr const char *SONGS_DIR = "/Capstan/SONGS";
 constexpr const char *PLAYLISTS_DIR = "/Capstan/PLAYLISTS";
+constexpr const char *MIDI_MAPS_DIR = "/Capstan/MIDI_MAPS";
 constexpr const char *INST_PRESETS_DIR = "/Capstan/INSTRUMENT_PRESETS";
 constexpr const char *SOUNDFONTS_DIR = "/Capstan/SOUNDFONTS";
 constexpr const char *SAMPLES_DIR = "/Capstan/SAMPLES";
@@ -34,6 +35,9 @@ constexpr int MAX_SONGS = 64;                      // Max named song folders lis
 constexpr int MAX_SONG_NAME_LEN = 12;              // Max characters in a song folder name
 constexpr int MAX_PLAYLISTS = 64;                  // Max .plst files listed from /Capstan/PLAYLISTS
 constexpr int MAX_PLAYLIST_NAME_LEN = 12;          // Max characters in a playlist name
+constexpr int MAX_MIDI_MAP_PRESETS = 64;           // Max .mmap files listed from /Capstan/MIDI_MAPS
+constexpr int MAX_MIDI_MAP_PRESET_NAME_LEN = 12;   // Max characters in a MIDI map preset name
+constexpr int MAX_SAMPLE_REC_NAME_LEN = 20;        // Max characters in a recorded sampler WAV stem
 constexpr int MAX_SONGS_PER_PLAYLIST = 64;         // Max ordered song entries in a .plst file
 
 // Track counts & Internal Instruments

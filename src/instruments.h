@@ -436,16 +436,36 @@ void closeInstBrowser();
 void instBrowserMove(int dy, int pageDelta = 0);
 bool instBrowserConfirm(); // returns true if an instrument file was loaded and browser closed
 
-// System Settings Global Instrument Presets (`/Capstan/INSTRUMENT_PRESETS`) & Song Instrument Presets (`/Capstan/SONGS/<Song>/INSTRUMENTS`) Viewer & Delete Modal
+// System Settings Global Instrument Presets (`/Capstan/INSTRUMENT_PRESETS`) & Song Instrument Presets (`/Capstan/SONGS/<Song>/INSTRUMENTS`) Viewer, Editor & Delete Modal
+enum SysPresetAction : int {
+  SYS_PRESET_ACT_EDIT   = 0,
+  SYS_PRESET_ACT_DELETE = 1,
+  SYS_PRESET_ACT_COUNT  = 2
+};
+
 bool isSysPresetsModalOpen();
 bool isSysPresetsSongMode();
+bool isSysPresetsHeaderSelected();
+int sysPresetsActionCol();
+void setSysPresetsActionCol(int col);
 bool isSysPresetDeleteConfirmActive(int idx = -1);
-void openSysPresetsModal(bool songMode = false);
+void openSysPresetsModal(bool songMode = false, const char *focusInstName = nullptr);
 void closeSysPresetsModal();
-void sysPresetsMove(int dy, int pageDelta = 0);
+void sysPresetsMoveCursor(int dx, int dy, bool pageJump = false);
 void armSysPresetDeleteConfirm(int idx);
 void cancelSysPresetDeleteConfirm();
 bool sysPresetDeleteConfirmed(); // returns true if preset was deleted
+
+// Standalone Preset Edit / Create Session (entered via EDIT or NEW in Global / Song Instrument Presets)
+bool isPresetEditSessionActive();
+bool isPresetEditSongMode();
+const char *presetEditFocusName();
+void setPresetEditFocusName(const char *name);
+void assignUniquePresetDefaultName(int instIdx, InstType type, bool songMode);
+bool beginSysPresetEditSession(int &outSlot);
+bool beginSysPresetNewSession(int &outSlot);
+void endPresetEditSession();
+void presetEditRemoveTempFile();
 
 // Instrument Type Page Preset Selection Modal (`Load song preset...` / `Load global preset...`)
 bool isTypePresetModalOpen();

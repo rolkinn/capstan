@@ -148,7 +148,7 @@ FLASHMEM static void instrumentsDrawPage(bool full) {
       s.drawBox(bg, border);
       s.fillRect(PX, PX, SX(3), h - 2 * PX, barCol);
 
-      static const int pillW[INST_ROW_ACT_COUNT] = {SX(38), SX(40), SX(44), SX(38), SX(42)};
+      PROGMEM static const int pillW[INST_ROW_ACT_COUNT] = {SX(38), SX(40), SX(44), SX(38), SX(42)};
       int pillX[INST_ROW_ACT_COUNT] = {};
       int firstPillX = w - SX(6);
       if (hasCursor) {

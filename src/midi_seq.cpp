@@ -409,17 +409,6 @@ FLASHMEM void midiSeqStepInChannel(int t, int delta) {
   restoreIrq(irq);
 }
 
-FLASHMEM void midiSeqCycleInChannel(int t) {
-  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
-  MidiTrack &mt = midiTracks[t];
-  int idx = (mt.inChannel == MIDI_IN_OFF) ? 0 : ((int)mt.inChannel + 1);
-  idx = (idx + 1) % 18;
-  uint8_t nextCh = (idx == 0) ? MIDI_IN_OFF : (uint8_t)(idx - 1);
-  uint32_t irq = saveIrq();
-  mt.inChannel = nextCh;
-  restoreIrq(irq);
-}
-
 // UI order for MIDI OUT: 0 = OFF, 1..16 = C01..C16, 17..24 = I01..I08
 FLASHMEM void midiSeqSetOutChannel(int t, uint8_t dest) {
   if (t < 0 || t >= NUM_MIDI_TRACKS) return;

@@ -30,4 +30,5 @@ bool midiNoteEditorHasSelection();
 void midiNoteEditorClearSelection();
 void midiNoteEditorFlushSelectionForPlay();
 void midiNoteEditorMoveSelected(uint8_t dir);
+void flushMidiPendingWaveEdit();
 void serviceMidiPendingWaveMute(uint8_t currentKeys, bool editUsedAsMod);

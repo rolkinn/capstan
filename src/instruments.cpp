@@ -137,11 +137,22 @@ static bool instBrowserPresetMode = false;
 static bool instBrowserModalOpen = false;
 static bool sysPresetsModalOpen = false;
 static bool sysPresetsSongMode = false;
+static bool sysPresetsInHeader = false;
+static uint8_t sysPresetsCol = SYS_PRESET_ACT_EDIT;
 static int sysPresetDelConfirmIdx = -1;
 static uint32_t sysPresetDelConfirmUntilMs = 0;
 static bool typePresetModalOpen = false;
 static bool typePresetIsGlobal = false;
 static char instBrowserDir[INST_BROWSER_DIR_MAX] = "";
+
+// Standalone Preset Edit / Create Session backup state (small RAM1 + SD temp file, zero DMAMEM)
+static constexpr const char *PRESET_EDIT_TMP_PATH = "/Capstan/_PRSTED.TMP";
+static bool presetEditActive = false;
+static bool presetEditSongMode = false;
+static bool presetEditOrigWasEmpty = true;
+static int8_t presetEditSlot = -1;
+static int8_t presetEditOrigInstCursor = 0;
+static char presetEditFocusInstName[MAX_SONG_NAME_LEN + 1] = "";
 
 // On-demand `.FMI` preset browser preview state (small RAM1 only, zero DMAMEM)
 static constexpr const char *PREV_INST_TMP_PATH = "/Capstan/_PREVINST.TMP";
@@ -400,8 +411,16 @@ FLASHMEM bool fmSynthHasClipboard() {
 FLASHMEM void fmSynthResetAll() {
   instBrowserModalOpen = false;
   sysPresetsModalOpen = false;
+  sysPresetsInHeader = false;
+  sysPresetsCol = SYS_PRESET_ACT_EDIT;
   sysPresetDelConfirmIdx = -1;
   typePresetModalOpen = false;
+  presetEditActive = false;
+  presetEditSongMode = false;
+  presetEditOrigWasEmpty = true;
+  presetEditSlot = -1;
+  presetEditFocusInstName[0] = '\0';
+  presetEditRemoveTempFile();
   previewModalFlags = 0;
   instPreviewPlayHeld = false;
   instPreviewPlayReleasePending = false;
@@ -2441,6 +2460,7 @@ FLASHMEM static bool instPreviewCurrentCursorPath(char *out, size_t sz) {
       snprintf(out, sz, "%s/%.42s", songInstDir, ent->name);
     }
   } else {
+    if (sysPresetsModalOpen && sysPresetsInHeader) return false;
     if (sysPresetsSongMode) {
       char songInstDir[80];
       getSongInstrumentsDir(songInstDir, sizeof(songInstDir));
@@ -2620,7 +2640,10 @@ FLASHMEM void instPreviewPlayRelease() {
 }
 
 FLASHMEM static void scanPresetsDirectoryWindow(const char *dirPath, bool createIfMissing,
-                                                const InstBrowserEntry *pivot, int pivotIdx, int wantStart) {
+                                                const InstBrowserEntry *pivot, int pivotIdx, int wantStart,
+                                                const char *matchInstName = nullptr, int *outMatchIdx = nullptr,
+                                                InstBrowserEntry *outMatchEntry = nullptr) {
+  if (outMatchIdx) *outMatchIdx = -1;
   instBrowserPresetMode = true;
   if (!dirPath || !dirPath[0]) {
     instBrowserCount = 0;
@@ -2653,6 +2676,10 @@ FLASHMEM static void scanPresetsDirectoryWindow(const char *dirPath, bool create
 
   InstBrowserEntry pivotCopy{};
   const bool usePivot = (pivot != nullptr);
+  const bool wantMatch = (matchInstName != nullptr && matchInstName[0] != '\0');
+  bool hasMatched = false;
+  int beforeMatchCount = 0;
+  InstBrowserEntry bestMatch{};
   int pOff = 0;
   int leftCap = 0;
   int rightCap = MAX_INST_BROWSER_ENTRIES;
@@ -2695,6 +2722,18 @@ FLASHMEM static void scanPresetsDirectoryWindow(const char *dirPath, bool create
     item.instType = sid.patch.type;
     sanitizeInstName(sid.patch.name, item.instName, sizeof(item.instName), 0, (InstType)sid.patch.type);
 
+    if (wantMatch) {
+      int mcmp = strcasecmp(item.instName, matchInstName);
+      if (mcmp < 0) {
+        beforeMatchCount++;
+      } else if (mcmp == 0) {
+        if (!hasMatched || instPresetEntryComesBefore(item, bestMatch)) {
+          bestMatch = item;
+          hasMatched = true;
+        }
+      }
+    }
+
     totalCount++;
     if (!usePivot) {
       pagedInsertSmallest(instBrowserEntries, rightCount, rightCap, item, instPresetEntryComesBefore);
@@ -2706,6 +2745,11 @@ FLASHMEM static void scanPresetsDirectoryWindow(const char *dirPath, bool create
     keepStreaming();
   }
   dir.close();
+
+  if (hasMatched) {
+    if (outMatchIdx) *outMatchIdx = beforeMatchCount;
+    if (outMatchEntry) *outMatchEntry = bestMatch;
+  }
 
   pagedFinalizeWindow(instBrowserEntries, usePivot, pivotCopy, pivotIdx, pOff, leftCount, rightCount,
                       totalCount, instBrowserCount, instBrowserWinStart, instBrowserWinCount);
@@ -2925,8 +2969,20 @@ FLASHMEM bool isSysPresetsSongMode() {
   return sysPresetsSongMode;
 }
 
+FLASHMEM bool isSysPresetsHeaderSelected() {
+  return sysPresetsInHeader;
+}
+
+FLASHMEM int sysPresetsActionCol() {
+  return (int)sysPresetsCol;
+}
+
+FLASHMEM void setSysPresetsActionCol(int col) {
+  sysPresetsCol = (uint8_t)constrain(col, 0, SYS_PRESET_ACT_COUNT - 1);
+}
+
 FLASHMEM bool isSysPresetDeleteConfirmActive(int idx) {
-  if (!sysPresetsModalOpen || sysPresetDelConfirmIdx < 0) return false;
+  if (!sysPresetsModalOpen || sysPresetsInHeader || sysPresetDelConfirmIdx < 0) return false;
   if ((int32_t)(sysPresetDelConfirmUntilMs - millis()) <= 0) {
     sysPresetDelConfirmIdx = -1;
     return false;
@@ -2934,22 +2990,42 @@ FLASHMEM bool isSysPresetDeleteConfirmActive(int idx) {
   return (idx < 0) || (sysPresetDelConfirmIdx == idx);
 }
 
-FLASHMEM void openSysPresetsModal(bool songMode) {
+FLASHMEM void openSysPresetsModal(bool songMode, const char *focusInstName) {
   instPreviewCancelAndRestore();
   closeSf2Browser();
   instBrowserModalOpen = false;
   typePresetModalOpen = false;
   sysPresetsSongMode = songMode;
   sysPresetDelConfirmIdx = -1;
+  sysPresetsCol = SYS_PRESET_ACT_EDIT;
   instBrowserCur = 0;
   instBrowserScr = 0;
+
+  int matchedIdx = -1;
+  InstBrowserEntry matchedEntry{};
+  char songDir[80] = {};
+  const char *dirPath = INST_PRESETS_DIR;
+  bool createDir = true;
   if (songMode) {
-    char songDir[80];
     getSongInstrumentsDir(songDir, sizeof(songDir));
-    scanPresetsInDirectory(songDir, false);
-  } else {
-    scanPresetsInDirectory(INST_PRESETS_DIR, true);
+    dirPath = songDir;
+    createDir = false;
   }
+  scanPresetsDirectoryWindow(dirPath, createDir, nullptr, 0, 0,
+                             (focusInstName && focusInstName[0]) ? focusInstName : nullptr,
+                             &matchedIdx, &matchedEntry);
+  if (matchedIdx >= 0 && instBrowserCount > 0) {
+    instBrowserCur = constrain(matchedIdx, 0, instBrowserCount - 1);
+    if (instBrowserCur >= instBrowserWinCount) {
+      int maxScroll = max(0, instBrowserCount - INST_BROWSER_VISIBLE_ROWS);
+      instBrowserScr = constrain(instBrowserCur - INST_BROWSER_VISIBLE_ROWS + 1, 0, maxScroll);
+      int maxWinStart = max(0, instBrowserCount - MAX_INST_BROWSER_ENTRIES);
+      int wantStart = constrain(instBrowserScr - 12, 0, maxWinStart);
+      scanPresetsDirectoryWindow(dirPath, false, &matchedEntry, instBrowserCur, wantStart);
+    }
+  }
+  syncInstBrowserScroll();
+  sysPresetsInHeader = (instBrowserCount <= 0);
   sysPresetsModalOpen = true;
   syncFmiPreviewModalFlag();
 }
@@ -2958,21 +3034,51 @@ FLASHMEM void closeSysPresetsModal() {
   instPreviewCancelAndRestore();
   sysPresetsModalOpen = false;
   sysPresetsSongMode = false;
+  sysPresetsInHeader = false;
+  sysPresetsCol = SYS_PRESET_ACT_EDIT;
   sysPresetDelConfirmIdx = -1;
   syncFmiPreviewModalFlag();
 }
 
-FLASHMEM void sysPresetsMove(int dy, int pageDelta) {
+FLASHMEM void sysPresetsMoveCursor(int dx, int dy, bool pageJump) {
   if (!sysPresetsModalOpen) return;
   sysPresetDelConfirmIdx = -1;
-  if (instBrowserCount <= 0) return;
-  int step = dy + pageDelta * INST_BROWSER_VISIBLE_ROWS;
-  if (step == 0) return;
-  int nextCur = constrain(instBrowserCur + step, 0, instBrowserCount - 1);
-  if (nextCur != instBrowserCur) {
-    instPreviewOnCursorChanged();
-    instBrowserCur = nextCur;
-    syncInstBrowserScroll();
+
+  if (dy != 0) {
+    if (sysPresetsInHeader) {
+      if (dy > 0 && instBrowserCount > 0) {
+        instPreviewOnCursorChanged();
+        sysPresetsInHeader = false;
+        sysPresetsCol = SYS_PRESET_ACT_EDIT;
+        instBrowserCur = 0;
+        instBrowserScr = 0;
+        syncInstBrowserScroll();
+      }
+    } else if (!pageJump && dy < 0 && instBrowserCur <= 0) {
+      instPreviewCancelAndRestore();
+      sysPresetsInHeader = true;
+    } else if (instBrowserCount > 0) {
+      int step = pageJump ? (dy * INST_BROWSER_VISIBLE_ROWS) : dy;
+      int nextCur = constrain(instBrowserCur + step, 0, instBrowserCount - 1);
+      if (nextCur != instBrowserCur) {
+        instPreviewOnCursorChanged();
+        instBrowserCur = nextCur;
+        syncInstBrowserScroll();
+      }
+    }
+  }
+
+  if (dx != 0 && !sysPresetsInHeader && instBrowserCount > 0) {
+    if (pageJump) {
+      int nextCur = constrain(instBrowserCur + dx * INST_BROWSER_VISIBLE_ROWS, 0, instBrowserCount - 1);
+      if (nextCur != instBrowserCur) {
+        instPreviewOnCursorChanged();
+        instBrowserCur = nextCur;
+        syncInstBrowserScroll();
+      }
+    } else {
+      sysPresetsCol = (uint8_t)constrain((int)sysPresetsCol + dx, 0, SYS_PRESET_ACT_COUNT - 1);
+    }
   }
 }
 
@@ -3032,7 +3138,212 @@ FLASHMEM bool sysPresetDeleteConfirmed() {
     }
     scanPresetsInDirectory(INST_PRESETS_DIR, true, prevEnt ? &prevPivot : nullptr, idx - 1);
   }
+  if (instBrowserCount <= 0) {
+    sysPresetsInHeader = true;
+    sysPresetsCol = SYS_PRESET_ACT_EDIT;
+  }
   return ok;
+}
+
+// ============================================================================
+// Standalone Preset Edit / Create Session (Global & Song Instrument Presets)
+// ============================================================================
+FLASHMEM void presetEditRemoveTempFile() {
+  if (SD.sdfs.exists(PRESET_EDIT_TMP_PATH)) {
+    SD.sdfs.remove(PRESET_EDIT_TMP_PATH);
+  }
+}
+
+FLASHMEM bool isPresetEditSessionActive() {
+  return presetEditActive;
+}
+
+FLASHMEM bool isPresetEditSongMode() {
+  return presetEditSongMode;
+}
+
+FLASHMEM const char *presetEditFocusName() {
+  return presetEditFocusInstName;
+}
+
+FLASHMEM void setPresetEditFocusName(const char *name) {
+  if (!name || !name[0]) {
+    presetEditFocusInstName[0] = '\0';
+    return;
+  }
+  snprintf(presetEditFocusInstName, sizeof(presetEditFocusInstName), "%s", name);
+}
+
+FLASHMEM void assignUniquePresetDefaultName(int instIdx, InstType type, bool songMode) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  const InstEngineOps *ops = instEngineForType(type);
+  const char *pfx = ops ? ops->defaultPrefix : "FM";
+
+  char dirPath[80];
+  if (songMode) {
+    getSongInstrumentsDir(dirPath, sizeof(dirPath));
+  } else {
+    snprintf(dirPath, sizeof(dirPath), "%s", INST_PRESETS_DIR);
+  }
+
+  for (int n = 1; n <= 99; n++) {
+    char cand[MAX_SONG_NAME_LEN + 1];
+    snprintf(cand, sizeof(cand), "%s_%02d", pfx, n);
+    char fullPath[128];
+    snprintf(fullPath, sizeof(fullPath), "%s/%s.FMI", dirPath, cand);
+    if (!SD.sdfs.exists(fullPath)) {
+      snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s", cand);
+      setPresetEditFocusName(cand);
+      return;
+    }
+  }
+  snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s_01", pfx);
+  setPresetEditFocusName(patches[instIdx].name);
+}
+
+FLASHMEM static int pickPresetEditScratchSlot() {
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if (fmSynthIsSlotEmpty(i)) return i;
+  }
+  for (int i = NUM_INSTRUMENTS - 1; i >= 0; i--) {
+    const uint8_t dest = (uint8_t)(17 + i);
+    bool routed = false;
+    for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
+      if (midiTracks[t].outChannel == dest && !midiTracks[t].muted) {
+        routed = true;
+        break;
+      }
+    }
+    if (!routed) return i;
+  }
+  return NUM_INSTRUMENTS - 1;
+}
+
+FLASHMEM static bool backupSlotForPresetEdit(int slot, bool &outWasEmpty) {
+  if (slot < 0 || slot >= NUM_INSTRUMENTS) return false;
+  if (fmSynthIsSlotEmpty(slot)) {
+    outWasEmpty = true;
+    presetEditRemoveTempFile();
+    return true;
+  }
+  if (!saveInstrumentFileToPath(slot, PRESET_EDIT_TMP_PATH, false)) {
+    return false;
+  }
+  outWasEmpty = false;
+  return true;
+}
+
+FLASHMEM void endPresetEditSession() {
+  if (!presetEditActive) return;
+  instPreviewCancelAndRestore();
+
+  const int slot = presetEditSlot;
+  const bool wasEmpty = presetEditOrigWasEmpty;
+  const int origCur = presetEditOrigInstCursor;
+
+  presetEditActive = false;
+  presetEditSlot = -1;
+
+  if (slot >= 0 && slot < NUM_INSTRUMENTS) {
+    fmSynthSilenceInst(slot);
+    if (wasEmpty) {
+      fmSynthDeleteSlot(slot);
+    } else {
+      if (!fmSynthLoadInstrumentFile(slot, PRESET_EDIT_TMP_PATH)) {
+        fmSynthDeleteSlot(slot);
+      } else {
+        fmSynthRefreshEnvelopeRates(slot);
+      }
+      presetEditRemoveTempFile();
+    }
+  } else {
+    presetEditRemoveTempFile();
+  }
+
+  instListCursor = constrain(origCur, 0, NUM_INSTRUMENTS - 1);
+}
+
+FLASHMEM bool beginSysPresetEditSession(int &outSlot) {
+  if (!sysPresetsModalOpen || sysPresetsInHeader || instBrowserCount <= 0) return false;
+  const int idx = constrain(instBrowserCur, 0, instBrowserCount - 1);
+  const InstBrowserEntry *ent = instBrowserEntryAt(idx);
+  if (!ent || ent->isDir != 0) return false;
+
+  const bool songMode = sysPresetsSongMode;
+  char fName[sizeof(instBrowserEntries[0].name)];
+  char focusName[MAX_SONG_NAME_LEN + 1];
+  memcpy(fName, ent->name, sizeof(fName));
+  fName[sizeof(fName) - 1] = '\0';
+  snprintf(focusName, sizeof(focusName), "%s", ent->instName);
+
+  char fullPath[128];
+  if (songMode) {
+    char songDir[80];
+    getSongInstrumentsDir(songDir, sizeof(songDir));
+    snprintf(fullPath, sizeof(fullPath), "%s/%s", songDir, fName);
+  } else {
+    snprintf(fullPath, sizeof(fullPath), "%s/%s", INST_PRESETS_DIR, fName);
+  }
+
+  // Restore any previewed slot back to the song's true slot state before snapshotting
+  instPreviewCancelAndRestore();
+  if (presetEditActive) {
+    endPresetEditSession();
+  }
+
+  const int slot = pickPresetEditScratchSlot();
+  bool wasEmpty = true;
+  if (!backupSlotForPresetEdit(slot, wasEmpty)) {
+    return false;
+  }
+
+  if (!fmSynthLoadInstrumentFile(slot, fullPath)) {
+    if (wasEmpty) {
+      fmSynthDeleteSlot(slot);
+    } else {
+      fmSynthLoadInstrumentFile(slot, PRESET_EDIT_TMP_PATH);
+      fmSynthRefreshEnvelopeRates(slot);
+      presetEditRemoveTempFile();
+    }
+    return false;
+  }
+  fmSynthRefreshEnvelopeRates(slot);
+
+  presetEditActive = true;
+  presetEditSongMode = songMode;
+  presetEditOrigWasEmpty = wasEmpty;
+  presetEditSlot = (int8_t)slot;
+  presetEditOrigInstCursor = (int8_t)constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
+  setPresetEditFocusName(patches[slot].name[0] ? patches[slot].name : focusName);
+  outSlot = slot;
+  return true;
+}
+
+FLASHMEM bool beginSysPresetNewSession(int &outSlot) {
+  if (!sysPresetsModalOpen) return false;
+  const bool songMode = sysPresetsSongMode;
+
+  instPreviewCancelAndRestore();
+  if (presetEditActive) {
+    endPresetEditSession();
+  }
+
+  const int slot = pickPresetEditScratchSlot();
+  bool wasEmpty = true;
+  if (!backupSlotForPresetEdit(slot, wasEmpty)) {
+    return false;
+  }
+
+  fmSynthDeleteSlot(slot);
+
+  presetEditActive = true;
+  presetEditSongMode = songMode;
+  presetEditOrigWasEmpty = wasEmpty;
+  presetEditSlot = (int8_t)slot;
+  presetEditOrigInstCursor = (int8_t)constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
+  presetEditFocusInstName[0] = '\0';
+  outSlot = slot;
+  return true;
 }
 
 FLASHMEM bool isTypePresetModalOpen() {

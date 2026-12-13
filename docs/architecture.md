@@ -1,10 +1,10 @@
-# Capstan Architecture (`v2.1`)
+# Capstan Architecture (`v2.2`)
 
 > **Hardware Reference**: For pinouts, peripheral buses, display drivers, codec/charger setup, and composite USB details, see [M8 Hardware Reference](./HARDWARE.md).
 
 ## 1. Overview
 
-**Capstan** (`CAPSTAN_VERSION = "2.1"`) is a custom firmware for the **M8 Model:01** (Teensy 4.0) and **M8 Model:02** (Teensy MicroMod) implementing:
+**Capstan** (`CAPSTAN_VERSION = "2.2"`) is a custom firmware for the **M8 Model:01** (Teensy 4.0) and **M8 Model:02** (Teensy MicroMod) implementing:
 - **8-Track Linear Audio Tape Recorder**: 4 Stereo tracks (`A1`–`A4`, 16-bit 44.1 kHz stereo PCM) + 4 Mono tracks (`A5`–`A8`, 16-bit 44.1 kHz mono PCM, `L`/`R`/`LR` input tap), up to **666 seconds** (`29,370,600` frames) per track, with variable-speed playback (`-5.00x` to `+5.00x`, granular scrub above `2.00x`), sound-on-sound overdub, replace recording, `20` `AudioRecSrc` capture taps (`LIN`, `USB`, `M01`–`M08`, `A01`–`A08`, `PRE`, `PST`, plus `SRC` off; `Count = 21`), and `8 fps` 4-bit nibble waveform overviews.
 - **8-Track Linear MIDI Sequencer & Piano Roll Editor**: `480 PPQN` resolution, up to `2,048` events per track (`128 KB` total in `RAM2 DMAMEM`), recording Note On/Off, Control Change (CC), and Pitch Bend, with per-track input (`OFF`, `ALL`, `01`–`16`), output routing (`OFF`, external `C01`–`C16`, or internal instruments `I01`–`I08`), quantization (`4th`/`8th`/`16th`/`32nd`), an interactive 18-row Piano Roll overlay, and Format 0 `.mid` import/export.
 - **8-Slot Multi-Engine Internal Synthesizer, Sampler & SoundFont Host (`I01`–`I08`)**: `32`-voice dynamically shared global polyphony pool (up to `8` voices per instrument), per-voice 2-pole SVF + quadratic ADSR envelopes, `instBusLimiter`, isolated `captureMidiTrack` stem rendering, and **five modular `InstEngineOps` engines**:
@@ -19,7 +19,7 @@
 - **Chromatic Tuner, Playlists & Comprehensive MIDI/USB Integration**:
   - **Chromatic Tuner**: `2x`-decimated `4 KB` `RAM1` `tunerRing`, `20 Hz` two-band YIN CMNDF detector with parabolic fit, `30 Hz` strobe UI, per-song `A4 REF` (`400.0..480.0 Hz`), `SHIFT+EDIT` pitch match, and live pre-Drive MIDI audition.
   - **Playlists & Exports**: `/Capstan/PLAYLISTS/*.plst` setlist player with power-button Play Lock (`LOCK ->`), 1.0x realtime Master WAV bounce (`<Song>/<Song>.wav`), and non-realtime SMF0 MIDI track/clip export (no per-track WAV stem export exists).
-  - **MIDI & USB**: External MIDI Clock sync (`Internal`, `Ext Auto`, `Ext USB`, `Ext TRS`), Clock Out with echo suppression, Standard MIDI Transport (`0xFA`/`0xFB`/`0xFC`/`0xF2`) & MMC SysEx, `5`-category (`164`-target) Global MIDI CC Map (`SYSTEM.DAT` **v5**), `34`-slot Per-Instrument CC Map (`IMAP`/`IM1P`), Variant B `USB CHARGE WHILE ON` descriptor re-enumeration, and composite `Serial + MIDI + 2-ch In/Out UAC2 Audio + dynamic MSC` USB (`usb=serialmsc`).
+  - **MIDI & USB**: External MIDI Clock sync (`Internal`, `Ext Auto`, `Ext USB`, `Ext TRS`), Clock Out with echo suppression, Standard MIDI Transport (`0xFA`/`0xFB`/`0xFC`/`0xF2`) & MMC SysEx, `5`-category (`164`-target) Global MIDI CC Map (`SYSTEM.DAT` **v5** + `/Capstan/MIDI_MAPS/*.mmap` presets), `34`-slot Per-Instrument CC Map (`IMAP`/`IM1P`), Variant B `USB CHARGE WHILE ON` descriptor re-enumeration, and composite `Serial + MIDI + 2-ch In/Out UAC2 Audio + dynamic MSC` USB (`usb=serialmsc`).
 
 ---
 
@@ -29,7 +29,7 @@
 |---|---|
 | [`Capstan.ino`](../Capstan.ino) | `setup()` / `loop()`, Teensy Audio graph (`AudioInputI2S -> LooperEngine -> AudioOutputI2S`), `CAPSTAN_DEBUG` freeze watchdog (`prio 255`), power button, SD hot-swap |
 | [`build_all.py`](../build_all.py) | Unified build, verification, and release packaging script for Model:01 (`teensy40`) and Model:02 (`teensyMM`) |
-| [`src/config.h`](../src/config.h) | Global constants (`CAPSTAN_VERSION = "2.1"`, `SAMPLE_RATE_HZ = 44100`, `MAX_TAPE_SECONDS = 666`, buffer sizes, Option A HP/Spk gain laws, `MIDI_PPQN = 480`, `SCREEN_BLANK_TIMEOUT_MS`) |
+| [`src/config.h`](../src/config.h) | Global constants (`CAPSTAN_VERSION = "2.2"`, `SAMPLE_RATE_HZ = 44100`, `MAX_TAPE_SECONDS = 666`, buffer sizes, Option A HP/Spk gain laws, `MIDI_PPQN = 480`, `SCREEN_BLANK_TIMEOUT_MS`) |
 | [`src/colors.h`](../src/colors.h) | Compile-time `rgb565()` / `blend565()` palette and per-page / per-track / tick colors |
 | [`src/M8Board.h`](../src/M8Board.h), [`src/M8Board.cpp`](../src/M8Board.cpp), [`src/ili9341_spi.h`](../src/ili9341_spi.h), [`src/ili9341_spi.cpp`](../src/ili9341_spi.cpp), [`src/ili9488_spi.h`](../src/ili9488_spi.h), [`src/ili9488_spi.cpp`](../src/ili9488_spi.cpp) | Hardware abstraction for M8 Model:01 (Variants A & B, `ILI9341Spi` @ `30 MHz`) and Model:02 (`ILI9488Spi` @ `60 MHz` RGB666): I2C keys (`MCP23008`/`SX1508`), headphone sense, speaker amp, `BQ2589x` + `STC3115` + `chargeGuard()`, Pin 1 SD rail, Model:02 D-latch `powerOff()`, TRS MIDI |
 | [`src/engine.h`](../src/engine.h), [`src/engine.cpp`](../src/engine.cpp) | 44.1 kHz Audio ISR (`LooperEngine::update()`): 8-track playback, overdub/replace/resample capture, varispeed (`-5.00x..+5.00x`), punch/loop window, threshold trigger, adaptive LUT woodblock metronome, per-track Vol/Bal/Pan/Solo, 2-ch stereo USB UAC2 I/O |
@@ -40,7 +40,7 @@
 | [`src/midi_map.h`](../src/midi_map.h), [`src/midi_map.cpp`](../src/midi_map.cpp) | Global MIDI CC Map (`5` categories, `158` targets, `mappedCcChMask[128]`), virtual MIDI navigation/modifiers, Per-Instrument CC Map (`34` slots, `IMAP`/`IM1P`) & MIDI Learn |
 | [`src/instruments.h`](../src/instruments.h), [`src/instruments.cpp`](../src/instruments.cpp), [`src/inst_fm2op.*`](../src/inst_fm2op.h), [`src/inst_phasedist.*`](../src/inst_phasedist.h), [`src/inst_sampler.*`](../src/inst_sampler.h), [`src/inst_noisedrone.*`](../src/inst_noisedrone.h), [`src/inst_sf2.*`](../src/inst_sf2.h) | 8-slot `InstEngineOps` host (`32` voices, `instBusLimiter`, `captureMidiTrack` stems, `INST.DAT` v3 / `.FMI` v3) + 5 synthesis/sample engines (`FM2`, `PD`, `SMP`, `NTD`, `SF2`) |
 | [`src/tuner.h`](../src/tuner.h), [`src/tuner.cpp`](../src/tuner.cpp) | Chromatic Tuner (`2x`-decimated `tunerRing` ISR tap, `20 Hz` two-band YIN CMNDF + parabolic fit, `A4 REF` pitch match) |
-| [`src/storage.h`](../src/storage.h), [`src/storage.cpp`](../src/storage.cpp), [`src/paged_dir_scanner.h`](../src/paged_dir_scanner.h) | `DMA_SDIO` streaming (`AUDIO/TRACK1.WAV`–`TRACK8.WAV`), shared `16 KB` `RAM1` `chunk`, shared paged SD browser helpers, manual-save-only song/playlist/system persistence (`SONG.DAT` v3 w/ legacy v2 read compatibility, `MIDI.DAT` v2, `INST.DAT` v3, `SYSTEM.DAT` v5, `*.plst`), realtime Master WAV bounce |
+| [`src/storage.h`](../src/storage.h), [`src/storage.cpp`](../src/storage.cpp), [`src/paged_dir_scanner.h`](../src/paged_dir_scanner.h) | `DMA_SDIO` streaming (`AUDIO/TRACK1.WAV`–`TRACK8.WAV`), shared `16 KB` `RAM1` `chunk`, shared paged SD browser helpers, manual-save-only song/playlist/MIDI-map/system persistence (`SONG.DAT` v3 w/ legacy v2 read compatibility, `MIDI.DAT` v2, `INST.DAT` v3, `SYSTEM.DAT` v5, `*.plst`, `*.mmap`), realtime Master WAV bounce |
 | [`src/track_edit.h`](../src/track_edit.h), [`src/track_edit.cpp`](../src/track_edit.cpp) | Modular `TRACK_EDIT_OPS` (`SET PUNCH/LOOP REGION`, `QUANTIZE`, `COPY`, `CUT`, `PASTE`, `DUPL`, `CLR`, `CROP`, `TRIM`, `EXPORT/LOAD CLIP`) for Audio and MIDI tracks |
 | [`src/app.h`](../src/app.h), [`src/app.cpp`](../src/app.cpp) | Shared UI/cursor/modal state, `setPage()` lifecycle, `SGTL5000` PGA slewing, USB charge descriptor sync, transport & step helpers |
 | [`src/pages.h`](../src/pages.h), `src/page_*.h`, `src/page_*.cpp` | `PageOps` descriptors for all 9 pages (`Audio`, `Midi`, `SongSettings`, `Main`, `SystemSettings`, `Instruments`, `InstrumentType`, `InstrumentEdit`, `Master`) |
@@ -77,15 +77,15 @@ flowchart LR
 
 ---
 
-## 4. Teensy 4.0 / MicroMod Memory Layout (`v2.1` Verified ELF Totals)
+## 4. Teensy 4.0 / MicroMod Memory Layout (`v2.2` Verified ELF Totals)
 
 Both Model:01 and Model:02 link with `_flexram_bank_config = 0x5555AAEF` (`5` ITCM banks = `163,840 B` + `11` DTCM banks = `360,448 B` below `_estack = 0x20058000`, plus `512 KiB` `OCRAM2` `RAM2` / `DMAMEM`):
 
-- **FLASH (`code + progmem + .data` + headers)**: `616,616 B` code + `58,816 B` data + `8,596 B` headers on Model:01; `616,224 B` code + `60,780 B` data + `9,072 B` headers on Model:02.
+- **FLASH (`code + progmem + .data` + headers)**: `629,904 B` code + `59,084 B` data + `8,352 B` headers on Model:01; `629,576 B` code + `61,048 B` data + `8,764 B` headers on Model:02.
 - **RAM1 `ITCM` (`_etext`, uncached code)**:
-  - **`162,808 B` on both Model:01 and Model:02 (`1,032 B` free in bank 5)**. Holds all `44.1 kHz` / `4 kHz` Audio & MIDI ISR paths (including 128-sample batched Master, Instrument, Audio Track Insert, and Audio Input FX, inlined voice envelope/SVF & reverb allpasses, and zero-I/O Sampler/SoundFont Note-On fast paths) plus hot `Surface` / `GLYPH_LUT` / `ILI9341Spi` / `ILI9488Spi` pixel-pushing primitives, while cold UI pages, SD storage, FX setup, and USB EP0 paths run from `FLASHMEM`.
+  - **`162,936 B` on both Model:01 and Model:02 (`904 B` free in bank 5)**. Holds all `44.1 kHz` / `4 kHz` Audio & MIDI ISR paths (including 128-sample batched Master, Instrument, Audio Track Insert, and Audio Input FX, inlined voice envelope/SVF & reverb allpasses, and zero-I/O Sampler/SoundFont Note-On fast paths) plus hot `Surface` / `GLYPH_LUT` / `ILI9341Spi` / `ILI9488Spi` pixel-pushing primitives, while cold UI pages, SD storage, FX setup, and USB EP0 paths run from `FLASHMEM`.
 - **RAM1 `DTCM` (`.data + .bss`, tightly coupled, uncached)**:
-  - `286,272 B` used (**`74,176 B` free** for stack, `>= 58,000 B` floor) on Model:01; `301,376 B` used (**`59,072 B` free** for stack, `>= 58,000 B` floor) on Model:02.
+  - `286,336 B` used (**`74,112 B` free** for stack, `>= 58,000 B` floor) on Model:01; `301,440 B` used (**`59,008 B` free** for stack, `>= 58,000 B` floor) on Model:02.
   - Major DTCM buffers: `sf2PreRoll[32][642]` (`41,088 B`), `samplerStreams[8]` (`34,112 B`), `inputRing[8192]` (`32,768 B`), `delayBufL` (`28,880 B`), `chunk[4096]` (`16,384 B` shared `DMA_SDIO`/MSC buffer), `cellBuf` (`14,800 B` M01 / `30,000 B` M02), Reverb/Chorus/Tape/Comp DTCM pools (`~22.2 KB`), `sf2Voices`/`voices`/`sf2Slots` (`8,640 B` `.data`), `tunerRing[2048]` (`4,096 B`), `usb_midi rx_buffer` (`3,072 B`), 3× `LookaheadMonitorLimiter` (`2,424 B`), `tracks[8]` (`1,376 B`, `FsFile` + state), `instEnvRates[8]` (`416 B`).
   - Transient `loop()` stack peaks: `runYinDetectStep()` allocates `17,576 B` (`~17.6 KB`); `ui_splash.cpp` allocates up to `11,160 B` (`strip[]`).
 - **RAM2 `DMAMEM` (`.bss.dma`, `512 KiB` cached OCRAM2)**:

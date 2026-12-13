@@ -75,57 +75,6 @@ FLASHMEM static void cancelMidiPendingWaveMute() {
   pendingWaveEditTapMs = 0;
 }
 
-FLASHMEM static void toggleMidiWaveSolo(int t) {
-  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
-  MidiTrack &mt = midiTracks[t];
-  const bool wasMuted = mt.muted;
-
-  bool onlyThisSolo = mt.solo;
-  if (onlyThisSolo) {
-    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
-      if (i != t && midiTracks[i].solo) {
-        onlyThisSolo = false;
-        break;
-      }
-    }
-    if (onlyThisSolo) {
-      for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
-        if (tracks[i].solo) {
-          onlyThisSolo = false;
-          break;
-        }
-      }
-    }
-  }
-
-  if (onlyThisSolo && !wasMuted) {
-    mt.solo = false;
-  } else {
-    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
-      tracks[i].solo = false;
-    }
-    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
-      midiTracks[i].solo = (i == t);
-    }
-    mt.muted = false;
-  }
-  midiSeqSilenceMutedTracks();
-  saveSessionWhenIdle();
-}
-
-FLASHMEM static void toggleMidiWaveMute(int t) {
-  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
-  MidiTrack &mt = midiTracks[t];
-  if (mt.muted) {
-    mt.muted = false;
-  } else {
-    mt.muted = true;
-    mt.solo = false;
-    midiSeqSilenceMutedTracks();
-  }
-  saveSessionWhenIdle();
-}
-
 FLASHMEM static void toggleMidiWavePunchAndArm(int t) {
   if (t < 0 || t >= NUM_MIDI_TRACKS) return;
   SongSettings &ps = songSettings();
@@ -147,12 +96,12 @@ FLASHMEM static void applyPendingMidiWaveMute() {
   int t = pendingWaveEditTapTrack;
   cancelMidiPendingWaveMute();
   MidiTrack &tr = midiTracks[t];
-  if (tr.eventCount > 0) {
-    toggleMidiWaveSolo(t);
-  } else {
-    armMidiTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
-  }
+  armMidiTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
   uiForceRedraw();
+}
+
+FLASHMEM void flushMidiPendingWaveEdit() {
+  applyPendingMidiWaveMute();
 }
 
 FLASHMEM void serviceMidiPendingWaveMute(uint8_t currentKeys, bool editUsedAsMod) {
@@ -815,11 +764,7 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
   if (midiCell == MID_CELL_WAVE) {
     if (shiftHeld) {
       cancelMidiPendingWaveMute();
-      if (tr.eventCount > 0) {
-        toggleMidiWaveMute(t);
-      } else {
-        toggleMidiWavePunchAndArm(t);
-      }
+      toggleMidiWavePunchAndArm(t);
       uiForceRedraw();
     } else {
       uint32_t nowMs = millis();
@@ -850,8 +795,11 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
     saveSessionWhenIdle();
     uiForceRedraw();
   } else if (midiCell == MID_CELL_INCH) {
-    midiSeqCycleInChannel(t);
-    saveSessionWhenIdle();
+    if (shiftHeld) {
+      appToggleMidiTrackMute(t);
+    } else {
+      appToggleMidiTrackSolo(t);
+    }
     uiForceRedraw();
   } else if (midiCell == MID_CELL_OUTCH) {
     if (shiftHeld && tr.outChannel >= 17) {

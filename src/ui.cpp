@@ -414,7 +414,7 @@ FLASHMEM static void drawHeaderBar(bool full) {
         snprintf(tok[6], sizeof(tok[6]), "%ld", (long)sixteenthInBar);
         snprintf(tok[7], sizeof(tok[7]), "%ld", (long)thirtySecondInBar);
 
-        static const char *const SEP[HEADER_CELL_COUNT] = {":", ".", " ", ".", ".", ".", ".", ""};
+        PROGMEM static const char *const SEP[HEADER_CELL_COUNT] = {":", ".", " ", ".", ".", ".", ".", ""};
         int curX = tx;
         int ty = TY(boxH);
         int pillY = max(0, ty - SY(2));
@@ -784,9 +784,9 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
       s.fillRect(0, 0, infoStripW, stripH, BG);
 
       if (winOn) {
-        static const int punchX[2] = {SX(2), SX(123)};
-        static const int punchW[2] = {SX(119), SX(119)};
-        static const char *const PUNCH_PREFIX[2] = {"IN:", "OUT:"};
+        PROGMEM static const int punchX[2] = {SX(2), SX(123)};
+        PROGMEM static const int punchW[2] = {SX(119), SX(119)};
+        PROGMEM static const char *const PUNCH_PREFIX[2] = {"IN:", "OUT:"};
         uint32_t punchFrames[2] = {ps.punchInFrame, ps.punchOutFrame};
         const int cellsPerBox = barBeatMode ? 5 : 3;
 
@@ -803,8 +803,8 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           s.fillRect(cx + 1, 1, cw - 2, stripH - 2, bg);
 
           char tok[5][16];
-          static const char *const TIME_SEP[3] = {":", ".", ""};
-          static const char *const BAR_SEP[5] = {".", ".", ".", ".", ""};
+          PROGMEM static const char *const TIME_SEP[3] = {":", ".", ""};
+          PROGMEM static const char *const BAR_SEP[5] = {".", ".", ".", ".", ""};
           const char *const *sep = barBeatMode ? BAR_SEP : TIME_SEP;
 
           if (barBeatMode) {
@@ -859,8 +859,8 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           }
         }
       } else {
-        static const int infoX[INFO_CELL_COUNT] = {SX(2), SX(76), SX(160)};
-        static const int infoW[INFO_CELL_COUNT] = {SX(72), SX(82), SX(82)};
+        PROGMEM static const int infoX[INFO_CELL_COUNT] = {SX(2), SX(76), SX(160)};
+        PROGMEM static const int infoW[INFO_CELL_COUNT] = {SX(72), SX(82), SX(82)};
 
         for (int c = 0; c < INFO_CELL_COUNT; c++) {
           bool sel = (infoSelCell == c);
@@ -1121,33 +1121,44 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
   const KeyboardTarget tgt = saveKeyboardTarget();
   const bool isInst = (tgt == KeyboardTarget::Instrument);
   const bool isPlaylist = (tgt == KeyboardTarget::PlaylistNew || tgt == KeyboardTarget::PlaylistRename);
+  const bool isSampleRec = (tgt == KeyboardTarget::SamplerRecord);
+  const bool isMidiMapPreset = (tgt == KeyboardTarget::MidiMapPreset);
+  const int maxLen = saveKeyboardMaxLen();
 
   // 1. Name Input Box
   {
     int len = (int)strlen(saveKeyboardBuf);
-    char disp[24];
-    snprintf(disp, sizeof(disp), "%s%s", saveKeyboardBuf, (len < MAX_SONG_NAME_LEN) ? "_" : "");
+    char disp[32];
+    snprintf(disp, sizeof(disp), "%s%s", saveKeyboardBuf, (len < maxLen) ? "_" : "");
     char countStr[12];
-    snprintf(countStr, sizeof(countStr), "%d/%d", len, MAX_SONG_NAME_LEN);
+    snprintf(countStr, sizeof(countStr), "%d/%d", len, maxLen);
     const char *prompt = isInst ? "INST NAME: "
                        : (tgt == KeyboardTarget::PlaylistNew) ? "PLAYLIST: "
                        : (tgt == KeyboardTarget::PlaylistRename) ? "RENAME: "
-                                                                 : "SAVE AS: ";
+                       : isSampleRec ? "SAMPLE: "
+                       : isMidiMapPreset ? "PRESET: "
+                                         : "SAVE AS: ";
 
     uint64_t bk = hashStr(hashInit(), disp);
     bk = hashStr(bk, prompt);
-    bk = hashMix(bk, (uint64_t)len | ((uint64_t)ACCENT << 16));
+    bk = hashMix(bk, (uint64_t)len | ((uint64_t)maxLen << 8) | ((uint64_t)ACCENT << 16));
     if (full || bk != prevKbBannerKey) {
       prevKbBannerKey = bk;
       const int bw = SX(308), bh = SY(24);
       const int promptX = SX(8);
       const int dispX = promptX + textWidth(prompt) + FONT_GAP;
+      const int cw = textWidth(countStr);
+      const int countX = bw - SX(8) - cw;
+      const int maxDispW = max(SX(20), countX - SX(6) - dispX);
+      const char *dispView = disp;
+      while (*dispView != '\0' && textWidth(dispView) > maxDispW) {
+        dispView++;
+      }
       Surface s(bw, bh);
       s.drawBox(DARK, ACCENT);
       s.drawText(promptX, TY(bh), prompt, LIGHT);
-      s.drawText(dispX, TY(bh), disp, ACCENT);
-      int cw = textWidth(countStr);
-      s.drawText(bw - SX(8) - cw, TY(bh), countStr, DIM);
+      s.drawText(dispX, TY(bh), dispView, ACCENT);
+      s.drawText(countX, TY(bh), countStr, DIM);
       s.blit(SX(6), SY(28));
     }
   }
@@ -1182,7 +1193,7 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
   }
 
   // 3. Bottom Action Row: [ SAVE SONG / SAVE NAME / SAVE ] and [ CANCEL ]
-  const char *btn0 = isInst ? "SAVE NAME" : (isPlaylist ? "SAVE" : "SAVE SONG");
+  const char *btn0 = isInst ? "SAVE NAME" : ((isPlaylist || isSampleRec || isMidiMapPreset) ? "SAVE" : "SAVE SONG");
   for (int b = 0; b < 2; b++) {
     const char *btnTitle = (b == 0) ? btn0 : "CANCEL";
     int x = (b == 0) ? SX(6) : SX(164);
@@ -1285,9 +1296,9 @@ FLASHMEM static void drawClearTrackModal(bool full) {
       s.fillRect(0, 0, PX, rowH, pageAccent);
       s.fillRect(ovW - PX, 0, PX, rowH, pageAccent);
 
-      static const char *const SEEK_LABELS[3] = {"RETURN TO ZERO", "SEEK TO IN", "SEEK TO OUT"};
-      static const int seekX[3] = {SX(6), SX(126), SX(214)};
-      static const int seekW[3] = {SX(116), SX(84), SX(88)};
+      PROGMEM static const char *const SEEK_LABELS[3] = {"RETURN TO ZERO", "SEEK TO IN", "SEEK TO OUT"};
+      PROGMEM static const int seekX[3] = {SX(6), SX(126), SX(214)};
+      PROGMEM static const int seekW[3] = {SX(116), SX(84), SX(88)};
       for (int i = 0; i < 3; i++) {
         bool sel = (rowSel == i);
         uint16_t pBg = sel ? pageAccent : PANEL;
@@ -1320,8 +1331,8 @@ FLASHMEM static void drawClearTrackModal(bool full) {
         "SET IN",
         "SET OUT"
       };
-      static const int row2X[4] = {SX(6), SX(90), SX(166), SX(234)};
-      static const int row2W[4] = {SX(80), SX(72), SX(64), SX(68)};
+      PROGMEM static const int row2X[4] = {SX(6), SX(90), SX(166), SX(234)};
+      PROGMEM static const int row2W[4] = {SX(80), SX(72), SX(64), SX(68)};
       for (int i = 0; i < 4; i++) {
         bool sel = (rowSel == i);
         uint16_t pBg = sel ? pageAccent : PANEL;
@@ -1556,7 +1567,7 @@ FLASHMEM void uiRefresh() {
   static bool lastSysPresetsOpen = false;
   static bool lastUsbSavePromptOpen = false;
   static uint8_t lastSysPlaylistState = 0;
-  static bool lastSysMidiMapOpen = false;
+  static uint8_t lastSysMidiMapState = 0;
   static bool lastTypePresetOpen = false;
   static bool lastMidiBrowserOpen = false;
   static bool lastMidiGenOpen = false;
@@ -1581,7 +1592,7 @@ FLASHMEM void uiRefresh() {
   bool usbSavePromptOpen = isUsbSavePromptModalOpen() && (pg == Page::SystemSettings);
   uint8_t sysPlaylistState = (pg == Page::SystemSettings) ? sysPlaylistsModalState() : 0;
   bool sysPlaylistConfirmOpen = isSysPlaylistsConfirmOpen() && (pg == Page::SystemSettings);
-  bool sysMidiMapOpen = isSysMidiMapModalOpen() && (pg == Page::SystemSettings);
+  uint8_t sysMidiMapState = (pg == Page::SystemSettings) ? sysMidiMapModalState() : 0;
   bool typePresetOpen = isTypePresetModalOpen() && (pg == Page::InstrumentType);
   bool midiBrowserOpen = isMidiClipBrowserOpen() && (pg == Page::Midi || pg == Page::Audio);
   bool midiGenOpen = isMidiGenModalOpen() && (pg == Page::Midi);
@@ -1601,7 +1612,7 @@ FLASHMEM void uiRefresh() {
                        (instMidiMapOpen != lastInstMidiMapOpen) ||
                        (sysPresetsOpen != lastSysPresetsOpen) ||
                        (usbSavePromptOpen != lastUsbSavePromptOpen) || (sysPlaylistState != lastSysPlaylistState) ||
-                       (sysMidiMapOpen != lastSysMidiMapOpen) ||
+                       (sysMidiMapState != lastSysMidiMapState) ||
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
                        (midiGenOpen != lastMidiGenOpen) ||
                        (perfOverlayOpen != lastPerfOverlayOpen) ||
@@ -1637,7 +1648,7 @@ FLASHMEM void uiRefresh() {
     lastSysPresetsOpen = sysPresetsOpen;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
-    lastSysMidiMapOpen = sysMidiMapOpen;
+    lastSysMidiMapState = sysMidiMapState;
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;
@@ -1652,7 +1663,7 @@ FLASHMEM void uiRefresh() {
           helpOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
-          (sysPlaylistState != 0) || sysPlaylistConfirmOpen || sysMidiMapOpen || typePresetOpen ||
+          (sysPlaylistState != 0) || sysPlaylistConfirmOpen || (sysMidiMapState != 0) || typePresetOpen ||
           midiBrowserOpen || midiGenOpen || perfOverlayOpen || (songSubSt != 0);
       if (hasModalOrSubview) {
         uiClearRegionStreaming(SY(24), SCREEN_H - SY(24), BG);
@@ -1677,7 +1688,7 @@ FLASHMEM void uiRefresh() {
     lastSysPresetsOpen = sysPresetsOpen;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
-    lastSysMidiMapOpen = sysMidiMapOpen;
+    lastSysMidiMapState = sysMidiMapState;
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;

@@ -194,20 +194,12 @@ FLASHMEM static void opExecSetPunch(const TrackEditContext &ctx) {
   SongSettings &ps = songSettings();
   ps.punchInFrame = min(ctx.startFrame, (uint32_t)MAX_REC_FRAMES - 1u);
   ps.punchOutFrame = constrain(max(ps.punchInFrame + 1u, ctx.endFrame), 1u, (uint32_t)MAX_REC_FRAMES);
-  ps.loopEnabled = true;
   storageSyncLoopState();
-  onInfoPunchOrLoopToggled(true);
   saveSessionWhenIdle();
 
   discardClipboard();
   tePhase = TrackEditPhase::Off;
-  if (ctx.page == Page::Midi) {
-    midiRow = TRANSPORT_ROW;
-    midiCell = TR_CELL_LOOP;
-  } else {
-    audioRow = TRANSPORT_ROW;
-    audioCell = TR_CELL_LOOP;
-  }
+  placeCursorOnTrackTimeline(ctx.page, ctx.track);
   inputSwallowModalKeys();
   uiForceRedraw();
 }

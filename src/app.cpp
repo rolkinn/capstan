@@ -388,7 +388,7 @@ FLASHMEM void syncInstEditScroll() {
   instEditScroll = constrain(instEditScroll, 0, maxScroll);
 }
 
-char saveKeyboardBuf[MAX_SONG_NAME_LEN + 1] = "SONG_001";
+char saveKeyboardBuf[MAX_SAMPLE_REC_NAME_LEN + 1] = "SONG_001";
 int saveKeyboardRow = KB_BTN_ROW;
 int saveKeyboardCol = 0;
 static bool saveKeyboardActive = false;
@@ -407,6 +407,7 @@ static constexpr uint32_t CLEAR_MODAL_REVEAL_MS = 420;
 
 static bool instSaveToModalActive = false;
 static int instSaveToModalCursorIdx = 0; // 0 = SONG, 1 = PRESET
+static Page presetEditSavedRow2Page = Page::Audio;
 
 static bool deleteConfirmPending = false;
 static uint8_t deleteConfirmAct = MAIN_ROW_ACT_DELETE;
@@ -427,12 +428,15 @@ FLASHMEM void syncInstListCursor() {
 FLASHMEM void setPage(Page p) {
   if (activePage == p) return;
   const Page prevPage = activePage;
+  const bool inPresetEdit = isPresetEditSessionActive();
+  const bool keepPresetEdit = inPresetEdit && (p == Page::InstrumentType || p == Page::InstrumentEdit);
   if (prevPage == Page::Audio) {
     audioRememberTrackCursor();
   } else if (prevPage == Page::Midi) {
     midiRememberTrackCursor();
   }
   saveKeyboardActive = false;
+  storageDiscardPendingSamplerKeyRecord();
   clearTrackModalActive = false;
   clearTrackModalReveal = false;
   clearTrackConfirmCol = -1;
@@ -455,10 +459,15 @@ FLASHMEM void setPage(Page p) {
   trackEditReset();
   wavPreviewStop();
   instPreviewCancelAndRestore();
+  if (inPresetEdit && !keepPresetEdit) {
+    endPresetEditSession();
+    prevRow2Page = presetEditSavedRow2Page;
+  }
   if (p == Page::SystemSettings || p == Page::SongSettings || p == Page::Main) {
     prevRow1Page = p;
-  } else if (p == Page::Audio || p == Page::Midi || p == Page::Instruments ||
-             p == Page::InstrumentType || p == Page::InstrumentEdit) {
+  } else if (!keepPresetEdit &&
+             (p == Page::Audio || p == Page::Midi || p == Page::Instruments ||
+              p == Page::InstrumentType || p == Page::InstrumentEdit)) {
     prevRow2Page = p;
   }
   if (p == Page::Audio && prevPage != Page::Midi) {
@@ -482,7 +491,14 @@ FLASHMEM KeyboardTarget saveKeyboardTarget() {
   return kbTarget;
 }
 
+FLASHMEM int saveKeyboardMaxLen() {
+  return (kbTarget == KeyboardTarget::SamplerRecord) ? MAX_SAMPLE_REC_NAME_LEN : MAX_SONG_NAME_LEN;
+}
+
 FLASHMEM static void openKeyboardModal(KeyboardTarget target, const char *initialText, bool startInGrid) {
+  if (target != KeyboardTarget::SamplerRecord) {
+    storageDiscardPendingSamplerKeyRecord();
+  }
   deleteConfirmPending = false;
   instSaveToModalActive = false;
   closeSamplerBrowser();
@@ -496,6 +512,7 @@ FLASHMEM static void openKeyboardModal(KeyboardTarget target, const char *initia
   closeTypePresetModal();
   kbTarget = target;
   snprintf(saveKeyboardBuf, sizeof(saveKeyboardBuf), "%s", initialText ? initialText : "");
+  saveKeyboardBuf[saveKeyboardMaxLen()] = '\0';
   saveKeyboardRow = startInGrid ? 0 : KB_BTN_ROW;
   saveKeyboardCol = 0;
   saveKeyboardActive = true;
@@ -512,6 +529,7 @@ FLASHMEM void openInstrumentKeyboard(int instIdx, bool startInGrid) {
 }
 
 FLASHMEM void openPlaylistKeyboard(bool isRename, const char *initialText, bool startInGrid) {
+  storageDiscardPendingSamplerKeyRecord();
   deleteConfirmPending = false;
   instSaveToModalActive = false;
   closeSamplerBrowser();
@@ -523,6 +541,33 @@ FLASHMEM void openPlaylistKeyboard(bool isRename, const char *initialText, bool 
   closeTypePresetModal();
   kbTarget = isRename ? KeyboardTarget::PlaylistRename : KeyboardTarget::PlaylistNew;
   snprintf(saveKeyboardBuf, sizeof(saveKeyboardBuf), "%s", initialText ? initialText : "");
+  saveKeyboardBuf[saveKeyboardMaxLen()] = '\0';
+  saveKeyboardRow = startInGrid ? 0 : KB_BTN_ROW;
+  saveKeyboardCol = 0;
+  saveKeyboardActive = true;
+  uiForceRedraw();
+}
+
+FLASHMEM void openSamplerRecKeyboard(const char *initialText, bool startInGrid) {
+  openKeyboardModal(KeyboardTarget::SamplerRecord, initialText, startInGrid);
+  inputSwallowModalKeys();
+}
+
+FLASHMEM void openMidiMapPresetKeyboard(const char *initialText, bool startInGrid) {
+  storageDiscardPendingSamplerKeyRecord();
+  deleteConfirmPending = false;
+  instSaveToModalActive = false;
+  closeSamplerBrowser();
+  closeSf2Browser();
+  closeSamplerKeyModal();
+  closeInstBrowser();
+  closeSysPresetsModal();
+  closeSysPlaylistsModal();
+  closeUsbSavePromptModal();
+  closeTypePresetModal();
+  kbTarget = KeyboardTarget::MidiMapPreset;
+  snprintf(saveKeyboardBuf, sizeof(saveKeyboardBuf), "%s", initialText ? initialText : "");
+  saveKeyboardBuf[saveKeyboardMaxLen()] = '\0';
   saveKeyboardRow = startInGrid ? 0 : KB_BTN_ROW;
   saveKeyboardCol = 0;
   saveKeyboardActive = true;
@@ -532,10 +577,12 @@ FLASHMEM void openPlaylistKeyboard(bool isRename, const char *initialText, bool 
 FLASHMEM void closeSaveKeyboard() {
   if (!saveKeyboardActive) return;
   saveKeyboardActive = false;
+  storageDiscardPendingSamplerKeyRecord();
   uiForceRedraw();
 }
 
 FLASHMEM static void startTransportConfirmed(bool useCountInAndThresh) {
+  flushMidiPendingWaveEdit();
   if (anyTrackArmed()) {
     appEnsureValidRecordingSpeed();
   }
@@ -584,7 +631,7 @@ FLASHMEM void openInstSaveToModal() {
   closeSf2Browser();
   closeSamplerKeyModal();
   closeInstBrowser();
-  instSaveToModalCursorIdx = 0;
+  instSaveToModalCursorIdx = (isPresetEditSessionActive() && !isPresetEditSongMode()) ? 1 : 0;
   instSaveToModalActive = true;
   inputSwallowModalKeys();
   uiForceRedraw();
@@ -613,7 +660,11 @@ FLASHMEM bool instSaveToModalConfirm() {
   if (choice == 0) {
     ok = fmSynthSaveInstrumentToSong(instIdx);
     if (ok) {
-      saveSessionWhenIdle();
+      if (isPresetEditSessionActive()) {
+        setPresetEditFocusName(fmSynthPatch(instIdx).name);
+      } else {
+        saveSessionWhenIdle();
+      }
       uiShowToast("SAVED TO SONG");
     } else {
       uiShowToast("SAVE FAILED");
@@ -621,6 +672,9 @@ FLASHMEM bool instSaveToModalConfirm() {
   } else {
     ok = fmSynthSaveInstrumentPreset(instIdx);
     if (ok) {
+      if (isPresetEditSessionActive()) {
+        setPresetEditFocusName(fmSynthPatch(instIdx).name);
+      }
       uiShowToast("SAVED TO PRESETS");
     } else {
       uiShowToast("SAVE PRST FAILED");
@@ -628,6 +682,61 @@ FLASHMEM bool instSaveToModalConfirm() {
   }
   uiForceRedraw();
   return ok;
+}
+
+FLASHMEM bool appStartSysPresetEdit() {
+  Page savedRow2 = prevRow2Page;
+  int slot = 0;
+  if (!beginSysPresetEditSession(slot)) return false;
+  presetEditSavedRow2Page = savedRow2;
+  instListCursor = slot;
+  InstType loadedType = (InstType)fmSynthPatch(slot).type;
+  fmEditRow = (loadedType == InstType::Sampler) ? SMP_ROW_KEYS
+            : (loadedType == InstType::Fm2Op)   ? FM_ROW_OP1_MAIN
+                                                : 1;
+  fmEditCol = 0;
+  instEditScroll = 0;
+  syncInstEditScroll();
+  setPage(Page::InstrumentEdit);
+  inputSwallowModalKeys();
+  return true;
+}
+
+FLASHMEM bool appStartSysPresetNew() {
+  Page savedRow2 = prevRow2Page;
+  int slot = 0;
+  if (!beginSysPresetNewSession(slot)) return false;
+  presetEditSavedRow2Page = savedRow2;
+  instListCursor = slot;
+  instTypeCursor = INST_TYPE_ROW_FIRST_ENG;
+  setPage(Page::InstrumentType);
+  inputSwallowModalKeys();
+  return true;
+}
+
+FLASHMEM void appReturnFromPresetEditSession() {
+  if (!isPresetEditSessionActive()) {
+    setPage(Page::Instruments);
+    return;
+  }
+  const bool songMode = isPresetEditSongMode();
+  char focusName[MAX_SONG_NAME_LEN + 1];
+  snprintf(focusName, sizeof(focusName), "%s", presetEditFocusName());
+  endPresetEditSession();
+  prevRow2Page = presetEditSavedRow2Page;
+  const Page targetPage = songMode ? Page::SongSettings : Page::SystemSettings;
+  if (songMode) {
+    songSetRow = PSET_SAVED_INST;
+  } else {
+    sysSetRow = SSET_INST_PRESETS;
+  }
+  if (activePage != targetPage) {
+    setPage(targetPage);
+  }
+  invalidateSysPresetsModalCache();
+  openSysPresetsModal(songMode, focusName[0] ? focusName : nullptr);
+  inputSwallowModalKeys();
+  uiForceRedraw();
 }
 
 FLASHMEM bool isClearTrackModalRevealing() {
@@ -1288,6 +1397,123 @@ FLASHMEM void armMidiTrack(int t, ArmMode mode) {
     }
   }
   updateMetronomeState();
+  saveSessionWhenIdle();
+}
+
+FLASHMEM void appToggleAudioTrackSolo(int t) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  Track &tr = tracks[t];
+  const bool lockedAutoMute =
+      (recording.mode != Recording::Idle && recording.track == t && recording.autoMute);
+  const bool wasMuted = (tr.state == TrackState::Muted);
+
+  bool onlyThisSolo = tr.solo;
+  if (onlyThisSolo) {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      if (i != t && tracks[i].solo) {
+        onlyThisSolo = false;
+        break;
+      }
+    }
+    if (onlyThisSolo) {
+      for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+        if (midiTracks[i].solo) {
+          onlyThisSolo = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (onlyThisSolo && (!wasMuted || lockedAutoMute)) {
+    tr.solo = false;
+  } else {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      tracks[i].solo = (i == t);
+    }
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      midiTracks[i].solo = false;
+    }
+    if (wasMuted && !lockedAutoMute) {
+      tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
+    }
+  }
+  midiSeqSilenceMutedTracks();
+  saveSessionWhenIdle();
+}
+
+FLASHMEM void appToggleAudioTrackMute(int t) {
+  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  Track &tr = tracks[t];
+  if (recording.mode != Recording::Idle && recording.track == t && recording.autoMute) {
+    tr.state = TrackState::Muted;
+    if (tr.solo) {
+      tr.solo = false;
+      midiSeqSilenceMutedTracks();
+      saveSessionWhenIdle();
+    }
+    return;
+  }
+  if (tr.state == TrackState::Muted) {
+    tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
+  } else {
+    tr.state = TrackState::Muted;
+    if (tr.solo) {
+      tr.solo = false;
+      midiSeqSilenceMutedTracks();
+    }
+  }
+  saveSessionWhenIdle();
+}
+
+FLASHMEM void appToggleMidiTrackSolo(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  MidiTrack &mt = midiTracks[t];
+  const bool wasMuted = mt.muted;
+
+  bool onlyThisSolo = mt.solo;
+  if (onlyThisSolo) {
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      if (i != t && midiTracks[i].solo) {
+        onlyThisSolo = false;
+        break;
+      }
+    }
+    if (onlyThisSolo) {
+      for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+        if (tracks[i].solo) {
+          onlyThisSolo = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (onlyThisSolo && !wasMuted) {
+    mt.solo = false;
+  } else {
+    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+      tracks[i].solo = false;
+    }
+    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+      midiTracks[i].solo = (i == t);
+    }
+    mt.muted = false;
+  }
+  midiSeqSilenceMutedTracks();
+  saveSessionWhenIdle();
+}
+
+FLASHMEM void appToggleMidiTrackMute(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  MidiTrack &mt = midiTracks[t];
+  if (mt.muted) {
+    mt.muted = false;
+  } else {
+    mt.muted = true;
+    mt.solo = false;
+    midiSeqSilenceMutedTracks();
+  }
   saveSessionWhenIdle();
 }
 

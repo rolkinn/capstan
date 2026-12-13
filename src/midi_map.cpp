@@ -362,6 +362,7 @@ FLASHMEM void midiMapClearCategory(MidiMapCategory cat) {
 
 FLASHMEM void midiMapClearAll() {
   midiMapResetGlobal();
+  clearActiveMidiMapPresetName();
   midiMapDirty = false;
   saveSystemSettings();
 }

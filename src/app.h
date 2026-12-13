@@ -244,7 +244,9 @@ enum class KeyboardTarget : uint8_t {
   Song = 0,
   Instrument = 1,
   PlaylistNew = 2,
-  PlaylistRename = 3
+  PlaylistRename = 3,
+  SamplerRecord = 4,
+  MidiMapPreset = 5
 };
 
 // On-screen keyboard constants for naming a song or instrument on Save
@@ -298,16 +300,19 @@ extern int instTypeCursor;
 extern int fmEditRow, fmEditCol, instEditScroll;
 void syncInstListCursor();
 
-// On-screen keyboard state for saving songs or naming instruments
-extern char saveKeyboardBuf[MAX_SONG_NAME_LEN + 1];
+// On-screen keyboard state for saving songs, naming instruments, or naming recorded samples
+extern char saveKeyboardBuf[MAX_SAMPLE_REC_NAME_LEN + 1];
 extern int saveKeyboardRow;
 extern int saveKeyboardCol;
 
 bool isSaveKeyboardOpen();
 KeyboardTarget saveKeyboardTarget();
+int saveKeyboardMaxLen();
 void openSaveKeyboard(bool startInGrid = false);
 void openInstrumentKeyboard(int instIdx, bool startInGrid = false);
 void openPlaylistKeyboard(bool isRename, const char *initialText, bool startInGrid = true);
+void openSamplerRecKeyboard(const char *initialText, bool startInGrid = false);
+void openMidiMapPresetKeyboard(const char *initialText, bool startInGrid = true);
 void closeSaveKeyboard();
 
 // Clear Track Recording confirmation & quick transport/punch/loop modal state
@@ -335,6 +340,11 @@ void openInstSaveToModal();
 void closeInstSaveToModal();
 void instSaveToModalMove(int delta);
 bool instSaveToModalConfirm();
+
+// Standalone Instrument Preset Edit / Create navigation helpers
+bool appStartSysPresetEdit();
+bool appStartSysPresetNew();
+void appReturnFromPresetEditSession();
 
 // Load / Delete confirmation state on Main page
 bool isLoadConfirmActive();
@@ -373,6 +383,10 @@ void stepAudioTrackArm(int t, int delta);  // cycles stereo (Off/Rec/Dub) or mon
 const char *audioRecSrcLabel(looper::AudioRecSrc s);
 looper::AudioRecSrc stepAudioRecSrc(int trackIdx, looper::AudioRecSrc cur, int dy, int delta, bool wrap = false);
 void armMidiTrack(int t, ArmMode mode);
+void appToggleAudioTrackSolo(int t);
+void appToggleAudioTrackMute(int t);
+void appToggleMidiTrackSolo(int t);
+void appToggleMidiTrackMute(int t);
 void toggleLastArmedTrack();
 void toggleCursorOrLastArmedTrack();
 

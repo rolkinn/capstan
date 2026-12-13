@@ -40,9 +40,13 @@ static uint64_t prevSmpKeyRowKey[5] = {};
 static uint64_t prevSmpKeyRecKey = 0;
 static bool smpKeyModalActive = false;
 static bool smpKeyRecModeActive = false;
+static bool smpKeyClearModeActive = false;
+static bool smpKeyDelConfirmActive = false;
+static uint32_t smpKeyDelConfirmUntilMs = 0;
 static int smpKeyModalCursor = 0;   // 0 = Load, 1 = Record, 2 = 6-SMPLR [L..EDIT], 3 = SHIFT+ [L..EDIT]
 static int smpKeyModalCol = 0;      // 0..5 on rows 2..3
 static int smpKeyRecModeCursor = 0; // 0 = ThreshAutoStartStop, 1 = ThreshAutoManualStop, 2 = ManualStartStop
+static int smpKeyClearCursor = 0;   // 0 = Clear from key, 1 = Clear & delete WAV
 static int smpKeyModalInst = 0;
 static int smpKeyModalKey = 0;
 static uint8_t samplerSelectedKey[NUM_INSTRUMENTS] = {};
@@ -947,7 +951,11 @@ FLASHMEM void drawInstSaveToModal(bool full) {
   // 1. Header Banner Strip
   {
     char hdrTitle[28];
-    snprintf(hdrTitle, sizeof(hdrTitle), "SAVE I%02d TO...", slot);
+    if (isPresetEditSessionActive()) {
+      snprintf(hdrTitle, sizeof(hdrTitle), "SAVE TO...");
+    } else {
+      snprintf(hdrTitle, sizeof(hdrTitle), "SAVE I%02d TO...", slot);
+    }
     uint64_t bk = hashStr(hashInit(), hdrTitle);
     bk = hashMix(bk, (uint64_t)ACCENT);
     if (full || bk != prevSaveToBannerKey) {
@@ -965,7 +973,7 @@ FLASHMEM void drawInstSaveToModal(bool full) {
   }
 
   // 2. Option Pill Rows: [ SONG PRESET ] and [ GLOBAL PRESET ]
-  static const char *const SAVE_TO_LABELS[2] = {
+  PROGMEM static const char *const SAVE_TO_LABELS[2] = {
     "SONG PRESET",
     "GLOBAL PRESET"
   };
@@ -1001,18 +1009,29 @@ FLASHMEM void drawInstSaveToModal(bool full) {
   }
 }
 
+FLASHMEM static bool isSamplerKeyDelConfirmActive() {
+  if (!smpKeyDelConfirmActive) return false;
+  if ((int32_t)(smpKeyDelConfirmUntilMs - millis()) <= 0) {
+    smpKeyDelConfirmActive = false;
+    return false;
+  }
+  return true;
+}
+
 FLASHMEM bool isSamplerKeyModalOpen() {
   return smpKeyModalActive || storageIsSamplerKeyRecordingOpen();
 }
 
 FLASHMEM uint8_t samplerKeyModalState() {
   if (storageIsSamplerKeyRecordingOpen()) return 3;
+  if (smpKeyModalActive && smpKeyClearModeActive) return 4;
   if (smpKeyModalActive && smpKeyRecModeActive) return 2;
   if (smpKeyModalActive) return 1;
   return 0;
 }
 
 FLASHMEM void openSamplerKeyModal(int instIdx, int keyIdx) {
+  closeSaveKeyboard();
   closeSamplerBrowser();
   closeSf2Browser();
   closeInstBrowser();
@@ -1024,6 +1043,28 @@ FLASHMEM void openSamplerKeyModal(int instIdx, int keyIdx) {
   smpKeyModalCol = 0;
   smpKeyRecModeCursor = 0;
   smpKeyRecModeActive = false;
+  smpKeyClearModeActive = false;
+  smpKeyDelConfirmActive = false;
+  smpKeyModalActive = true;
+  memset(prevSmpKeyRowKey, 0, sizeof(prevSmpKeyRowKey));
+  prevSmpKeyRecKey = 0;
+  inputSwallowModalKeys();
+  uiForceRedraw();
+}
+
+FLASHMEM void openSamplerKeyClearModal(int instIdx, int keyIdx) {
+  closeSaveKeyboard();
+  closeSamplerBrowser();
+  closeSf2Browser();
+  closeInstBrowser();
+  closeInstSaveToModal();
+  storageCancelSamplerKeyRecord();
+  smpKeyModalInst = constrain(instIdx, 0, NUM_INSTRUMENTS - 1);
+  smpKeyModalKey = constrain(keyIdx, 0, SAMPLER_NUM_KEYS - 1);
+  smpKeyClearCursor = 0;
+  smpKeyRecModeActive = false;
+  smpKeyClearModeActive = true;
+  smpKeyDelConfirmActive = false;
   smpKeyModalActive = true;
   memset(prevSmpKeyRowKey, 0, sizeof(prevSmpKeyRowKey));
   prevSmpKeyRecKey = 0;
@@ -1036,15 +1077,39 @@ FLASHMEM void closeSamplerKeyModal() {
   storageCancelSamplerKeyRecord();
   smpKeyModalActive = false;
   smpKeyRecModeActive = false;
+  smpKeyClearModeActive = false;
+  smpKeyDelConfirmActive = false;
   memset(prevSmpKeyRowKey, 0, sizeof(prevSmpKeyRowKey));
   prevSmpKeyRecKey = 0;
   inputSwallowModalKeys();
   uiForceRedraw();
 }
 
+FLASHMEM bool cancelSamplerKeyModalConfirm() {
+  if (smpKeyModalActive && smpKeyClearModeActive && isSamplerKeyDelConfirmActive()) {
+    smpKeyDelConfirmActive = false;
+    uiShowToast("", 0);
+    uiForceRedraw();
+    return true;
+  }
+  return false;
+}
+
 FLASHMEM void samplerKeyModalMove(int dx, int dy) {
   if (!smpKeyModalActive || storageIsSamplerKeyRecordingOpen()) return;
   if (dx == 0 && dy == 0) return;
+  if (smpKeyClearModeActive) {
+    int delta = (dy != 0) ? dy : dx;
+    if (delta != 0) {
+      if (smpKeyDelConfirmActive) {
+        smpKeyDelConfirmActive = false;
+        uiShowToast("", 0);
+      }
+      smpKeyClearCursor = (smpKeyClearCursor + delta + 2) % 2;
+      uiForceRedraw();
+    }
+    return;
+  }
   if (smpKeyRecModeActive) {
     int delta = (dy != 0) ? dy : dx;
     if (delta != 0) {
@@ -1089,6 +1154,31 @@ FLASHMEM void samplerKeyModalConfirm() {
   if (!smpKeyModalActive || storageIsSamplerKeyRecordingOpen()) return;
   int instIdx = constrain(smpKeyModalInst, 0, NUM_INSTRUMENTS - 1);
   int keyIdx = constrain(smpKeyModalKey, 0, SAMPLER_NUM_KEYS - 1);
+  if (smpKeyClearModeActive) {
+    int cur = constrain(smpKeyClearCursor, 0, 1);
+    if (cur == 0) {
+      samplerClearKey(instIdx, keyIdx);
+      samplerClearKey6Pad(instIdx, keyIdx);
+      saveSessionWhenIdle();
+      closeSamplerKeyModal();
+      uiShowToast("SAMPLE CLEARED");
+      return;
+    }
+    if (!isSamplerKeyDelConfirmActive()) {
+      smpKeyDelConfirmActive = true;
+      smpKeyDelConfirmUntilMs = millis() + 3000u;
+      uiShowToast("DEL WAV FROM SD? EDIT AGAIN", 3000);
+      uiForceRedraw();
+      return;
+    }
+    smpKeyDelConfirmActive = false;
+    int delRes = samplerDeleteKeySampleFile(instIdx, keyIdx);
+    saveSessionWhenIdle();
+    closeSamplerKeyModal();
+    uiShowToast((delRes > 0) ? "SAMPLE WAV DELETED"
+                             : (delRes == 0 ? "SAMPLE CLEARED" : "WAV DELETE ERR"));
+    return;
+  }
   if (!smpKeyRecModeActive) {
     if (smpKeyModalCursor == 0) {
       smpKeyModalActive = false;
@@ -1178,6 +1268,82 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
       s.drawCircle(cx, cy, r, blinkOn ? COLOR_REC : COLOR_REC_DIM);
       s.drawText(startX + 2 * r + gap, TY(ovH), txt, INK);
       s.blit(ovX, ovY);
+    }
+    return;
+  }
+
+  if (smpKeyClearModeActive) {
+    const int ovW = SX(268);
+    const int ovX = (SCREEN_W - ovW) / 2;
+    const int hdrY = SY(80);
+    const int hdrH = SY(22);
+    const int rowH = SY(24);
+    const int cur = constrain(smpKeyClearCursor, 0, 1);
+    const bool delConfirm = isSamplerKeyDelConfirmActive();
+    const int instIdx = constrain(smpKeyModalInst, 0, NUM_INSTRUMENTS - 1);
+    const int targetKey = constrain(smpKeyModalKey, 0, SAMPLER_NUM_KEYS - 1);
+
+    // 1. Header Banner Strip ("C3: SAMPLE.WAV")
+    {
+      char hdrTitle[40];
+      snprintf(hdrTitle, sizeof(hdrTitle), "%s: %s",
+               samplerKeyNoteName(targetKey),
+               samplerSampleDisplayName(instIdx, targetKey));
+      while (textWidth(hdrTitle) > ovW - SX(12) && strlen(hdrTitle) > 6) {
+        hdrTitle[strlen(hdrTitle) - 1] = '\0';
+      }
+      uint64_t bk = hashStr(hashInit(), hdrTitle);
+      bk = hashMix(bk, (uint64_t)accent);
+      if (full || bk != prevSmpKeyRowKey[0]) {
+        prevSmpKeyRowKey[0] = bk;
+        Surface s(ovW, hdrH);
+        s.fillRect(0, 0, ovW, hdrH, DARK);
+        s.fillRect(0, 0, ovW, PX, accent);
+        s.fillRect(0, 0, PX, hdrH, accent);
+        s.fillRect(ovW - PX, 0, PX, hdrH, accent);
+        s.fillRect(PX, hdrH - 1, ovW - 2 * PX, 1, MID);
+        int tw = textWidth(hdrTitle);
+        s.drawText(max(SX(6), (ovW - tw) / 2), TY(hdrH), hdrTitle, accent);
+        s.blit(ovX, hdrY);
+      }
+    }
+
+    // 2. Option Pill Rows: [ CLEAR FROM KEY ] and [ CLEAR & DELETE WAV / SURE? DELETE WAV ]
+    for (int i = 0; i < 2; i++) {
+      const bool sel = (cur == i);
+      const bool isLast = (i == 1);
+      const bool isConfirmRow = (i == 1 && delConfirm);
+      const int ry = hdrY + hdrH + i * rowH;
+      const char *lbl = (i == 0) ? "CLEAR FROM KEY"
+                                 : (isConfirmRow ? "SURE? DELETE WAV" : "CLEAR & DELETE WAV");
+
+      uint16_t rowBg = isConfirmRow ? COLOR_REC_DIM : PANEL;
+      uint16_t pillBg = sel ? ((i == 0) ? accent : (isConfirmRow ? COLOR_REC : COLOR_WARN))
+                            : (isConfirmRow ? COLOR_REC_DIM : PANEL);
+      uint16_t pillFg = sel ? BG : (isConfirmRow ? COLOR_REC : INK);
+      uint16_t pillBd = sel ? INK : (isConfirmRow ? COLOR_REC : MID);
+
+      uint64_t rk = hashStr(hashInit(), lbl);
+      rk = hashMix(rk, (uint64_t)pillBg | ((uint64_t)pillFg << 16) |
+                       ((uint64_t)pillBd << 32) | ((uint64_t)rowBg << 48));
+      rk = hashMix(rk, sel ? 1ULL : 0ULL);
+      if (full || rk != prevSmpKeyRowKey[1 + i]) {
+        prevSmpKeyRowKey[1 + i] = rk;
+        Surface s(ovW, rowH);
+        s.fillRect(0, 0, ovW, rowH, rowBg);
+        s.fillRect(0, 0, PX, rowH, accent);
+        s.fillRect(ovW - PX, 0, PX, rowH, accent);
+        if (isLast) {
+          s.fillRect(0, rowH - PX, ovW, PX, accent);
+        }
+
+        const int pw = ovW - SX(20);
+        const int ph = rowH - SY(4);
+        const int px = SX(10);
+        const int py = (rowH - ph) / 2 - (isLast ? (PX / 2) : 0);
+        s.drawPill(px, max(1, py), pw, ph, lbl, pillFg, pillBg, pillBd);
+        s.blit(ovX, ry);
+      }
     }
     return;
   }
@@ -1916,7 +2082,12 @@ FLASHMEM static void instEditDrawPage(bool full) {
       uint16_t bg = sel ? DARK : PANEL;
       uint16_t border = sel ? (inputEditHeld() ? ACCENT : INK) : MID;
       char title[24];
-      snprintf(title, sizeof(title), "I%02d: %s", instIdx + 1, p.name);
+      if (isPresetEditSessionActive()) {
+        snprintf(title, sizeof(title), "%s: %s",
+                 isPresetEditSongMode() ? "SNG" : "GLB", p.name);
+      } else {
+        snprintf(title, sizeof(title), "I%02d: %s", instIdx + 1, p.name);
+      }
       while (textWidth(title) > w0 - SX(8) && strlen(title) > 5) {
         title[strlen(title) - 1] = '\0';
       }
@@ -1932,9 +2103,9 @@ FLASHMEM static void instEditDrawPage(bool full) {
     }
 
     // (0, 1..2) Action Buttons: [ LOAD ] [ SAVE TO... ]
-    static const int btnX[2] = { SX(162), SX(224) };
-    static const int btnW[2] = { SX(58),  SX(90)  };
-    static const char *const btnLbl[2] = { "LOAD", "SAVE TO..." };
+    PROGMEM static const int btnX[2] = { SX(162), SX(224) };
+    PROGMEM static const int btnW[2] = { SX(58),  SX(90)  };
+    PROGMEM static const char *const btnLbl[2] = { "LOAD", "SAVE TO..." };
 
     for (int b = 0; b < 2; b++) {
       int colIdx = INST_HDR_LOAD + b;
@@ -2067,7 +2238,13 @@ FLASHMEM static void instEditOnShiftNavigate(uint8_t dir) {
     return;
   }
 
-  if (dir & BTN_LEFT) setPage(Page::Instruments);
+  if (dir & BTN_LEFT) {
+    if (isPresetEditSessionActive()) {
+      appReturnFromPresetEditSession();
+    } else {
+      setPage(Page::Instruments);
+    }
+  }
   else if (dir & BTN_RIGHT) openInstMidiMap();
   else if (dir & BTN_UP) setPage(lastRow1Page());
   else if (dir & BTN_DOWN) setPage(Page::Master);
@@ -2380,10 +2557,13 @@ FLASHMEM static void instEditOnResetParam() {
       p.algorithm = (uint8_t)SamplerPressMode::Stop;
     } else if (fmEditRow == SMP_ROW_KEYS) {
       int keyIdx = constrain(fmEditCol, 0, SAMPLER_NUM_KEYS - 1);
-      bool hadSample = samplerHasSample(instIdx, keyIdx);
-      samplerClearKey(instIdx, keyIdx);
+      samplerSelectedKey[instIdx] = (uint8_t)keyIdx;
+      if (samplerHasSample(instIdx, keyIdx)) {
+        openSamplerKeyClearModal(instIdx, keyIdx);
+        return;
+      }
       bool clearedPad = samplerClearKey6Pad(instIdx, keyIdx);
-      uiShowToast((!hadSample && clearedPad) ? "6-SMPLR CLEARED" : "SAMPLE CLEARED");
+      uiShowToast(clearedPad ? "6-SMPLR CLEARED" : "SAMPLE CLEARED");
     }
   } else if (iType == InstType::SoundFont) {
     if (fmEditRow == 1) {

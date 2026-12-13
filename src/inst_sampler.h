@@ -110,6 +110,7 @@ uint64_t samplerPlayingKeyMask(int instIdx);
 const char *samplerSampleDisplayName(int instIdx, int keyIdx);
 bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRelPath);
 void samplerClearKey(int instIdx, int keyIdx);
+int samplerDeleteKeySampleFile(int instIdx, int keyIdx);
 bool samplerIsKeyPlaying(int instIdx, int keyIdx);
 
 // Per-slot 6-SMPLR button <-> piano key assignments (-1 = unassigned, 0..47 = keyIdx C3..B6)

@@ -31,10 +31,13 @@ static uint64_t prevTunerStrobeKey  = 0;
 static uint64_t prevTunerMeterKey   = 0;
 
 // Audio Input FX subview UI state & per-box dirty cache keys
+static constexpr int INPUT_FX_GAIN_IDX  = -1;               // Top row: LINE IN GAIN
 static constexpr int INPUT_FX_BOX_COUNT = AUD_FX_COUNT + 1; // 8: DRIVE..COMP + OUT VOL
 static constexpr int INPUT_FX_VOL_IDX   = AUD_FX_COUNT;     // 7
 static bool songInputFxActive = false;
-static int inputFxCursor = 0; // 0..7 (AUD_FX_DRIVE .. AUD_FX_COMP, INPUT_FX_VOL_IDX)
+static int inputFxCursor = 0;  // -1 = LINE IN GAIN, 0..7 = DRIVE..OUT VOL
+static int inputFxLastCol = 0; // Remembered 0..3 column when moving up/down to LINE IN GAIN
+static uint64_t prevInputFxGainKey = 0;
 static uint64_t prevInputFxHdrKey = 0;
 static uint64_t prevInputFxBoxKey[INPUT_FX_BOX_COUNT] = {};
 
@@ -70,6 +73,7 @@ PROGMEM static const char *const TUNER_NOTE_NAMES[12] = {
 };
 
 FLASHMEM static void invalidateInputFxCache() {
+  prevInputFxGainKey = 0;
   prevInputFxHdrKey = 0;
   memset(prevInputFxBoxKey, 0, sizeof(prevInputFxBoxKey));
 }
@@ -81,7 +85,10 @@ FLASHMEM bool isSongInputFxOpen() {
 FLASHMEM static void openSongInputFx() {
   closeSongTuner();
   songInputFxActive = true;
-  inputFxCursor = constrain(inputFxCursor, 0, INPUT_FX_BOX_COUNT - 1);
+  inputFxCursor = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
+  if (inputFxCursor >= 0) {
+    inputFxLastCol = inputFxCursor & 3;
+  }
   invalidateInputFxCache();
   uiForceRedraw();
 }
@@ -613,12 +620,36 @@ FLASHMEM static void drawInputFxParamBox(int x, int y, int w, int h,
   s.blit(x, y);
 }
 
-FLASHMEM static void drawSongInputFxView(bool full) {
-  inputFxCursor = constrain(inputFxCursor, 0, INPUT_FX_BOX_COUNT - 1);
+FLASHMEM static void formatLineInGainStr(int16_t lineInGainTenths, char *out, size_t outSz) {
+  int tenths = constrain((int)lineInGainTenths,
+                         (int)MIN_LINE_IN_GAIN_TENTHS,
+                         (int)MAX_LINE_IN_GAIN_TENTHS);
+  if (tenths == 0) {
+    snprintf(out, outSz, "0.0 DB");
+  } else {
+    int absT = (tenths > 0) ? tenths : -tenths;
+    snprintf(out, outSz, "%c%d.%d DB",
+             (tenths > 0) ? '+' : '-', absT / 10, absT % 10);
+  }
+}
 
-  // Top banner: "AUDIO INPUT FX  (LINE + USB)"
+FLASHMEM static void drawSongInputFxView(bool full) {
+  inputFxCursor = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
+
+  // Top row (above AUDIO INPUT FX box): LINE IN GAIN
   {
-    const int bx = SX(6), by = SY(32), bw = SX(308), bh = SY(22);
+    char gainStr[20];
+    formatLineInGainStr(songSettings().lineInGainTenths, gainStr, sizeof(gainStr));
+    drawSettingsTableRow(SY(28), (uint32_t)PSET_LINE_IN_GAIN,
+                         SONG_SET_LABELS[PSET_LINE_IN_GAIN], gainStr,
+                         inputFxCursor == INPUT_FX_GAIN_IDX, false, false,
+                         prevInputFxGainKey, full);
+  }
+  keepStreaming();
+
+  // Section banner: "AUDIO INPUT FX  (LINE + USB)"
+  {
+    const int bx = SX(6), by = SY(58), bw = SX(308), bh = SY(22);
     uint64_t hk = hashMix(hashInit(), 0x494E4658u);
     if (full || hk != prevInputFxHdrKey) {
       prevInputFxHdrKey = hk;
@@ -633,15 +664,15 @@ FLASHMEM static void drawSongInputFxView(bool full) {
       sHint.drawText(SX(2), TY(SY(18)), "PRE-MONITOR & PRE-RECORD", DIM);
       const char *backTxt = "OPT: BACK";
       sHint.drawText(bw - SX(2) - textWidth(backTxt), TY(SY(18)), backTxt, DIM);
-      sHint.blit(bx, SY(188));
+      sHint.blit(bx, SY(200));
     }
   }
   keepStreaming();
 
-  // Row 0: [ DRIVE ] [ CHORUS ] [ DELAY ] [ D.FB ] (4 boxes across SX(308))
+  // FX Row 0: [ DRIVE ] [ CHORUS ] [ DELAY ] [ D.FB ] (4 boxes across SX(308))
   const int boxH = SY(48);
   const int boxW = SX(74), boxPitch = SX(78);
-  const int r0Y = SY(68);
+  const int r0Y = SY(86);
   for (int c = 0; c < 4; c++) {
     uint8_t pct = getAudioInputFx((AudioTrackFxSlot)c);
     drawInputFxParamBox(SX(6) + c * boxPitch, r0Y, boxW, boxH,
@@ -650,8 +681,8 @@ FLASHMEM static void drawSongInputFxView(bool full) {
   }
   keepStreaming();
 
-  // Row 1: [ REVERB ] [ TAPE ] [ COMP ] [ OUT VOL ] (4 boxes across SX(308))
-  const int r1Y = SY(124);
+  // FX Row 1: [ REVERB ] [ TAPE ] [ COMP ] [ OUT VOL ] (4 boxes across SX(308))
+  const int r1Y = SY(140);
   for (int c = 4; c < INPUT_FX_BOX_COUNT; c++) {
     const bool isVol = (c == INPUT_FX_VOL_IDX);
     uint8_t val = isVol ? getAudioInputVolume() : getAudioInputFx((AudioTrackFxSlot)c);
@@ -739,19 +770,9 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
     bool isPill = false;
 
     switch (i) {
-      case PSET_LINE_IN_GAIN: {
-        int tenths = constrain((int)ps.lineInGainTenths,
-                               (int)MIN_LINE_IN_GAIN_TENTHS,
-                               (int)MAX_LINE_IN_GAIN_TENTHS);
-        if (tenths == 0) {
-          snprintf(val, sizeof(val), "0.0 DB");
-        } else {
-          int absT = (tenths > 0) ? tenths : -tenths;
-          snprintf(val, sizeof(val), "%c%d.%d DB",
-                   (tenths > 0) ? '+' : '-', absT / 10, absT % 10);
-        }
+      case PSET_LINE_IN_GAIN:
+        formatLineInGainStr(ps.lineInGainTenths, val, sizeof(val));
         break;
-      }
       case PSET_DEF_THRESH:
         snprintf(val, sizeof(val), "%d DB", (int)ps.defaultThreshDb);
         break;
@@ -882,8 +903,22 @@ FLASHMEM static void stepTunerSource(int step) {
 
 FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
   if (songInputFxActive) {
+    int idx = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
+    if (idx == INPUT_FX_GAIN_IDX) {
+      SongSettings &ps = songSettings();
+      int step = (dx != 0) ? dx : (dy != 0 ? dy * 10 : delta * 10);
+      int16_t nextGain = (int16_t)constrain((int)ps.lineInGainTenths + step,
+                                            (int)MIN_LINE_IN_GAIN_TENTHS,
+                                            (int)MAX_LINE_IN_GAIN_TENTHS);
+      if (nextGain != ps.lineInGainTenths) {
+        ps.lineInGainTenths = nextGain;
+        applySongSettings();
+        saveSessionWhenIdle();
+        uiForceRedraw();
+      }
+      return;
+    }
     int step = (dx != 0) ? dx : (dy != 0 ? dy * 5 : delta * 5);
-    int idx = constrain(inputFxCursor, 0, INPUT_FX_BOX_COUNT - 1);
     if (idx == INPUT_FX_VOL_IDX) {
       int cur = (int)getAudioInputVolume();
       int next = constrain(cur + step, 0, VOLUME_MAX);
@@ -1009,14 +1044,26 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
 FLASHMEM static void songSettingsOnCursorMove(int dx, int dy, uint8_t dir) {
   (void)dir;
   if (songInputFxActive) {
-    int next = constrain(inputFxCursor, 0, INPUT_FX_BOX_COUNT - 1);
-    if (dy > 0 && next < 4) {
-      next += 4;
-    } else if (dy < 0 && next >= 4) {
-      next -= 4;
+    int next = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
+    if (dy > 0) {
+      if (next == INPUT_FX_GAIN_IDX) {
+        next = constrain(inputFxLastCol, 0, 3);
+      } else if (next < 4) {
+        next += 4;
+      }
+    } else if (dy < 0) {
+      if (next >= 4) {
+        next -= 4;
+      } else if (next >= 0) {
+        inputFxLastCol = next;
+        next = INPUT_FX_GAIN_IDX;
+      }
     }
-    if (dx != 0) {
+    if (dx != 0 && next >= 0) {
       next = constrain(next + dx, 0, INPUT_FX_BOX_COUNT - 1);
+    }
+    if (next >= 0) {
+      inputFxLastCol = next & 3;
     }
     if (next != inputFxCursor) {
       inputFxCursor = next;
@@ -1133,7 +1180,17 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
 
 FLASHMEM static void songSettingsOnResetParam() {
   if (songInputFxActive) {
-    int idx = constrain(inputFxCursor, 0, INPUT_FX_BOX_COUNT - 1);
+    int idx = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
+    if (idx == INPUT_FX_GAIN_IDX) {
+      SongSettings &ps = songSettings();
+      if (ps.lineInGainTenths != DEFAULT_LINE_IN_GAIN_TENTHS) {
+        ps.lineInGainTenths = DEFAULT_LINE_IN_GAIN_TENTHS;
+        applySongSettings();
+        saveSessionWhenIdle();
+        uiForceRedraw();
+      }
+      return;
+    }
     if (idx == INPUT_FX_VOL_IDX) {
       if (getAudioInputVolume() != VOLUME_UNITY) {
         setAudioInputVolume(VOLUME_UNITY);

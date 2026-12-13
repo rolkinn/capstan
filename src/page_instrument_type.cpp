@@ -100,10 +100,15 @@ FLASHMEM static void instTypeDrawPage(bool full) {
   const int slotIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
   instTypeCursor = constrain(instTypeCursor, 0, INST_TYPE_ROW_COUNT - 1);
 
-  // 1. Section Header: NEW INSTRUMENT
+  // 1. Section Header: NEW INSTRUMENT or NEW PRESET
   {
     char headerTxt[36];
-    snprintf(headerTxt, sizeof(headerTxt), "NEW INSTRUMENT: SLOT I%02d", slotIdx + 1);
+    if (isPresetEditSessionActive()) {
+      snprintf(headerTxt, sizeof(headerTxt), "%s",
+               isPresetEditSongMode() ? "NEW SONG PRESET" : "NEW GLOBAL PRESET");
+    } else {
+      snprintf(headerTxt, sizeof(headerTxt), "NEW INSTRUMENT: SLOT I%02d", slotIdx + 1);
+    }
     uint64_t sk = hashStr(hashInit(), headerTxt);
     if (full || sk != prevInstTypeSectionKey) {
       prevInstTypeSectionKey = sk;
@@ -175,7 +180,11 @@ FLASHMEM static void selectInstTypeRowAction() {
 
   InstType chosen = instTypeAt(cur - INST_TYPE_ROW_FIRST_ENG);
   fmSynthCreateInSlot(instListCursor, chosen);
-  saveSessionWhenIdle();
+  if (isPresetEditSessionActive()) {
+    assignUniquePresetDefaultName(instListCursor, chosen, isPresetEditSongMode());
+  } else {
+    saveSessionWhenIdle();
+  }
   fmEditRow = (chosen == InstType::Sampler) ? SMP_ROW_KEYS
             : (chosen == InstType::Fm2Op)   ? FM_ROW_OP1_MAIN
                                             : 1;
@@ -187,7 +196,11 @@ FLASHMEM static void selectInstTypeRowAction() {
 
 FLASHMEM static void instTypeOnShiftNavigate(uint8_t dir) {
   if (dir & BTN_LEFT) {
-    setPage(Page::Instruments);
+    if (isPresetEditSessionActive()) {
+      appReturnFromPresetEditSession();
+    } else {
+      setPage(Page::Instruments);
+    }
   } else if (dir & BTN_RIGHT) {
     selectInstTypeRowAction();
   } else if (dir & BTN_UP) {

@@ -606,72 +606,6 @@ FLASHMEM static void audioOnOptAdjust(int dx, int dy, int delta) {
   }
 }
 
-FLASHMEM static void toggleAudioWaveSolo(int t) {
-  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
-  Track &tr = tracks[t];
-  const bool lockedAutoMute =
-      (recording.mode != Recording::Idle && recording.track == t && recording.autoMute);
-  const bool wasMuted = (tr.state == TrackState::Muted);
-
-  bool onlyThisSolo = tr.solo;
-  if (onlyThisSolo) {
-    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
-      if (i != t && tracks[i].solo) {
-        onlyThisSolo = false;
-        break;
-      }
-    }
-    if (onlyThisSolo) {
-      for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
-        if (midiTracks[i].solo) {
-          onlyThisSolo = false;
-          break;
-        }
-      }
-    }
-  }
-
-  if (onlyThisSolo && (!wasMuted || lockedAutoMute)) {
-    tr.solo = false;
-  } else {
-    for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
-      tracks[i].solo = (i == t);
-    }
-    for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
-      midiTracks[i].solo = false;
-    }
-    if (wasMuted && !lockedAutoMute) {
-      tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
-    }
-  }
-  midiSeqSilenceMutedTracks();
-  saveSessionWhenIdle();
-}
-
-FLASHMEM static void toggleAudioWaveMute(int t) {
-  if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
-  Track &tr = tracks[t];
-  if (recording.mode != Recording::Idle && recording.track == t && recording.autoMute) {
-    tr.state = TrackState::Muted;
-    if (tr.solo) {
-      tr.solo = false;
-      midiSeqSilenceMutedTracks();
-      saveSessionWhenIdle();
-    }
-    return;
-  }
-  if (tr.state == TrackState::Muted) {
-    tr.state = (tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty;
-  } else {
-    tr.state = TrackState::Muted;
-    if (tr.solo) {
-      tr.solo = false;
-      midiSeqSilenceMutedTracks();
-    }
-  }
-  saveSessionWhenIdle();
-}
-
 FLASHMEM static void toggleAudioWavePunchAndArm(int t) {
   if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
   SongSettings &ps = songSettings();
@@ -707,18 +641,10 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
   int t = audioRow;
   Track &tr = tracks[t];
   if (audioCell == AUD_CELL_WAVE) {
-    if (tr.recordedFrames > 0) {
-      if (shiftHeld) {
-        toggleAudioWaveMute(t);
-      } else {
-        toggleAudioWaveSolo(t);
-      }
+    if (shiftHeld) {
+      toggleAudioWavePunchAndArm(t);
     } else {
-      if (shiftHeld) {
-        toggleAudioWavePunchAndArm(t);
-      } else {
-        armAudioTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
-      }
+      armAudioTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
     }
     uiForceRedraw();
   } else if (audioCell == AUD_CELL_ARM) {
@@ -740,17 +666,12 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
     saveSessionWhenIdle();
     uiForceRedraw();
   } else if (audioParamMode() == AUD_PMODE_MIX && audioCell == AUD_CELL_VOL) {
-    if (tr.recordedFrames > 0 || tr.state == TrackState::Muted) {
-      if (recording.mode != Recording::Idle && recording.track == t && recording.autoMute) {
-        tr.state = TrackState::Muted;
-      } else {
-        tr.state = (tr.state == TrackState::Muted)
-                     ? ((tr.recordedFrames > 0) ? TrackState::Playing : TrackState::Empty)
-                     : TrackState::Muted;
-        saveSessionWhenIdle();
-      }
-      uiForceRedraw();
+    if (shiftHeld) {
+      appToggleAudioTrackMute(t);
+    } else {
+      appToggleAudioTrackSolo(t);
     }
+    uiForceRedraw();
   } else if (audioParamMode() == AUD_PMODE_MIX && audioCell == AUD_CELL_PAN) {
     setTrackMix(t, tr.volume, 0);
     saveSessionWhenIdle();

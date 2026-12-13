@@ -82,9 +82,9 @@ FLASHMEM static void mainDrawPage(bool full) {
     }
 
     // 1b. Session Action Button: [ SAVE ]
-    static const char *const SESS_LABELS[MAIN_SESS_COUNT] = {"SAVE"};
-    static const int sessX[MAIN_SESS_COUNT] = {SX(256)};
-    static const int sessW[MAIN_SESS_COUNT] = {SX(58)};
+    PROGMEM static const char *const SESS_LABELS[MAIN_SESS_COUNT] = {"SAVE"};
+    PROGMEM static const int sessX[MAIN_SESS_COUNT] = {SX(256)};
+    PROGMEM static const int sessW[MAIN_SESS_COUNT] = {SX(58)};
 
     for (int c = 0; c < MAIN_SESS_COUNT; c++) {
       bool sel = inSessionRow && (mainCol == c);

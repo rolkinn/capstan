@@ -44,6 +44,7 @@ static bool songSaved = false;
 static bool songDirty = false;
 
 FLASHMEM void markSongDirty() {
+  if (isPresetEditSessionActive() && recording.mode == Recording::Idle) return;
   songDirty = true;
 }
 
@@ -104,10 +105,33 @@ FLASHMEM static void sanitizeSongName(const char *in, char *out, size_t outSz) {
   sanitizeIdentifierName(in, out, outSz, true);
 }
 
+FLASHMEM static void sanitizeSampleRecName(const char *in, char *out, size_t outSz) {
+  if (outSz == 0) return;
+  size_t maxLen = min(outSz - 1, (size_t)MAX_SAMPLE_REC_NAME_LEN);
+  size_t w = 0;
+  if (in) {
+    for (size_t i = 0; in[i] != '\0' && w < maxLen; i++) {
+      char c = in[i];
+      if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+      if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '-' || c == '#') {
+        out[w++] = c;
+      } else if (c == ' ' && w > 0) {
+        out[w++] = ' ';
+      }
+    }
+  }
+  while (w > 0 && out[w - 1] == ' ') {
+    w--;
+  }
+  out[w] = '\0';
+}
+
 FLASHMEM static void ensureSongsRootDir() {
   if (!SD.sdfs.exists(ROOT_DIR)) SD.sdfs.mkdir(ROOT_DIR);
   if (!SD.sdfs.exists(SONGS_DIR)) SD.sdfs.mkdir(SONGS_DIR);
   if (!SD.sdfs.exists(PLAYLISTS_DIR)) SD.sdfs.mkdir(PLAYLISTS_DIR);
+  if (!SD.sdfs.exists(MIDI_MAPS_DIR)) SD.sdfs.mkdir(MIDI_MAPS_DIR);
 }
 
 FLASHMEM static void songDirByName(const char *name, char *out, size_t sz) {
@@ -322,6 +346,7 @@ struct DiskSystem {
   MidiCcMapEntry globalMidiMap[LEGACY_MIDI_TARGET_COUNT_V5];
   uint8_t usbChargeOffEnc; // 0 = USB CHARGE WHILE ON enabled (default), 1 = disabled
   MidiCcMapEntry globalMidiMapExt[MIDI_TARGET_COUNT - LEGACY_MIDI_TARGET_COUNT_V5];
+  char activeMidiMapPreset[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
 };
 
 struct DiskAudioTrack {
@@ -404,8 +429,13 @@ FLASHMEM static void syncSdCard() {
 }
 
 static uint8_t savedUsbChargeOffEnc = 0;
+static char curMidiMapPresetName[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = "";
 static bool sysSettingsDirty = false;
 static uint32_t sysSettingsDirtyAtMs = 0;
+
+FLASHMEM static void midiMapPresetFileByName(const char *name, char *out, size_t sz) {
+  snprintf(out, sz, "%s/%s.mmap", MIDI_MAPS_DIR, name);
+}
 
 FLASHMEM void markSystemSettingsDirty() {
   sysSettingsDirty = true;
@@ -448,6 +478,7 @@ FLASHMEM bool saveSystemSettings() {
   }
   ds.usbChargeOffEnc = savedUsbChargeOffEnc;
   memcpy(ds.globalMidiMapExt, gSrc + LEGACY_MIDI_TARGET_COUNT_V5, sizeof(ds.globalMidiMapExt));
+  snprintf(ds.activeMidiMapPreset, sizeof(ds.activeMidiMapPreset), "%s", curMidiMapPresetName);
   memset(chunk, 0, 512);
   memcpy(chunk, &ds, sizeof(ds));
   bool ok = (f.write(chunk, sizeof(ds)) == (int)sizeof(ds));
@@ -485,6 +516,15 @@ FLASHMEM static bool loadSystemSettingsFromDisk() {
     ss.usbChargeWhileOn = board.supportsUsbChargeControl() ? (savedUsbChargeOffEnc == 0) : true;
     ds.lastSongName[MAX_SONG_NAME_LEN] = '\0';
     sanitizeSongName(ds.lastSongName, lastActiveSongName, sizeof(lastActiveSongName));
+    ds.activeMidiMapPreset[MAX_MIDI_MAP_PRESET_NAME_LEN] = '\0';
+    sanitizeSongName(ds.activeMidiMapPreset, curMidiMapPresetName, sizeof(curMidiMapPresetName));
+    if (curMidiMapPresetName[0] != '\0') {
+      char mmPath[64];
+      midiMapPresetFileByName(curMidiMapPresetName, mmPath, sizeof(mmPath));
+      if (!SD.sdfs.exists(mmPath)) {
+        curMidiMapPresetName[0] = '\0';
+      }
+    }
     MidiCcMapEntry *gMap = midiMapGlobalTableMut();
     for (int i = 0; i < MIDI_TARGET_COUNT; i++) {
       const MidiCcMapEntry &src = (i < LEGACY_MIDI_TARGET_COUNT_V5)
@@ -509,6 +549,7 @@ FLASHMEM static bool loadSystemSettingsFromDisk() {
     ss.usbChargeWhileOn = true;
     ds4.lastSongName[MAX_SONG_NAME_LEN] = '\0';
     sanitizeSongName(ds4.lastSongName, lastActiveSongName, sizeof(lastActiveSongName));
+    curMidiMapPresetName[0] = '\0';
     MidiCcMapEntry *gMap = midiMapGlobalTableMut();
     for (int i = 0; i < MIDI_TARGET_COUNT; i++) {
       if (i < LEGACY_MIDI_TARGET_COUNT_V5) {
@@ -534,6 +575,7 @@ FLASHMEM static bool loadSystemSettingsFromDisk() {
     ss.metroVolume = DEFAULT_METRO_VOLUME;
     savedUsbChargeOffEnc = 0u;
     ss.usbChargeWhileOn = true;
+    curMidiMapPresetName[0] = '\0';
     applySystemSettings();
     return true;
   }
@@ -959,6 +1001,210 @@ FLASHMEM bool deletePlaylistFile(const char *name) {
   bool ok = SD.sdfs.remove(pPath);
   syncSdCard();
   scanPlaylistFiles();
+  return ok;
+}
+
+// ============================================================================
+// Global MIDI Mapping Presets (/Capstan/MIDI_MAPS/<NAME>.mmap)
+// ============================================================================
+static char (*const midiMapPresetList)[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] =
+    reinterpret_cast<char (*)[MAX_MIDI_MAP_PRESET_NAME_LEN + 1]>(sharedBrowserPool);
+static_assert(MAX_MIDI_MAP_PRESETS * (MAX_MIDI_MAP_PRESET_NAME_LEN + 1) <= 2048,
+              "midiMapPresetList must fit in sharedBrowserPool");
+static int numSavedMidiMapPresets = 0;
+
+static constexpr uint16_t DISK_MIDI_MAP_PRESET_VERSION = 1;
+struct DiskMidiMapPreset {
+  char magic[4];       // "M8MM"
+  uint16_t version;    // 1
+  uint16_t entryCount; // MIDI_TARGET_COUNT
+  MidiCcMapEntry entries[MIDI_TARGET_COUNT];
+};
+static_assert(sizeof(DiskMidiMapPreset) <= 512, "DiskMidiMapPreset must fit in one 512-byte sector");
+
+FLASHMEM const char *activeMidiMapPresetName() {
+  return curMidiMapPresetName;
+}
+
+FLASHMEM void clearActiveMidiMapPresetName() {
+  curMidiMapPresetName[0] = '\0';
+}
+
+FLASHMEM int midiMapPresetCount() {
+  return numSavedMidiMapPresets;
+}
+
+FLASHMEM const char *midiMapPresetNameAt(int index) {
+  if (index < 0 || index >= numSavedMidiMapPresets) return "";
+  return midiMapPresetList[index];
+}
+
+FLASHMEM int findMidiMapPresetIndex(const char *name) {
+  if (!name || !name[0]) return -1;
+  for (int i = 0; i < numSavedMidiMapPresets; i++) {
+    if (strcasecmp(midiMapPresetList[i], name) == 0) return i;
+  }
+  return -1;
+}
+
+FLASHMEM static void nextDefaultMidiMapPresetName(char *out, size_t sz) {
+  for (int n = 1; n <= 999; n++) {
+    char cand[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
+    snprintf(cand, sizeof(cand), "MAP_%03u", (unsigned)(n % 1000));
+    if (findMidiMapPresetIndex(cand) < 0) {
+      char mmPath[64];
+      midiMapPresetFileByName(cand, mmPath, sizeof(mmPath));
+      if (!SD.sdfs.exists(mmPath)) {
+        snprintf(out, sz, "%s", cand);
+        return;
+      }
+    }
+  }
+  snprintf(out, sz, "MAP_001");
+}
+
+FLASHMEM void scanMidiMapPresetFiles() {
+  numSavedMidiMapPresets = 0;
+  ensureSongsRootDir();
+
+  FsFile dir = SD.sdfs.open(MIDI_MAPS_DIR, O_RDONLY);
+  if (!dir.isOpen()) return;
+
+  FsFile entry;
+  while (entry.openNext(&dir, O_RDONLY)) {
+    bool isSubDir = entry.isDir();
+    char nameBuf[64] = {};
+    entry.getName(nameBuf, sizeof(nameBuf));
+    entry.close();
+
+    if (isSubDir || nameBuf[0] == '\0' || nameBuf[0] == '.') continue;
+    size_t len = strlen(nameBuf);
+    if (len < 6 || strcasecmp(nameBuf + len - 5, ".mmap") != 0) continue;
+
+    size_t baseLen = len - 5;
+    if (baseLen > MAX_MIDI_MAP_PRESET_NAME_LEN) continue;
+    char base[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+    memcpy(base, nameBuf, baseLen);
+    base[baseLen] = '\0';
+
+    char clean[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+    sanitizeSongName(base, clean, sizeof(clean));
+    if (clean[0] == '\0' || strcasecmp(clean, base) != 0) continue;
+
+    if (numSavedMidiMapPresets < MAX_MIDI_MAP_PRESETS) {
+      snprintf(midiMapPresetList[numSavedMidiMapPresets], MAX_MIDI_MAP_PRESET_NAME_LEN + 1, "%s", clean);
+      numSavedMidiMapPresets++;
+    }
+  }
+  dir.close();
+
+  for (int i = 1; i < numSavedMidiMapPresets; i++) {
+    char key[MAX_MIDI_MAP_PRESET_NAME_LEN + 1];
+    memcpy(key, midiMapPresetList[i], sizeof(key));
+    int j = i - 1;
+    while (j >= 0 && strcasecmp(midiMapPresetList[j], key) > 0) {
+      memcpy(midiMapPresetList[j + 1], midiMapPresetList[j], sizeof(key));
+      j--;
+    }
+    memcpy(midiMapPresetList[j + 1], key, sizeof(key));
+  }
+}
+
+FLASHMEM bool saveMidiMapPresetFile(const char *name, char *outCleanName, size_t outSz) {
+  ensureSongsRootDir();
+  scanMidiMapPresetFiles();
+
+  char clean[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') {
+    nextDefaultMidiMapPresetName(clean, sizeof(clean));
+  }
+
+  char mmPath[64];
+  midiMapPresetFileByName(clean, mmPath, sizeof(mmPath));
+
+  DiskMidiMapPreset dp{};
+  memcpy(dp.magic, "M8MM", 4);
+  dp.version = DISK_MIDI_MAP_PRESET_VERSION;
+  dp.entryCount = (uint16_t)MIDI_TARGET_COUNT;
+  memcpy(dp.entries, midiMapGlobalTable(), sizeof(dp.entries));
+
+  memset(chunk, 0, 512);
+  memcpy(chunk, &dp, sizeof(dp));
+
+  FsFile f = SD.sdfs.open(mmPath, O_RDWR | O_CREAT | O_TRUNC);
+  if (!f.isOpen()) return false;
+  bool ok = (f.write(chunk, sizeof(dp)) == (int)sizeof(dp));
+  f.truncate();
+  f.sync();
+  f.close();
+  syncSdCard();
+  if (!ok) return false;
+
+  snprintf(curMidiMapPresetName, sizeof(curMidiMapPresetName), "%s", clean);
+  saveSystemSettings();
+  scanMidiMapPresetFiles();
+  if (outCleanName && outSz > 0) {
+    snprintf(outCleanName, outSz, "%s", clean);
+  }
+  return true;
+}
+
+FLASHMEM bool loadMidiMapPresetFile(const char *name) {
+  char clean[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') return false;
+
+  char mmPath[64];
+  midiMapPresetFileByName(clean, mmPath, sizeof(mmPath));
+  FsFile f = SD.sdfs.open(mmPath, O_RDONLY);
+  if (!f.isOpen()) return false;
+
+  memset(chunk, 0, 512);
+  int rd = f.read(chunk, 512);
+  f.close();
+  if (rd < 8) return false;
+
+  DiskMidiMapPreset dp{};
+  memcpy(&dp, chunk, min((size_t)rd, sizeof(DiskMidiMapPreset)));
+  if (memcmp(dp.magic, "M8MM", 4) != 0 || dp.version != DISK_MIDI_MAP_PRESET_VERSION) {
+    return false;
+  }
+
+  int availEntries = (rd - 8) / (int)sizeof(MidiCcMapEntry);
+  int count = min((int)dp.entryCount, min(availEntries, (int)MIDI_TARGET_COUNT));
+
+  midiMapCancelLearn();
+  midiMapResetGlobal();
+  MidiCcMapEntry *gMap = midiMapGlobalTableMut();
+  for (int i = 0; i < count; i++) {
+    uint8_t ch = dp.entries[i].channel;
+    if (ch > MIDI_MAP_CH_ALL) ch = MIDI_MAP_CH_OFF;
+    gMap[i].channel = ch;
+    gMap[i].cc = dp.entries[i].cc & 0x7F;
+  }
+  midiMapRebuildMask();
+
+  snprintf(curMidiMapPresetName, sizeof(curMidiMapPresetName), "%s", clean);
+  saveSystemSettings();
+  return true;
+}
+
+FLASHMEM bool deleteMidiMapPresetFile(const char *name) {
+  char clean[MAX_MIDI_MAP_PRESET_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') return false;
+
+  char mmPath[64];
+  midiMapPresetFileByName(clean, mmPath, sizeof(mmPath));
+  if (!SD.sdfs.exists(mmPath)) return false;
+  bool ok = SD.sdfs.remove(mmPath);
+  syncSdCard();
+  if (ok && curMidiMapPresetName[0] != '\0' && strcasecmp(curMidiMapPresetName, clean) == 0) {
+    curMidiMapPresetName[0] = '\0';
+    saveSystemSettings();
+  }
+  scanMidiMapPresetFiles();
   return ok;
 }
 
@@ -1477,6 +1723,8 @@ FLASHMEM static void closeAllAudioTrackFiles(bool syncFirst = false) {
 }
 
 FLASHMEM static void discardUnsavedSessionChanges(const char *incomingFolder = nullptr) {
+  storageCancelSamplerKeyRecord();
+  storageDiscardPendingSamplerKeyRecord();
   closeAllAudioTrackFiles(false);
   if (!songSaved && activeSongName[0] != '\0' &&
       (!incomingFolder || strcasecmp(activeSongName, incomingFolder) != 0)) {
@@ -3475,11 +3723,13 @@ FLASHMEM void keepStreaming(bool topUp) {
 // Sampler Piano Key Threshold-Gated Audio-In Recording (<Song>/SAMPLES/)
 // ============================================================================
 static FsFile smpRecFile;
-static char smpRecFinalPath[SAMPLER_PATH_MAX] = {};
+static char smpRecDir[80] = {};
+static char smpRecDefaultStem[MAX_SAMPLE_REC_NAME_LEN + 1] = {};
 static char smpRecTempPath[96] = {};
 static int smpRecInst = 0;
 static int smpRecKey = 0;
 static bool smpRecTriggered = false;
+static bool smpRecPendingName = false;
 static SamplerRecMode smpRecMode = SamplerRecMode::ThreshAutoStartStop;
 static int16_t smpRecThreshAmp = 1000;
 static uint32_t smpRecReadNow = 0;
@@ -3500,6 +3750,7 @@ FLASHMEM SamplerRecMode storageSamplerKeyRecMode() {
 }
 
 FLASHMEM void storageCancelSamplerKeyRecord() {
+  if (!smpRecOpen && !smpRecFile.isOpen()) return;
   noInterrupts();
   samplerRecActive = false;
   interrupts();
@@ -3512,6 +3763,53 @@ FLASHMEM void storageCancelSamplerKeyRecord() {
   smpRecOpen = false;
   smpRecTriggered = false;
   smpRecMode = SamplerRecMode::ThreshAutoStartStop;
+}
+
+FLASHMEM void storageDiscardPendingSamplerKeyRecord() {
+  if (!smpRecPendingName) return;
+  smpRecPendingName = false;
+  if (smpRecTempPath[0] != '\0' && SD.sdfs.exists(smpRecTempPath)) {
+    SD.sdfs.remove(smpRecTempPath);
+    syncSdCard();
+  }
+}
+
+FLASHMEM bool storageCommitPendingSamplerKeyRecord(const char *sampleName) {
+  if (!smpRecPendingName) return false;
+  smpRecPendingName = false;
+
+  char stem[MAX_SAMPLE_REC_NAME_LEN + 1] = {};
+  sanitizeSampleRecName(sampleName, stem, sizeof(stem));
+  if (stem[0] == '\0') {
+    sanitizeSampleRecName(smpRecDefaultStem, stem, sizeof(stem));
+  }
+  if (stem[0] == '\0') {
+    snprintf(stem, sizeof(stem), "SMP_%02d - %s", smpRecInst + 1, samplerKeyNoteName(smpRecKey));
+  }
+
+  char finalPath[SAMPLER_PATH_MAX];
+  snprintf(finalPath, sizeof(finalPath), "%s/%s.wav", smpRecDir, stem);
+
+  samplerStopAllStreams();
+  samplerClearKey(smpRecInst, smpRecKey);
+  if (SD.sdfs.exists(finalPath)) {
+    SD.sdfs.remove(finalPath);
+  }
+  bool ok = SD.sdfs.rename(smpRecTempPath, finalPath);
+  if (!ok && smpRecTempPath[0] != '\0' && SD.sdfs.exists(smpRecTempPath)) {
+    SD.sdfs.remove(smpRecTempPath);
+  }
+  syncSdCard();
+
+  if (ok) {
+    samplerAssignSample(smpRecInst, smpRecKey, finalPath);
+    songDirty = true;
+  } else {
+    uiShowToast("REC WRITE ERR");
+  }
+  noteUserActivity();
+  uiForceRedraw();
+  return ok;
 }
 
 FLASHMEM void storageTriggerSamplerKeyRecordNow() {
@@ -3556,13 +3854,6 @@ FLASHMEM static bool finalizeSamplerKeyRecord() {
     smpRecFile.close();
   }
 
-  if (ok) {
-    samplerClearKey(smpRecInst, smpRecKey);
-    if (SD.sdfs.exists(smpRecFinalPath)) {
-      SD.sdfs.remove(smpRecFinalPath);
-    }
-    ok = SD.sdfs.rename(smpRecTempPath, smpRecFinalPath);
-  }
   if (!ok && smpRecTempPath[0] != '\0' && SD.sdfs.exists(smpRecTempPath)) {
     SD.sdfs.remove(smpRecTempPath);
   }
@@ -3571,14 +3862,14 @@ FLASHMEM static bool finalizeSamplerKeyRecord() {
   smpRecOpen = false;
   smpRecTriggered = false;
   smpRecMode = SamplerRecMode::ThreshAutoStartStop;
+  smpRecPendingName = ok;
 
+  closeSamplerKeyModal();
   if (ok) {
-    samplerAssignSample(smpRecInst, smpRecKey, smpRecFinalPath);
-    songDirty = true;
+    openSamplerRecKeyboard(smpRecDefaultStem, false);
   } else {
     uiShowToast("REC WRITE ERR");
   }
-  closeSamplerKeyModal();
   noteUserActivity();
   uiForceRedraw();
   return ok;
@@ -3616,6 +3907,7 @@ FLASHMEM bool storageFinishSamplerKeyRecordNow() {
 
 FLASHMEM bool storageStartSamplerKeyRecord(int instIdx, int keyIdx, SamplerRecMode mode) {
   storageCancelSamplerKeyRecord();
+  storageDiscardPendingSamplerKeyRecord();
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
   if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return false;
 
@@ -3628,11 +3920,11 @@ FLASHMEM bool storageStartSamplerKeyRecord(int instIdx, int keyIdx, SamplerRecMo
 
   const char *songName = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
   ensureSongsRootDir();
-  char sDir[64], smpDir[80];
+  char sDir[64];
   songDirByName(songName, sDir, sizeof(sDir));
   if (!SD.sdfs.exists(sDir)) SD.sdfs.mkdir(sDir);
-  snprintf(smpDir, sizeof(smpDir), "%s/SAMPLES", sDir);
-  if (!SD.sdfs.exists(smpDir)) SD.sdfs.mkdir(smpDir);
+  snprintf(smpRecDir, sizeof(smpRecDir), "%s/SAMPLES", sDir);
+  if (!SD.sdfs.exists(smpRecDir)) SD.sdfs.mkdir(smpRecDir);
 
   const FmPatch &p = fmSynthPatch(instIdx);
   char instName[16];
@@ -3642,8 +3934,8 @@ FLASHMEM bool storageStartSamplerKeyRecord(int instIdx, int keyIdx, SamplerRecMo
     snprintf(instName, sizeof(instName), "SMP_%02d", instIdx + 1);
   }
   const char *keyName = samplerKeyNoteName(keyIdx);
-  snprintf(smpRecFinalPath, sizeof(smpRecFinalPath), "%s/%s - %s.wav", smpDir, instName, keyName);
-  snprintf(smpRecTempPath, sizeof(smpRecTempPath), "%s/_SMPREC.TMP", smpDir);
+  snprintf(smpRecDefaultStem, sizeof(smpRecDefaultStem), "%s - %s", instName, keyName);
+  snprintf(smpRecTempPath, sizeof(smpRecTempPath), "%s/_SMPREC.TMP", smpRecDir);
 
   smpRecFile = SD.sdfs.open(smpRecTempPath, O_RDWR | O_CREAT | O_TRUNC);
   if (!smpRecFile.isOpen() || !writeWavHeader(smpRecFile, 0, 0)) {
@@ -4136,7 +4428,10 @@ FLASHMEM void flushHeaders() {
   closeSf2Browser();
   instPreviewCancelAndRestore();
   instPreviewRemoveTempFile();
+  endPresetEditSession();
+  presetEditRemoveTempFile();
   storageCancelSamplerKeyRecord();
+  storageDiscardPendingSamplerKeyRecord();
   storageStopTransport();
   trackEditReset();
   samplerStopAllStreams();
@@ -4169,6 +4464,7 @@ FLASHMEM bool storageBegin(void (*progress)(const char *)) {
   fmSynthInit();
   storageRemoveClipboardFiles();
   instPreviewRemoveTempFile();
+  presetEditRemoveTempFile();
   songSaved = true; // allow boot scan to clean up any orphaned unsaved folders
   loadSystemSettingsFromDisk();
   scanSongFolders();
