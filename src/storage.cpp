@@ -648,6 +648,27 @@ FLASHMEM static void rebuildTrackOverviewFromFile(int t) {
   tr.overviewVersion++;
 }
 
+FLASHMEM static void removeFlatDirFilesAndRmdir(const char *dirPath) {
+  if (!SD.sdfs.exists(dirPath)) return;
+  FsFile dir = SD.sdfs.open(dirPath, O_RDONLY);
+  if (dir.isOpen()) {
+    FsFile ent;
+    while (ent.openNext(&dir, O_RDONLY)) {
+      bool isSub = ent.isDir();
+      char fName[96] = {};
+      ent.getName(fName, sizeof(fName));
+      ent.close();
+      if (!isSub && fName[0] != '\0' && strcmp(fName, ".") != 0 && strcmp(fName, "..") != 0) {
+        char fPath[192];
+        snprintf(fPath, sizeof(fPath), "%s/%s", dirPath, fName);
+        SD.sdfs.remove(fPath);
+      }
+    }
+    dir.close();
+  }
+  SD.sdfs.rmdir(dirPath);
+}
+
 FLASHMEM static void removeSongSubfolder(const char *dPath, const char *subName) {
   char subDir[80];
   snprintf(subDir, sizeof(subDir), "%s/%s", dPath, subName);
@@ -656,13 +677,18 @@ FLASHMEM static void removeSongSubfolder(const char *dPath, const char *subName)
   if (sub.isOpen()) {
     FsFile ent;
     while (ent.openNext(&sub, O_RDONLY)) {
+      bool isSub = ent.isDir();
       char fName[96] = {};
       ent.getName(fName, sizeof(fName));
       ent.close();
-      if (fName[0] != '\0') {
+      if (fName[0] != '\0' && strcmp(fName, ".") != 0 && strcmp(fName, "..") != 0) {
         char fPath[176];
         snprintf(fPath, sizeof(fPath), "%s/%s", subDir, fName);
-        SD.sdfs.remove(fPath);
+        if (isSub) {
+          removeFlatDirFilesAndRmdir(fPath);
+        } else {
+          SD.sdfs.remove(fPath);
+        }
       }
     }
     sub.close();
@@ -673,6 +699,7 @@ FLASHMEM static void removeSongSubfolder(const char *dPath, const char *subName)
 // Remove all song files inside /Capstan/<folderName> and attempt to rmdir
 FLASHMEM static void removeSongFolderFiles(const char *folderName) {
   if (!folderName || !folderName[0]) return;
+  samplerInvalidateAllStreams();
   char mPath[64], iPath[64], pPath[64], dPath[64], expPath[96];
   songDirByName(folderName, dPath, sizeof(dPath));
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
@@ -1392,8 +1419,33 @@ FLASHMEM static void copySongSubfolder(const char *srcFolder, const char *dstFol
     char fName[96] = {};
     ent.getName(fName, sizeof(fName));
     ent.close();
-    if (!isSub && fName[0] != '\0' && fSize > 0 &&
-        !(skipTrackStems && isTrackStemWavName(fName))) {
+    if (fName[0] == '\0' || strcmp(fName, ".") == 0 || strcmp(fName, "..") == 0) {
+      continue;
+    }
+    if (isSub) {
+      char sChild[176], dChild[176];
+      snprintf(sChild, sizeof(sChild), "%s/%s", srcSub, fName);
+      snprintf(dChild, sizeof(dChild), "%s/%s", dstSub, fName);
+      if (!SD.sdfs.exists(dChild)) SD.sdfs.mkdir(dChild);
+      FsFile cDir = SD.sdfs.open(sChild, O_RDONLY);
+      if (cDir.isOpen()) {
+        FsFile cEnt;
+        while (cEnt.openNext(&cDir, O_RDONLY)) {
+          bool cIsSub = cEnt.isDir();
+          uint64_t cSize = cIsSub ? 0 : cEnt.fileSize();
+          char cName[96] = {};
+          cEnt.getName(cName, sizeof(cName));
+          cEnt.close();
+          if (!cIsSub && cName[0] != '\0' && cSize > 0) {
+            char sFile[224], dFile[224];
+            snprintf(sFile, sizeof(sFile), "%s/%s", sChild, cName);
+            snprintf(dFile, sizeof(dFile), "%s/%s", dChild, cName);
+            copyFileChunked(sFile, dFile, cSize);
+          }
+        }
+        cDir.close();
+      }
+    } else if (fSize > 0 && !(skipTrackStems && isTrackStemWavName(fName))) {
       char sFile[176], dFile[176];
       snprintf(sFile, sizeof(sFile), "%s/%s", srcSub, fName);
       snprintf(dFile, sizeof(dFile), "%s/%s", dstSub, fName);
@@ -3881,7 +3933,9 @@ FLASHMEM bool storageCommitPendingSamplerKeyRecord(const char *sampleName) {
 
   if (ok) {
     samplerAssignSample(smpRecInst, smpRecKey, finalPath);
-    markSongDirty();
+    if (!isPresetEditSessionActive()) {
+      markSongDirty();
+    }
   } else {
     uiShowToast("REC WRITE ERR");
   }
@@ -3997,9 +4051,10 @@ FLASHMEM bool storageStartSamplerKeyRecord(int instIdx, int keyIdx, SamplerRecMo
   sf2StopAllStreams();
 
   ensureSongsRootDir();
-  if (isPresetEditSessionActive() && !isPresetEditSongMode()) {
-    if (!SD.sdfs.exists(SAMPLES_DIR)) SD.sdfs.mkdir(SAMPLES_DIR);
-    snprintf(smpRecDir, sizeof(smpRecDir), "%s", SAMPLES_DIR);
+  if (isPresetEditSessionActive()) {
+    if (!fmSynthResolvePresetRecordSampleDir(instIdx, smpRecDir, sizeof(smpRecDir))) {
+      return false;
+    }
   } else {
     const char *songName = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
     char sDir[64];
@@ -4542,9 +4597,13 @@ FLASHMEM bool storageBegin(void (*progress)(const char *)) {
   if (!SD.sdfs.exists(SAMPLES_DIR)) {
     SD.sdfs.mkdir(SAMPLES_DIR);
   }
+  if (!SD.sdfs.exists(PRESET_SAMPLES_DIR)) {
+    SD.sdfs.mkdir(PRESET_SAMPLES_DIR);
+  }
   midiSeqInit();
   midiMapInit();
   fmSynthInit();
+  samplerRemovePresetSampleDir("/Capstan/SAMPLES/PRESETS/_STAGE");
   storageRemoveClipboardFiles();
   instPreviewRemoveTempFile();
   presetEditRemoveTempFile();

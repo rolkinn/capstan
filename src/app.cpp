@@ -687,6 +687,8 @@ FLASHMEM bool instSaveToModalExecuteSave() {
     if (ok) {
       if (isPresetEditSessionActive()) {
         setPresetEditFocusName(fmSynthPatch(instIdx).name);
+      } else if ((InstType)fmSynthPatch(instIdx).type == InstType::Sampler) {
+        saveSessionWhenIdle();
       }
       uiShowToast("SAVED TO PRESETS");
     } else {

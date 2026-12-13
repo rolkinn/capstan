@@ -31,6 +31,7 @@ constexpr const char *MIDI_MAPS_DIR = "/Capstan/MIDI_MAPS";
 constexpr const char *INST_PRESETS_DIR = "/Capstan/INSTRUMENT_PRESETS";
 constexpr const char *SOUNDFONTS_DIR = "/Capstan/SOUNDFONTS";
 constexpr const char *SAMPLES_DIR = "/Capstan/SAMPLES";
+constexpr const char *PRESET_SAMPLES_DIR = "/Capstan/SAMPLES/PRESETS";
 constexpr int MAX_SONGS = 64;                      // Max named song folders listed from SD card
 constexpr int MAX_SONG_NAME_LEN = 12;              // Max characters in a song folder name
 constexpr int MAX_PLAYLISTS = 64;                  // Max .plst files listed from /Capstan/PLAYLISTS

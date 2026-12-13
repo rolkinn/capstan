@@ -141,21 +141,31 @@ static bool sysPresetsInHeader = false;
 static uint8_t sysPresetsCol = SYS_PRESET_ACT_EDIT;
 static int sysPresetDelConfirmIdx = -1;
 static uint32_t sysPresetDelConfirmUntilMs = 0;
+static bool sysPrstSmpDelOpen = false;
+static bool sysPrstSmpDelFmiSel = true;
+static bool sysPrstSmpDelWavSel = false;
+static uint8_t sysPrstSmpDelRow = 0; // 0 = .fmi box, 1 = sample folder box, 2 = DELETE / CANCEL
+static uint8_t sysPrstSmpDelCol = 0; // 0 = DELETE, 1 = CANCEL
+static int sysPrstSmpDelTargetIdx = -1;
+static char sysPrstSmpDelFile[43] = "";
+static char sysPrstSmpDelStemBuf[39] = "";
 static bool typePresetModalOpen = false;
 static bool typePresetIsGlobal = false;
 static char instBrowserDir[INST_BROWSER_DIR_MAX] = "";
 
 // Standalone Preset Edit / Create Session backup state (small RAM1 + SD temp file, zero DMAMEM)
-static constexpr const char *PRESET_EDIT_TMP_PATH = "/Capstan/_PRSTED.TMP";
+PROGMEM static const char PRESET_EDIT_TMP_PATH[] = "/Capstan/_PRSTED.TMP";
 static bool presetEditActive = false;
 static bool presetEditSongMode = false;
 static bool presetEditOrigWasEmpty = true;
 static int8_t presetEditSlot = -1;
 static int8_t presetEditOrigInstCursor = 0;
 static char presetEditFocusInstName[MAX_SONG_NAME_LEN + 1] = "";
+static char presetEditDiskStem[MAX_SONG_NAME_LEN + 1] = "";
+static char presetEditStagedRecStem[MAX_SONG_NAME_LEN + 1] = "";
 
 // On-demand `.FMI` preset browser preview state (small RAM1 only, zero DMAMEM)
-static constexpr const char *PREV_INST_TMP_PATH = "/Capstan/_PREVINST.TMP";
+PROGMEM static const char PREV_INST_TMP_PATH[] = "/Capstan/_PREVINST.TMP";
 static volatile uint8_t previewModalFlags = 0; // bit 0 = FMI modal, bit 1 = SF2 Preset modal, bit 2 = Sampler browser
 static bool instPreviewBackupActive = false;
 static bool instPreviewBackupOnSd = false;
@@ -2191,48 +2201,118 @@ FLASHMEM static bool saveInstrumentFileToPath(int instIdx, const char *fullPath,
   return ok;
 }
 
-FLASHMEM static bool saveInstrumentFileToDir(int instIdx, const char *dirPath) {
-  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || !dirPath || !dirPath[0]) return false;
+FLASHMEM static void extractFmiStem(const char *fName, char *outStem, size_t stemCap) {
+  if (!outStem || stemCap == 0) return;
+  outStem[0] = '\0';
+  if (!fName || !fName[0]) return;
+  size_t len = strlen(fName);
+  if (len >= 5 && strcasecmp(fName + len - 4, ".fmi") == 0) {
+    len -= 4;
+  }
+  size_t copyLen = min(len, stemCap - 1);
+  memcpy(outStem, fName, copyLen);
+  outStem[copyLen] = '\0';
+}
+
+FLASHMEM static bool saveInstrumentPresetWithSamples(int instIdx, bool toSong) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
   if (fmSynthIsSlotEmpty(instIdx)) return false;
 
-  if (!SD.sdfs.exists(ROOT_DIR)) {
-    SD.sdfs.mkdir(ROOT_DIR);
-  }
-  if (!SD.sdfs.exists(dirPath)) {
-    SD.sdfs.mkdir(dirPath);
-  }
-
   InstType iType = (InstType)patches[instIdx].type;
-  char clean[MAX_SONG_NAME_LEN + 1];
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
   sanitizeInstName(patches[instIdx].name, clean, sizeof(clean), instIdx, iType);
   snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s", clean);
 
-  char path[128];
-  snprintf(path, sizeof(path), "%s/%s.FMI", dirPath, clean);
-  return saveInstrumentFileToPath(instIdx, path, true);
-}
-
-FLASHMEM bool fmSynthSaveInstrumentToSong(int instIdx) {
-  const char *song = currentSongName();
-  if (!song || !song[0]) song = "INIT";
-  char songDir[64];
-  snprintf(songDir, sizeof(songDir), "%s/%s", SONGS_DIR, song);
   if (!SD.sdfs.exists(ROOT_DIR)) {
     SD.sdfs.mkdir(ROOT_DIR);
   }
-  if (!SD.sdfs.exists(SONGS_DIR)) {
-    SD.sdfs.mkdir(SONGS_DIR);
+
+  char fmiDir[80];
+  char smpBaseDir[80];
+  if (toSong) {
+    const char *song = currentSongName();
+    if (!song || !song[0]) song = "INIT";
+    char songDir[64];
+    snprintf(songDir, sizeof(songDir), "%s/%s", SONGS_DIR, song);
+    if (!SD.sdfs.exists(SONGS_DIR)) SD.sdfs.mkdir(SONGS_DIR);
+    if (!SD.sdfs.exists(songDir)) SD.sdfs.mkdir(songDir);
+    snprintf(fmiDir, sizeof(fmiDir), "%s/INSTRUMENTS", songDir);
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s/SAMPLES", songDir);
+  } else {
+    snprintf(fmiDir, sizeof(fmiDir), "%s", INST_PRESETS_DIR);
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s", PRESET_SAMPLES_DIR);
   }
-  if (!SD.sdfs.exists(songDir)) {
-    SD.sdfs.mkdir(songDir);
+  if (!SD.sdfs.exists(fmiDir)) {
+    SD.sdfs.mkdir(fmiDir);
   }
-  char instDir[80];
-  snprintf(instDir, sizeof(instDir), "%s/INSTRUMENTS", songDir);
-  return saveInstrumentFileToDir(instIdx, instDir);
+
+  char targetSampleDir[96];
+  snprintf(targetSampleDir, sizeof(targetSampleDir), "%s/%s", smpBaseDir, clean);
+
+  const bool sameScopeEdit = presetEditActive && (presetEditSongMode == toSong);
+  const bool renamedDisk = sameScopeEdit &&
+                           (presetEditDiskStem[0] != '\0') &&
+                           (strcasecmp(presetEditDiskStem, clean) != 0);
+  const bool hasStagedRec = sameScopeEdit &&
+                            (presetEditStagedRecStem[0] != '\0') &&
+                            (strcasecmp(presetEditStagedRecStem, clean) != 0);
+
+  char oldDiskSampleDir[96] = {};
+  if (renamedDisk) {
+    snprintf(oldDiskSampleDir, sizeof(oldDiskSampleDir), "%s/%s", smpBaseDir, presetEditDiskStem);
+  }
+  char stagedSampleDir[96] = {};
+  if (hasStagedRec) {
+    snprintf(stagedSampleDir, sizeof(stagedSampleDir), "%s/%s", smpBaseDir, presetEditStagedRecStem);
+  }
+
+  if (iType == InstType::Sampler) {
+    if (renamedDisk && !hasStagedRec) {
+      samplerMigratePresetSampleDir(instIdx, oldDiskSampleDir, targetSampleDir);
+    } else if (hasStagedRec && !renamedDisk) {
+      samplerMigratePresetSampleDir(instIdx, stagedSampleDir, targetSampleDir);
+    }
+  }
+
+  if (!samplerCollectAndPrunePresetSamples(instIdx, targetSampleDir)) {
+    return false;
+  }
+
+  char path[128];
+  snprintf(path, sizeof(path), "%s/%s.FMI", fmiDir, clean);
+  if (!saveInstrumentFileToPath(instIdx, path, false)) {
+    return false;
+  }
+
+  if (sameScopeEdit) {
+    if (renamedDisk) {
+      char oldFmiPath[128];
+      snprintf(oldFmiPath, sizeof(oldFmiPath), "%s/%s.FMI", fmiDir, presetEditDiskStem);
+      if (SD.sdfs.exists(oldFmiPath)) {
+        SD.sdfs.remove(oldFmiPath);
+      }
+      samplerRemovePresetSampleDir(oldDiskSampleDir);
+    }
+    if (hasStagedRec) {
+      samplerRemovePresetSampleDir(stagedSampleDir);
+    }
+    snprintf(presetEditDiskStem, sizeof(presetEditDiskStem), "%s", clean);
+    presetEditStagedRecStem[0] = '\0';
+    setPresetEditFocusName(clean);
+  }
+
+  if (SD.sdfs.card()) {
+    SD.sdfs.card()->syncDevice();
+  }
+  return true;
+}
+
+FLASHMEM bool fmSynthSaveInstrumentToSong(int instIdx) {
+  return saveInstrumentPresetWithSamples(instIdx, true);
 }
 
 FLASHMEM bool fmSynthSaveInstrumentPreset(int instIdx) {
-  return saveInstrumentFileToDir(instIdx, INST_PRESETS_DIR);
+  return saveInstrumentPresetWithSamples(instIdx, false);
 }
 
 FLASHMEM bool fmSynthInstrumentSaveTargetExists(int instIdx, bool toSong, char *outLabel, size_t labelSz) {
@@ -2283,7 +2363,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   validateAndClampPatch(patches[instIdx], instIdx);
   syncInstCurLevel(instIdx);
   if ((InstType)patches[instIdx].type == InstType::Sampler) {
-    samplerLoadSingleInstData(f, instIdx);
+    samplerLoadSingleInstData(f, instIdx, fullPath);
   } else {
     samplerClearSlot(instIdx);
   }
@@ -2988,6 +3068,11 @@ FLASHMEM bool isSysPresetsModalOpen() {
   return sysPresetsModalOpen;
 }
 
+FLASHMEM uint8_t sysPresetsModalState() {
+  if (!sysPresetsModalOpen) return 0;
+  return (uint8_t)(1u | (sysPrstSmpDelOpen ? 2u : 0u));
+}
+
 FLASHMEM bool isSysPresetsSongMode() {
   return sysPresetsSongMode;
 }
@@ -3020,6 +3105,7 @@ FLASHMEM void openSysPresetsModal(bool songMode, const char *focusInstName) {
   typePresetModalOpen = false;
   sysPresetsSongMode = songMode;
   sysPresetDelConfirmIdx = -1;
+  closeSysPresetSamplerDelModal();
   sysPresetsCol = SYS_PRESET_ACT_EDIT;
   instBrowserCur = 0;
   instBrowserScr = 0;
@@ -3060,6 +3146,7 @@ FLASHMEM void closeSysPresetsModal() {
   sysPresetsInHeader = false;
   sysPresetsCol = SYS_PRESET_ACT_EDIT;
   sysPresetDelConfirmIdx = -1;
+  closeSysPresetSamplerDelModal();
   syncFmiPreviewModalFlag();
 }
 
@@ -3116,6 +3203,20 @@ FLASHMEM void cancelSysPresetDeleteConfirm() {
   sysPresetDelConfirmIdx = -1;
 }
 
+FLASHMEM static bool buildSysPresetSampleDir(bool songMode, const char *stem, char *outDir, size_t outCap) {
+  if (!outDir || outCap == 0) return false;
+  outDir[0] = '\0';
+  if (!stem || !stem[0]) return false;
+  if (songMode) {
+    const char *song = currentSongName();
+    if (!song || !song[0]) song = "INIT";
+    snprintf(outDir, outCap, "%s/%s/SAMPLES/%s", SONGS_DIR, song, stem);
+  } else {
+    snprintf(outDir, outCap, "%s/%s", PRESET_SAMPLES_DIR, stem);
+  }
+  return true;
+}
+
 FLASHMEM bool sysPresetDeleteConfirmed() {
   if (!isSysPresetDeleteConfirmActive() || instBrowserCount <= 0) {
     sysPresetDelConfirmIdx = -1;
@@ -3161,11 +3262,160 @@ FLASHMEM bool sysPresetDeleteConfirmed() {
     }
     scanPresetsInDirectory(INST_PRESETS_DIR, true, prevEnt ? &prevPivot : nullptr, idx - 1);
   }
+
   if (instBrowserCount <= 0) {
     sysPresetsInHeader = true;
     sysPresetsCol = SYS_PRESET_ACT_EDIT;
   }
   return ok;
+}
+
+FLASHMEM bool isSysPresetSamplerDelOpen() {
+  return sysPresetsModalOpen && sysPrstSmpDelOpen;
+}
+
+FLASHMEM const char *sysPresetSamplerDelStem() {
+  return sysPrstSmpDelStemBuf;
+}
+
+FLASHMEM bool sysPresetSamplerDelFmiSelected() {
+  return sysPrstSmpDelFmiSel;
+}
+
+FLASHMEM bool sysPresetSamplerDelWavSelected() {
+  return sysPrstSmpDelWavSel;
+}
+
+FLASHMEM int sysPresetSamplerDelRow() {
+  return (int)sysPrstSmpDelRow;
+}
+
+FLASHMEM int sysPresetSamplerDelCol() {
+  return (int)sysPrstSmpDelCol;
+}
+
+FLASHMEM void closeSysPresetSamplerDelModal() {
+  sysPrstSmpDelOpen = false;
+  sysPrstSmpDelTargetIdx = -1;
+  sysPrstSmpDelFile[0] = '\0';
+  sysPrstSmpDelStemBuf[0] = '\0';
+}
+
+FLASHMEM bool openSysPresetSamplerDelModal(int idx) {
+  if (!sysPresetsModalOpen || idx < 0 || idx >= instBrowserCount) return false;
+  const InstBrowserEntry *ent = instBrowserEntryAt(idx);
+  if (!ent || (InstType)ent->instType != InstType::Sampler) return false;
+  instPreviewCancelAndRestore();
+  sysPresetDelConfirmIdx = -1;
+  sysPrstSmpDelTargetIdx = idx;
+  memcpy(sysPrstSmpDelFile, ent->name, sizeof(sysPrstSmpDelFile));
+  sysPrstSmpDelFile[sizeof(sysPrstSmpDelFile) - 1] = '\0';
+  extractFmiStem(sysPrstSmpDelFile, sysPrstSmpDelStemBuf, sizeof(sysPrstSmpDelStemBuf));
+  if (sysPrstSmpDelStemBuf[0] == '\0' && ent->instName[0] != '\0') {
+    snprintf(sysPrstSmpDelStemBuf, sizeof(sysPrstSmpDelStemBuf), "%s", ent->instName);
+  }
+  sysPrstSmpDelFmiSel = true;
+  sysPrstSmpDelWavSel = false;
+  sysPrstSmpDelRow = 0;
+  sysPrstSmpDelCol = 0;
+  sysPrstSmpDelOpen = true;
+  return true;
+}
+
+FLASHMEM void sysPresetSamplerDelMove(int dx, int dy) {
+  if (!sysPrstSmpDelOpen) return;
+  if (dy != 0) {
+    sysPrstSmpDelRow = (uint8_t)constrain((int)sysPrstSmpDelRow + dy, 0, 2);
+  }
+  if (dx != 0 && sysPrstSmpDelRow == 2) {
+    sysPrstSmpDelCol = (uint8_t)constrain((int)sysPrstSmpDelCol + dx, 0, 1);
+  }
+}
+
+FLASHMEM void sysPresetSamplerDelToggleCurrentBox() {
+  if (!sysPrstSmpDelOpen) return;
+  if (sysPrstSmpDelRow == 0) {
+    sysPrstSmpDelFmiSel = !sysPrstSmpDelFmiSel;
+  } else if (sysPrstSmpDelRow == 1) {
+    sysPrstSmpDelWavSel = !sysPrstSmpDelWavSel;
+  }
+}
+
+FLASHMEM int sysPresetSamplerDelExecute() {
+  if (!sysPrstSmpDelOpen || !sysPresetsModalOpen) {
+    closeSysPresetSamplerDelModal();
+    return 0;
+  }
+  const bool wantFmi = sysPrstSmpDelFmiSel;
+  const bool wantWav = sysPrstSmpDelWavSel;
+  const int idx = constrain(sysPrstSmpDelTargetIdx >= 0 ? sysPrstSmpDelTargetIdx : instBrowserCur,
+                            0, max(0, instBrowserCount - 1));
+  char fName[sizeof(sysPrstSmpDelFile)];
+  memcpy(fName, sysPrstSmpDelFile, sizeof(fName));
+  fName[sizeof(fName) - 1] = '\0';
+  char stem[sizeof(sysPrstSmpDelStemBuf)];
+  memcpy(stem, sysPrstSmpDelStemBuf, sizeof(stem));
+  stem[sizeof(stem) - 1] = '\0';
+
+  closeSysPresetSamplerDelModal();
+  if (!wantFmi && !wantWav) {
+    return 0;
+  }
+
+  instPreviewCancelAndRestore();
+
+  int resultMask = 0;
+  bool anyError = false;
+
+  if (wantWav && stem[0] != '\0') {
+    char smpDir[112];
+    if (buildSysPresetSampleDir(sysPresetsSongMode, stem, smpDir, sizeof(smpDir))) {
+      samplerRemovePresetSampleDir(smpDir);
+      resultMask |= 2;
+    } else {
+      anyError = true;
+    }
+  }
+
+  if (wantFmi && fName[0] != '\0') {
+    InstBrowserEntry prevPivot{};
+    const InstBrowserEntry *prevEnt = (idx > 0) ? instBrowserEntryAt(idx - 1) : nullptr;
+    if (prevEnt) {
+      prevPivot = *prevEnt;
+    }
+    char fullPath[128];
+    bool ok = false;
+    if (sysPresetsSongMode) {
+      char songDir[80];
+      getSongInstrumentsDir(songDir, sizeof(songDir));
+      snprintf(fullPath, sizeof(fullPath), "%s/%s", songDir, fName);
+      ok = SD.sdfs.remove(fullPath);
+      if (SD.sdfs.card()) {
+        SD.sdfs.card()->syncDevice();
+      }
+      scanPresetsInDirectory(songDir, false, prevEnt ? &prevPivot : nullptr, idx - 1);
+    } else {
+      snprintf(fullPath, sizeof(fullPath), "%s/%s", INST_PRESETS_DIR, fName);
+      ok = SD.sdfs.remove(fullPath);
+      if (SD.sdfs.card()) {
+        SD.sdfs.card()->syncDevice();
+      }
+      scanPresetsInDirectory(INST_PRESETS_DIR, true, prevEnt ? &prevPivot : nullptr, idx - 1);
+    }
+    if (instBrowserCount <= 0) {
+      sysPresetsInHeader = true;
+      sysPresetsCol = SYS_PRESET_ACT_EDIT;
+    }
+    if (ok) {
+      resultMask |= 1;
+    } else {
+      anyError = true;
+    }
+  } else if (resultMask != 0 && SD.sdfs.card()) {
+    SD.sdfs.card()->syncDevice();
+  }
+
+  return (anyError && resultMask == 0) ? -1 : resultMask;
 }
 
 // ============================================================================
@@ -3203,18 +3453,25 @@ FLASHMEM void assignUniquePresetDefaultName(int instIdx, InstType type, bool son
   const char *pfx = ops ? ops->defaultPrefix : "FM";
 
   char dirPath[80];
+  char smpBaseDir[80];
   if (songMode) {
     getSongInstrumentsDir(dirPath, sizeof(dirPath));
+    const char *song = currentSongName();
+    if (!song || !song[0]) song = "INIT";
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s/%s/SAMPLES", SONGS_DIR, song);
   } else {
     snprintf(dirPath, sizeof(dirPath), "%s", INST_PRESETS_DIR);
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s", PRESET_SAMPLES_DIR);
   }
 
   for (int n = 1; n <= 99; n++) {
     char cand[MAX_SONG_NAME_LEN + 1];
     snprintf(cand, sizeof(cand), "%s_%02d", pfx, n);
     char fullPath[128];
+    char smpPath[96];
     snprintf(fullPath, sizeof(fullPath), "%s/%s.FMI", dirPath, cand);
-    if (!SD.sdfs.exists(fullPath)) {
+    snprintf(smpPath, sizeof(smpPath), "%s/%s", smpBaseDir, cand);
+    if (!SD.sdfs.exists(fullPath) && !SD.sdfs.exists(smpPath)) {
       snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s", cand);
       setPresetEditFocusName(cand);
       return;
@@ -3222,6 +3479,60 @@ FLASHMEM void assignUniquePresetDefaultName(int instIdx, InstType type, bool son
   }
   snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s_01", pfx);
   setPresetEditFocusName(patches[instIdx].name);
+}
+
+FLASHMEM bool fmSynthResolvePresetRecordSampleDir(int instIdx, char *outDir, size_t outCap) {
+  if (!outDir || outCap == 0) return false;
+  outDir[0] = '\0';
+  if (!presetEditActive || instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+
+  InstType iType = (InstType)patches[instIdx].type;
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeInstName(patches[instIdx].name, clean, sizeof(clean), instIdx, iType);
+  snprintf(patches[instIdx].name, sizeof(patches[instIdx].name), "%s", clean);
+
+  if (!SD.sdfs.exists(ROOT_DIR)) SD.sdfs.mkdir(ROOT_DIR);
+
+  char fmiDir[80];
+  char smpBaseDir[80];
+  if (presetEditSongMode) {
+    const char *song = currentSongName();
+    if (!song || !song[0]) song = "INIT";
+    char songDir[64];
+    snprintf(songDir, sizeof(songDir), "%s/%s", SONGS_DIR, song);
+    if (!SD.sdfs.exists(SONGS_DIR)) SD.sdfs.mkdir(SONGS_DIR);
+    if (!SD.sdfs.exists(songDir)) SD.sdfs.mkdir(songDir);
+    snprintf(fmiDir, sizeof(fmiDir), "%s/INSTRUMENTS", songDir);
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s/SAMPLES", songDir);
+  } else {
+    if (!SD.sdfs.exists(SAMPLES_DIR)) SD.sdfs.mkdir(SAMPLES_DIR);
+    snprintf(fmiDir, sizeof(fmiDir), "%s", INST_PRESETS_DIR);
+    snprintf(smpBaseDir, sizeof(smpBaseDir), "%s", PRESET_SAMPLES_DIR);
+  }
+  if (!SD.sdfs.exists(smpBaseDir)) SD.sdfs.mkdir(smpBaseDir);
+
+  const char *useStem = clean;
+  if (presetEditDiskStem[0] == '\0' || strcasecmp(clean, presetEditDiskStem) != 0) {
+    char candFmi[128];
+    snprintf(candFmi, sizeof(candFmi), "%s/%s.FMI", fmiDir, clean);
+    if (SD.sdfs.exists(candFmi)) {
+      useStem = "_STAGE";
+    }
+    if (presetEditStagedRecStem[0] != '\0' && strcasecmp(presetEditStagedRecStem, useStem) != 0) {
+      char prevStagedDir[96];
+      char nextStagedDir[96];
+      snprintf(prevStagedDir, sizeof(prevStagedDir), "%s/%s", smpBaseDir, presetEditStagedRecStem);
+      snprintf(nextStagedDir, sizeof(nextStagedDir), "%s/%s", smpBaseDir, useStem);
+      samplerMigratePresetSampleDir(instIdx, prevStagedDir, nextStagedDir);
+    }
+    snprintf(presetEditStagedRecStem, sizeof(presetEditStagedRecStem), "%s", useStem);
+  }
+
+  snprintf(outDir, outCap, "%s/%s", smpBaseDir, useStem);
+  if (!SD.sdfs.exists(outDir)) {
+    SD.sdfs.mkdir(outDir);
+  }
+  return SD.sdfs.exists(outDir);
 }
 
 FLASHMEM static int pickPresetEditScratchSlot() {
@@ -3263,9 +3574,14 @@ FLASHMEM void endPresetEditSession() {
   const int slot = presetEditSlot;
   const bool wasEmpty = presetEditOrigWasEmpty;
   const int origCur = presetEditOrigInstCursor;
+  const bool wasSongMode = presetEditSongMode;
+  char stagedStem[MAX_SONG_NAME_LEN + 1] = {};
+  snprintf(stagedStem, sizeof(stagedStem), "%s", presetEditStagedRecStem);
 
   presetEditActive = false;
   presetEditSlot = -1;
+  presetEditDiskStem[0] = '\0';
+  presetEditStagedRecStem[0] = '\0';
 
   if (slot >= 0 && slot < NUM_INSTRUMENTS) {
     fmSynthSilenceInst(slot);
@@ -3281,6 +3597,26 @@ FLASHMEM void endPresetEditSession() {
     }
   } else {
     presetEditRemoveTempFile();
+  }
+
+  if (stagedStem[0] != '\0') {
+    char fmiPath[128];
+    char smpDir[96];
+    if (wasSongMode) {
+      const char *song = currentSongName();
+      if (!song || !song[0]) song = "INIT";
+      snprintf(fmiPath, sizeof(fmiPath), "%s/%s/INSTRUMENTS/%s.FMI", SONGS_DIR, song, stagedStem);
+      snprintf(smpDir, sizeof(smpDir), "%s/%s/SAMPLES/%s", SONGS_DIR, song, stagedStem);
+    } else {
+      snprintf(fmiPath, sizeof(fmiPath), "%s/%s.FMI", INST_PRESETS_DIR, stagedStem);
+      snprintf(smpDir, sizeof(smpDir), "%s/%s", PRESET_SAMPLES_DIR, stagedStem);
+    }
+    if (strcasecmp(stagedStem, "_STAGE") == 0 || !SD.sdfs.exists(fmiPath)) {
+      samplerRemovePresetSampleDir(smpDir);
+      if (SD.sdfs.card()) {
+        SD.sdfs.card()->syncDevice();
+      }
+    }
   }
 
   instListCursor = constrain(origCur, 0, NUM_INSTRUMENTS - 1);
@@ -3337,6 +3673,8 @@ FLASHMEM bool beginSysPresetEditSession(int &outSlot) {
   presetEditOrigWasEmpty = wasEmpty;
   presetEditSlot = (int8_t)slot;
   presetEditOrigInstCursor = (int8_t)constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
+  extractFmiStem(fName, presetEditDiskStem, sizeof(presetEditDiskStem));
+  presetEditStagedRecStem[0] = '\0';
   setPresetEditFocusName(patches[slot].name[0] ? patches[slot].name : focusName);
   outSlot = slot;
   return true;
@@ -3365,6 +3703,8 @@ FLASHMEM bool beginSysPresetNewSession(int &outSlot) {
   presetEditSlot = (int8_t)slot;
   presetEditOrigInstCursor = (int8_t)constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
   presetEditFocusInstName[0] = '\0';
+  presetEditDiskStem[0] = '\0';
+  presetEditStagedRecStem[0] = '\0';
   outSlot = slot;
   return true;
 }

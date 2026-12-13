@@ -775,6 +775,25 @@ def verify_dma_and_storage_source_invariants():
         and "(EXIT IN SETUP)" in midi_perf_cpp,
         "Sampler instrument integrates 12-pad 6-SMPLR assignments (SHIFT+EDIT assign modal w/ SHIFT+OPT, SH+L/U/R/D/O/E key badges, SPA1/SP1A persistence, and blank unassigned pads)",
     )
+    check(
+        'PRESET_SAMPLES_DIR = "/Capstan/SAMPLES/PRESETS"' in config_h
+        and "samplerCollectAndPrunePresetSamples(" in inst_sampler_cpp
+        and "samplerCollectAndPrunePresetSamples(" in instruments_cpp
+        and "samplerMigratePresetSampleDir(" in inst_sampler_cpp
+        and "samplerMigratePresetSampleDir(" in instruments_cpp
+        and "samplerRemovePresetSampleDir(" in inst_sampler_cpp
+        and "samplerRemovePresetSampleDir(" in instruments_cpp
+        and "fmSynthResolvePresetRecordSampleDir(" in instruments_cpp
+        and "fmSynthResolvePresetRecordSampleDir(" in storage_cpp
+        and "samplerCanDeleteKeySampleFile(" in inst_sampler_cpp
+        and "samplerCanDeleteKeySampleFile(" in page_inst_edit_cpp
+        and "openSysPresetSamplerDelModal(" in instruments_cpp
+        and "sysPresetSamplerDelExecute(" in instruments_cpp
+        and "drawSysPresetSamplerDelModal(" in page_sys_cpp
+        and '"%s.fmi"' in page_sys_cpp
+        and '"%s sample folder"' in page_sys_cpp,
+        "Sampler Global & Song presets collect/prune WAVs in /Capstan/SAMPLES/PRESETS/<NAME> and <Song>/SAMPLES/<NAME>, migrate on preset rename, restrict WAV deletion to active song folder, and present independent .fmi & sample folder delete selection",
+    )
 
     ui_help_h = (SRC_DIR / "ui_help.h").read_text(encoding="utf-8")
     ui_help_cpp = (SRC_DIR / "ui_help.cpp").read_text(encoding="utf-8")

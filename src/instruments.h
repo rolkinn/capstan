@@ -445,6 +445,7 @@ enum SysPresetAction : int {
 };
 
 bool isSysPresetsModalOpen();
+uint8_t sysPresetsModalState();
 bool isSysPresetsSongMode();
 bool isSysPresetsHeaderSelected();
 int sysPresetsActionCol();
@@ -455,7 +456,20 @@ void closeSysPresetsModal();
 void sysPresetsMoveCursor(int dx, int dy, bool pageJump = false);
 void armSysPresetDeleteConfirm(int idx);
 void cancelSysPresetDeleteConfirm();
-bool sysPresetDeleteConfirmed(); // returns true if preset was deleted
+bool sysPresetDeleteConfirmed(); // returns true if non-Sampler preset was deleted
+
+// Sampler Preset Delete Overlay (independent .fmi & sample folder selection + DELETE / CANCEL)
+bool isSysPresetSamplerDelOpen();
+const char *sysPresetSamplerDelStem();
+bool sysPresetSamplerDelFmiSelected();
+bool sysPresetSamplerDelWavSelected();
+int sysPresetSamplerDelRow(); // 0 = .fmi box, 1 = sample folder box, 2 = DELETE / CANCEL buttons
+int sysPresetSamplerDelCol(); // 0 = DELETE, 1 = CANCEL
+bool openSysPresetSamplerDelModal(int idx);
+void closeSysPresetSamplerDelModal();
+void sysPresetSamplerDelMove(int dx, int dy);
+void sysPresetSamplerDelToggleCurrentBox();
+int sysPresetSamplerDelExecute(); // bit 0 = deleted .fmi, bit 1 = deleted sample folder, 0 = none, <0 = error
 
 // Standalone Preset Edit / Create Session (entered via EDIT or NEW in Global / Song Instrument Presets)
 bool isPresetEditSessionActive();
@@ -463,6 +477,7 @@ bool isPresetEditSongMode();
 const char *presetEditFocusName();
 void setPresetEditFocusName(const char *name);
 void assignUniquePresetDefaultName(int instIdx, InstType type, bool songMode);
+bool fmSynthResolvePresetRecordSampleDir(int instIdx, char *outDir, size_t outCap);
 bool beginSysPresetEditSession(int &outSlot);
 bool beginSysPresetNewSession(int &outSlot);
 void endPresetEditSession();

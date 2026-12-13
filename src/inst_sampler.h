@@ -110,6 +110,7 @@ uint64_t samplerPlayingKeyMask(int instIdx);
 const char *samplerSampleDisplayName(int instIdx, int keyIdx);
 bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRelPath);
 void samplerClearKey(int instIdx, int keyIdx);
+bool samplerCanDeleteKeySampleFile(int instIdx, int keyIdx);
 int samplerDeleteKeySampleFile(int instIdx, int keyIdx);
 bool samplerIsKeyPlaying(int instIdx, int keyIdx);
 
@@ -129,7 +130,11 @@ void samplerPasteSlot(int instIdx);
 void samplerRemoveClipboardFile();
 void samplerSilenceInst(int instIdx);
 void samplerStopAllStreams();
+void samplerInvalidateAllStreams();
 void samplerRemapSongFolder(const char *oldSongName, const char *newSongName);
+bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targetSampleDir);
+void samplerMigratePresetSampleDir(int instIdx, const char *oldSampleDir, const char *newSampleDir);
+void samplerRemovePresetSampleDir(const char *sampleDir);
 
 // Real-time voice & SD stream hooks (called by instruments.cpp, inst_sf2.cpp & storage.cpp)
 SamplerStream *samplerStreamSlot(uint32_t streamIdx);
@@ -145,7 +150,7 @@ void samplerServiceStreams();
 bool samplerSaveSongData(FsFile &f);
 bool samplerLoadSongData(FsFile &f);
 bool samplerSaveSingleInstData(FsFile &f, int instIdx);
-bool samplerLoadSingleInstData(FsFile &f, int instIdx);
+bool samplerLoadSingleInstData(FsFile &f, int instIdx, const char *fmiPath = nullptr);
 bool samplerSave6PadSongData(FsFile &f);
 bool samplerLoad6PadSongData(FsFile &f);
 bool samplerSave6PadSingleInstData(FsFile &f, int instIdx);

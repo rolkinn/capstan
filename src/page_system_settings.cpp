@@ -11,6 +11,7 @@ using namespace looper;
 static uint64_t prevSysSettingsKey[SSET_COUNT] = {};
 static uint64_t prevSysPrstBannerKey = 0;
 static uint64_t prevSysPrstRowKey[INST_BROWSER_VISIBLE_ROWS] = {};
+static uint64_t prevSysPrstSmpDelKey[4] = {};
 static uint64_t prevUsbSavePromptKey = 0;
 static bool usbSavePromptOpen = false;
 static int usbSavePromptCursor = 0; // 0 = YES, 1 = NO
@@ -178,6 +179,7 @@ FLASHMEM static const char *sysSettingsHeaderTitle() {
 FLASHMEM void invalidateSysPresetsModalCache() {
   prevSysPrstBannerKey = 0;
   memset(prevSysPrstRowKey, 0, sizeof(prevSysPrstRowKey));
+  memset(prevSysPrstSmpDelKey, 0, sizeof(prevSysPrstSmpDelKey));
   prevUsbSavePromptKey = 0;
   invalidateSysPlaylistsModalCache();
 }
@@ -211,6 +213,9 @@ FLASHMEM void usbSavePromptModalMove(int delta) {
   uiForceRedraw();
 }
 
+PROGMEM static const char SYS_CONFIRM_OPT_LABELS[2][4] = {"YES", "NO"};
+PROGMEM static const char SMP_DEL_BTN_LABELS[2][7] = {"DELETE", "CANCEL"};
+
 FLASHMEM void drawUsbSavePromptModal(bool full) {
   if (!usbSavePromptOpen) return;
 
@@ -227,7 +232,6 @@ FLASHMEM void drawUsbSavePromptModal(bool full) {
     s.drawBox(DARK, ACCENT);
     s.drawText(SX(10), TY(ovH), "Save song?", INK);
 
-    PROGMEM static const char *const OPT_LABELS[2] = {"YES", "NO"};
     const int pillW = SX(42);
     const int pillH = SY(16);
     const int pillY = max(1, (ovH - pillH) / 2);
@@ -238,9 +242,133 @@ FLASHMEM void drawUsbSavePromptModal(bool full) {
       uint16_t pBg = sel ? (i == 0 ? COLOR_PLAY : COLOR_WARN) : PANEL;
       uint16_t pFg = sel ? BG : INK;
       uint16_t pBd = sel ? INK : MID;
-      s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
+      s.drawPill(pillX[i], pillY, pillW, pillH, SYS_CONFIRM_OPT_LABELS[i], pFg, pBg, pBd);
     }
     s.blit(ovX, ovY);
+  }
+}
+
+FLASHMEM void drawSysPresetSamplerDelModal(bool full) {
+  if (!isSysPresetSamplerDelOpen()) return;
+
+  const char *stem = sysPresetSamplerDelStem();
+  if (!stem || !stem[0]) stem = "PRESET";
+  const int curRow = constrain(sysPresetSamplerDelRow(), 0, 2);
+  const int curCol = constrain(sysPresetSamplerDelCol(), 0, 1);
+  const bool fmiChecked = sysPresetSamplerDelFmiSelected();
+  const bool wavChecked = sysPresetSamplerDelWavSelected();
+
+  const int ovW = SX(288);
+  const int ovX = (SCREEN_W - ovW) / 2;
+  const int y0 = SY(74);
+  const int h0 = SY(21);
+  const int hBox = SY(25);
+  const int hBtn = SY(25);
+  const uint16_t frameBd = COLOR_REC;
+
+  // Strip 0: Header ("DELETE SAMPLER PRESET")
+  {
+    uint64_t k0 = hashMix(hashInit(), (uint64_t)frameBd);
+    if (full || k0 != prevSysPrstSmpDelKey[0]) {
+      prevSysPrstSmpDelKey[0] = k0;
+      Surface s(ovW, h0);
+      s.fillRect(0, 0, ovW, h0, DARK);
+      s.fillRect(0, 0, ovW, PX, frameBd);
+      s.fillRect(0, 0, PX, h0, frameBd);
+      s.fillRect(ovW - PX, 0, PX, h0, frameBd);
+      s.fillRect(PX, h0 - 1, ovW - 2 * PX, 1, MID);
+      s.drawText(SX(8), TY(h0), "DELETE SAMPLER PRESET", frameBd);
+      s.blit(ovX, y0);
+    }
+  }
+
+  // Strip 1 & Strip 2: Independent Toggle Boxes ("[preset name].fmi" / "[preset name] sample folder")
+  for (int b = 0; b < 2; b++) {
+    const bool rowSel = (curRow == b);
+    const bool checked = (b == 0) ? fmiChecked : wavChecked;
+    char boxLbl[56];
+    if (b == 0) {
+      snprintf(boxLbl, sizeof(boxLbl), "%s.fmi", stem);
+    } else {
+      snprintf(boxLbl, sizeof(boxLbl), "%s sample folder", stem);
+    }
+    const int bx = SX(6);
+    const int by = SY(2);
+    const int bw = ovW - 2 * bx;
+    const int bh = hBox - SY(4);
+    const int cbS = SY(12);
+    const int cbX = bx + SX(6);
+    const int cbY = by + (bh - cbS) / 2;
+    const int textX = cbX + cbS + SX(7);
+    const int maxTextW = (bx + bw - SX(6)) - textX;
+    while (textWidth(boxLbl) > maxTextW && strlen(boxLbl) > 6) {
+      boxLbl[strlen(boxLbl) - 1] = '\0';
+    }
+
+    uint64_t kb = hashStr(hashInit(), boxLbl);
+    kb = hashMix(kb, (uint64_t)rowSel | ((uint64_t)checked << 4) | ((uint64_t)ACCENT << 16));
+    if (full || kb != prevSysPrstSmpDelKey[1 + b]) {
+      prevSysPrstSmpDelKey[1 + b] = kb;
+      Surface s(ovW, hBox);
+      s.fillRect(0, 0, ovW, hBox, DARK);
+      s.fillRect(0, 0, PX, hBox, frameBd);
+      s.fillRect(ovW - PX, 0, PX, hBox, frameBd);
+
+      const uint16_t boxBg = rowSel ? BG : PANEL;
+      const uint16_t boxBd = rowSel ? ACCENT : (checked ? COLOR_WARN : MID);
+      s.fillRect(bx, by, bw, bh, boxBd);
+      s.fillRect(bx + PX, by + PX, bw - 2 * PX, bh - 2 * PX, boxBg);
+
+      const uint16_t cbBd = checked ? COLOR_REC : (rowSel ? LIGHT : MID);
+      s.fillRect(cbX, cbY, cbS, cbS, cbBd);
+      s.fillRect(cbX + PX, cbY + PX, cbS - 2 * PX, cbS - 2 * PX, BG);
+      if (checked) {
+        const int inPad = PX + 1;
+        s.fillRect(cbX + inPad, cbY + inPad, cbS - 2 * inPad, cbS - 2 * inPad, COLOR_REC);
+      }
+
+      const uint16_t txtFg = checked ? (rowSel ? INK : LIGHT) : (rowSel ? LIGHT : DIM);
+      s.drawText(textX, by + TY(bh), boxLbl, txtFg);
+      s.blit(ovX, y0 + h0 + b * hBox);
+    }
+  }
+
+  // Strip 3: Bottom Buttons ([DELETE] and [CANCEL])
+  {
+    const bool anyChecked = fmiChecked || wavChecked;
+    const int activeBtn = (curRow == 2) ? curCol : -1;
+    uint64_t k3 = hashMix(hashInit(), (uint64_t)(activeBtn + 2) |
+                                      ((uint64_t)anyChecked << 8) |
+                                      ((uint64_t)ACCENT << 16));
+    if (full || k3 != prevSysPrstSmpDelKey[3]) {
+      prevSysPrstSmpDelKey[3] = k3;
+      Surface s(ovW, hBtn);
+      s.fillRect(0, 0, ovW, hBtn, DARK);
+      s.fillRect(0, 0, PX, hBtn, frameBd);
+      s.fillRect(ovW - PX, 0, PX, hBtn, frameBd);
+      s.fillRect(0, hBtn - PX, ovW, PX, frameBd);
+
+      const int btnW = SX(134);
+      const int btnH = hBtn - SY(5);
+      const int btnY = SY(1);
+      const int btnX[2] = {SX(6), ovW - SX(6) - btnW};
+
+      for (int i = 0; i < 2; i++) {
+        const bool sel = (activeBtn == i);
+        uint16_t bBg, bFg, bBd;
+        if (i == 0) {
+          bBg = sel ? (anyChecked ? COLOR_REC : MID) : PANEL;
+          bFg = sel ? (anyChecked ? BG : INK) : (anyChecked ? COLOR_REC : DIM);
+          bBd = sel ? INK : (anyChecked ? COLOR_REC : MID);
+        } else {
+          bBg = sel ? ACCENT : PANEL;
+          bFg = sel ? BG : LIGHT;
+          bBd = sel ? INK : MID;
+        }
+        s.drawPill(btnX[i], btnY, btnW, btnH, SMP_DEL_BTN_LABELS[i], bFg, bBg, bBd);
+      }
+      s.blit(ovX, y0 + h0 + 2 * hBox);
+    }
   }
 }
 

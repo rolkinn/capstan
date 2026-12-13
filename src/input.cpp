@@ -927,6 +927,37 @@ FLASHMEM static void confirmInstBrowserSelection() {
   uiForceRedraw();
 }
 
+FLASHMEM static void triggerSysPresetSamplerDelEdit() {
+  if (!isSysPresetSamplerDelOpen()) return;
+  int row = sysPresetSamplerDelRow();
+  if (row == 0 || row == 1) {
+    sysPresetSamplerDelToggleCurrentBox();
+    return;
+  }
+  if (sysPresetSamplerDelCol() != 0) {
+    closeSysPresetSamplerDelModal();
+    swallowModalKeys = (effectiveKeys() != 0);
+    return;
+  }
+  char stemCopy[20];
+  snprintf(stemCopy, sizeof(stemCopy), "%s", sysPresetSamplerDelStem());
+  int res = sysPresetSamplerDelExecute();
+  swallowModalKeys = (effectiveKeys() != 0);
+  if (res < 0) {
+    uiShowToast("DELETE FAILED");
+  } else if (res == 3) {
+    uiShowToast("DELETED FMI + SAMPLES");
+  } else if (res == 1) {
+    char msg[32];
+    snprintf(msg, sizeof(msg), "DELETED: %s.fmi", stemCopy);
+    uiShowToast(msg);
+  } else if (res == 2) {
+    uiShowToast("DELETED SAMPLE FOLDER");
+  } else {
+    uiShowToast("NOTHING SELECTED");
+  }
+}
+
 FLASHMEM static void triggerSysPresetDelete() {
   int total = instBrowserEntryCount();
   if (total <= 0) {
@@ -935,6 +966,14 @@ FLASHMEM static void triggerSysPresetDelete() {
   }
   int idx = constrain(instBrowserCursor(), 0, total - 1);
   const InstBrowserEntry *ent = instBrowserEntryAt(idx);
+  if (ent && (InstType)ent->instType == InstType::Sampler) {
+    cancelSysPresetDeleteConfirm();
+    if (openSysPresetSamplerDelModal(idx)) {
+      uiShowToast("", 0);
+      swallowModalKeys = (effectiveKeys() != 0);
+    }
+    return;
+  }
   const char *name = (ent && ent->instName[0]) ? ent->instName : "PRESET";
   if (isSysPresetDeleteConfirmActive(idx)) {
     char delName[MAX_SONG_NAME_LEN + 1];
@@ -1515,8 +1554,39 @@ FLASHMEM void pollKeys() {
     return;
   }
 
-  // Modal System Settings / Song Settings Instrument Presets Viewer, Editor & Inline "SURE?" Delete Confirmation
+  // Modal System Settings / Song Settings Instrument Presets Viewer, Editor & Delete Confirmation
   if (isSysPresetsModalOpen()) {
+    if (isSysPresetSamplerDelOpen()) {
+      if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT)) && !midiEditHeld) {
+        closeSysPresetSamplerDelModal();
+        repeatDir = 0;
+        shiftUsedAsModifier = true;
+        uiForceRedraw();
+        prevKeys = now;
+        return;
+      }
+      uint8_t activeDir = (now & BTN_SHIFT) ? 0 : pollDirectionalRepeat(pressed, now, ms, 75);
+      if (activeDir) {
+        int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
+        int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
+        sysPresetSamplerDelMove(dx, dy);
+        uiForceRedraw();
+      }
+      if ((pressed & BTN_EDIT) && !(now & (BTN_SHIFT | BTN_OPT))) {
+        editUsedAsModifier = true;
+        triggerSysPresetSamplerDelEdit();
+        uiForceRedraw();
+      } else if ((pressed & BTN_OPT) && !(now & BTN_SHIFT)) {
+        closeSysPresetSamplerDelModal();
+        swallowModalKeys = true;
+        optUsedAsModifier = true;
+        lastOptTapMs = 0;
+        uiForceRedraw();
+      }
+      prevKeys = now;
+      return;
+    }
+
     if (pressed & BTN_OPT) optUsedAsModifier = false;
     if (pressed & BTN_EDIT) editUsedAsModifier = false;
     if (pressed & BTN_SHIFT) shiftUsedAsModifier = false;
@@ -2782,6 +2852,22 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   }
 
   if (isSysPresetsModalOpen()) {
+    if (isSysPresetSamplerDelOpen()) {
+      if ((dirBit & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
+        closeSysPresetSamplerDelModal();
+        repeatDir = 0;
+        shiftUsedAsModifier = true;
+        uiForceRedraw();
+        return;
+      }
+      if (!(now & BTN_SHIFT)) {
+        int dy = ((dirBit & BTN_DOWN) ? 1 : 0) - ((dirBit & BTN_UP) ? 1 : 0);
+        int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
+        sysPresetSamplerDelMove(dx, dy);
+        uiForceRedraw();
+      }
+      return;
+    }
     if ((dirBit & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
       if (isSysPresetDeleteConfirmActive()) {
         cancelSysPresetDeleteConfirm();
@@ -3153,6 +3239,9 @@ FLASHMEM void inputTriggerMidiOptEdit() {
   }
 
   if (isSysPresetsModalOpen()) {
+    if (isSysPresetSamplerDelOpen()) {
+      return;
+    }
     if (!isSysPresetsHeaderSelected() && instBrowserEntryCount() > 0) {
       setSysPresetsActionCol(SYS_PRESET_ACT_DELETE);
       triggerSysPresetDelete();
@@ -3249,6 +3338,13 @@ FLASHMEM void inputTriggerMidiEditTap() {
   }
 
   if (isSysPresetsModalOpen()) {
+    if (isSysPresetSamplerDelOpen()) {
+      if (!shiftHeld) {
+        triggerSysPresetSamplerDelEdit();
+        uiForceRedraw();
+      }
+      return;
+    }
     if (!shiftHeld) {
       triggerSysPresetAction();
       uiForceRedraw();

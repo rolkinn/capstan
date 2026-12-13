@@ -1347,6 +1347,8 @@ FLASHMEM static void drawClearTrackModal(bool full) {
   }
 }
 
+PROGMEM static const char CONFIRM_MODAL_OPT_LABELS[2][4] = {"YES", "NO"};
+
 FLASHMEM static void drawOverwriteConfirmModal(bool full) {
   if (!isOverwriteConfirmModalOpen()) return;
 
@@ -1392,7 +1394,6 @@ FLASHMEM static void drawOverwriteConfirmModal(bool full) {
       s.fillRect(0, r1H - PX, ovW, PX, COLOR_WARN);
       s.drawText(SX(10), TY(r1H), "Overwrite?", INK);
 
-      PROGMEM static const char *const OPT_LABELS[2] = {"YES", "NO"};
       const int pillW = SX(42);
       const int pillH = SY(16);
       const int pillY = max(1, (r1H - pillH) / 2 - PX / 2);
@@ -1403,7 +1404,7 @@ FLASHMEM static void drawOverwriteConfirmModal(bool full) {
         uint16_t pBg = sel ? (i == 0 ? COLOR_WARN : COLOR_PLAY) : PANEL;
         uint16_t pFg = sel ? BG : INK;
         uint16_t pBd = sel ? INK : MID;
-        s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
+        s.drawPill(pillX[i], pillY, pillW, pillH, CONFIRM_MODAL_OPT_LABELS[i], pFg, pBg, pBd);
       }
       s.blit(ovX, r1Y);
     }
@@ -1630,7 +1631,7 @@ FLASHMEM void uiRefresh() {
   static bool lastInstBrowserOpen = false;
   static bool lastInstSaveToOpen = false;
   static bool lastInstMidiMapOpen = false;
-  static bool lastSysPresetsOpen = false;
+  static uint8_t lastSysPresetsState = 0;
   static bool lastUsbSavePromptOpen = false;
   static uint8_t lastSysPlaylistState = 0;
   static uint8_t lastSysMidiMapState = 0;
@@ -1654,8 +1655,10 @@ FLASHMEM void uiRefresh() {
                          (pg == Page::Instruments || pg == Page::InstrumentEdit);
   bool instSaveToOpen = isInstSaveToModalOpen() && (pg == Page::InstrumentEdit);
   bool instMidiMapOpen = isInstMidiMapOpen() && (pg == Page::InstrumentEdit);
-  bool sysPresetsOpen = isSysPresetsModalOpen() &&
-                        (pg == Page::SystemSettings || pg == Page::SongSettings);
+  uint8_t sysPresetsState = (pg == Page::SystemSettings || pg == Page::SongSettings)
+                                ? sysPresetsModalState()
+                                : 0;
+  bool sysPresetSmpDelOpen = (sysPresetsState & 2u) != 0;
   bool usbSavePromptOpen = isUsbSavePromptModalOpen() && (pg == Page::SystemSettings);
   uint8_t sysPlaylistState = (pg == Page::SystemSettings) ? sysPlaylistsModalState() : 0;
   bool sysPlaylistConfirmOpen = isSysPlaylistsConfirmOpen() && (pg == Page::SystemSettings);
@@ -1679,7 +1682,7 @@ FLASHMEM void uiRefresh() {
                        (smpKeyModalSt != lastSmpKeyModalState) ||
                        (instBrowserOpen != lastInstBrowserOpen) || (instSaveToOpen != lastInstSaveToOpen) ||
                        (instMidiMapOpen != lastInstMidiMapOpen) ||
-                       (sysPresetsOpen != lastSysPresetsOpen) ||
+                       (sysPresetsState != lastSysPresetsState) ||
                        (usbSavePromptOpen != lastUsbSavePromptOpen) || (sysPlaylistState != lastSysPlaylistState) ||
                        (sysMidiMapState != lastSysMidiMapState) ||
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
@@ -1715,7 +1718,7 @@ FLASHMEM void uiRefresh() {
     lastInstBrowserOpen = instBrowserOpen;
     lastInstSaveToOpen = instSaveToOpen;
     lastInstMidiMapOpen = instMidiMapOpen;
-    lastSysPresetsOpen = sysPresetsOpen;
+    lastSysPresetsState = sysPresetsState;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
     lastSysMidiMapState = sysMidiMapState;
@@ -1732,7 +1735,7 @@ FLASHMEM void uiRefresh() {
       const bool hasModalOrSubview =
           helpOpen || overwriteConfirmOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
-          instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
+          instMidiMapOpen || (sysPresetsState != 0) || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || (sysMidiMapState != 0) || typePresetOpen ||
           midiBrowserOpen || midiGenOpen || perfOverlayOpen || (songSubSt != 0);
       if (hasModalOrSubview) {
@@ -1756,7 +1759,7 @@ FLASHMEM void uiRefresh() {
     lastInstBrowserOpen = instBrowserOpen;
     lastInstSaveToOpen = instSaveToOpen;
     lastInstMidiMapOpen = instMidiMapOpen;
-    lastSysPresetsOpen = sysPresetsOpen;
+    lastSysPresetsState = sysPresetsState;
     lastUsbSavePromptOpen = usbSavePromptOpen;
     lastSysPlaylistState = sysPlaylistState;
     lastSysMidiMapState = sysMidiMapState;
@@ -1808,6 +1811,11 @@ FLASHMEM void uiRefresh() {
       ops.drawPage(true);
     }
     drawInstSaveToModal(pageOrScreenChanged || modalChanged);
+  } else if (sysPresetSmpDelOpen) {
+    if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
+      ops.drawPage(true);
+    }
+    drawSysPresetSamplerDelModal(pageOrScreenChanged || modalChanged);
   } else if (sysPlaylistConfirmOpen) {
     if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
       ops.drawPage(true);

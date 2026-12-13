@@ -5,6 +5,7 @@
 const PageOps &pageSystemSettingsOps();
 void invalidateSysPresetsModalCache();
 void drawSysPresetsModal(bool full);
+void drawSysPresetSamplerDelModal(bool full);
 
 bool isUsbSavePromptModalOpen();
 void openUsbSavePromptModal();

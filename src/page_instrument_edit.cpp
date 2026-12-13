@@ -41,6 +41,7 @@ static uint64_t prevSmpKeyRecKey = 0;
 static bool smpKeyModalActive = false;
 static bool smpKeyRecModeActive = false;
 static bool smpKeyClearModeActive = false;
+static bool smpKeyClearCanDelWav = false;
 static bool smpKeyDelConfirmActive = false;
 static uint32_t smpKeyDelConfirmUntilMs = 0;
 static int smpKeyModalCursor = 0;   // 0 = Load, 1 = Record, 2 = 6-SMPLR [L..EDIT], 3 = SHIFT+ [L..EDIT]
@@ -271,11 +272,11 @@ FLASHMEM static void setInstFxColVal(int instIdx, FmPatch &p, int col, uint8_t v
   }
 }
 
-PROGMEM static const char *const ENV_COL_LABELS[INST_ENV_COUNT] = {
+PROGMEM static const char ENV_COL_LABELS[INST_ENV_COUNT][4] = {
   "AMT", "ATK", "DEC", "SUS", "REL"
 };
 
-PROGMEM static const char *const FX_COL_LABELS[INST_FX_COUNT] = {
+PROGMEM static const char FX_COL_LABELS[INST_FX_COUNT][5] = {
   "DRV", "CHOR", "DLAY", "D.FB", "RVRB", "TAPE", "COMP"
 };
 
@@ -937,6 +938,11 @@ FLASHMEM void drawInstBrowserModal(bool full) {
   }
 }
 
+PROGMEM static const char SAVE_TO_LABELS[2][14] = {
+  "SONG PRESET",
+  "GLOBAL PRESET"
+};
+
 FLASHMEM void drawInstSaveToModal(bool full) {
   if (!isInstSaveToModalOpen()) return;
 
@@ -973,10 +979,6 @@ FLASHMEM void drawInstSaveToModal(bool full) {
   }
 
   // 2. Option Pill Rows: [ SONG PRESET ] and [ GLOBAL PRESET ]
-  PROGMEM static const char *const SAVE_TO_LABELS[2] = {
-    "SONG PRESET",
-    "GLOBAL PRESET"
-  };
   for (int i = 0; i < 2; i++) {
     const bool sel = (cur == i);
     const bool isLast = (i == 1);
@@ -1061,6 +1063,7 @@ FLASHMEM void openSamplerKeyClearModal(int instIdx, int keyIdx) {
   storageCancelSamplerKeyRecord();
   smpKeyModalInst = constrain(instIdx, 0, NUM_INSTRUMENTS - 1);
   smpKeyModalKey = constrain(keyIdx, 0, SAMPLER_NUM_KEYS - 1);
+  smpKeyClearCanDelWav = samplerCanDeleteKeySampleFile(smpKeyModalInst, smpKeyModalKey);
   smpKeyClearCursor = 0;
   smpKeyRecModeActive = false;
   smpKeyClearModeActive = true;
@@ -1078,6 +1081,7 @@ FLASHMEM void closeSamplerKeyModal() {
   smpKeyModalActive = false;
   smpKeyRecModeActive = false;
   smpKeyClearModeActive = false;
+  smpKeyClearCanDelWav = false;
   smpKeyDelConfirmActive = false;
   memset(prevSmpKeyRowKey, 0, sizeof(prevSmpKeyRowKey));
   prevSmpKeyRecKey = 0;
@@ -1099,6 +1103,10 @@ FLASHMEM void samplerKeyModalMove(int dx, int dy) {
   if (!smpKeyModalActive || storageIsSamplerKeyRecordingOpen()) return;
   if (dx == 0 && dy == 0) return;
   if (smpKeyClearModeActive) {
+    if (!smpKeyClearCanDelWav) {
+      smpKeyClearCursor = 0;
+      return;
+    }
     int delta = (dy != 0) ? dy : dx;
     if (delta != 0) {
       if (smpKeyDelConfirmActive) {
@@ -1155,11 +1163,13 @@ FLASHMEM void samplerKeyModalConfirm() {
   int instIdx = constrain(smpKeyModalInst, 0, NUM_INSTRUMENTS - 1);
   int keyIdx = constrain(smpKeyModalKey, 0, SAMPLER_NUM_KEYS - 1);
   if (smpKeyClearModeActive) {
-    int cur = constrain(smpKeyClearCursor, 0, 1);
+    int cur = constrain(smpKeyClearCursor, 0, smpKeyClearCanDelWav ? 1 : 0);
     if (cur == 0) {
       samplerClearKey(instIdx, keyIdx);
       samplerClearKey6Pad(instIdx, keyIdx);
-      saveSessionWhenIdle();
+      if (!isPresetEditSessionActive()) {
+        saveSessionWhenIdle();
+      }
       closeSamplerKeyModal();
       uiShowToast("SAMPLE CLEARED");
       return;
@@ -1173,7 +1183,9 @@ FLASHMEM void samplerKeyModalConfirm() {
     }
     smpKeyDelConfirmActive = false;
     int delRes = samplerDeleteKeySampleFile(instIdx, keyIdx);
-    saveSessionWhenIdle();
+    if (!isPresetEditSessionActive()) {
+      saveSessionWhenIdle();
+    }
     closeSamplerKeyModal();
     uiShowToast((delRes > 0) ? "SAMPLE WAV DELETED"
                              : (delRes == 0 ? "SAMPLE CLEARED" : "WAV DELETE ERR"));
@@ -1212,16 +1224,16 @@ FLASHMEM void samplerKeyModalConfirm() {
   uiForceRedraw();
 }
 
-PROGMEM static const char *const SMP_KEY_ACT_LABELS[2] = {
+PROGMEM static const char SMP_KEY_ACT_LABELS[2][21] = {
   "Load from file",
   "Record from audio in"
 };
 
-PROGMEM static const char *const SMP_6PAD_BTN_LABELS[6] = {
+PROGMEM static const char SMP_6PAD_BTN_LABELS[6][5] = {
   "L", "U", "R", "D", "OPT", "EDIT"
 };
 
-PROGMEM static const char *const SMP_REC_MODE_LABELS[3] = {
+PROGMEM static const char SMP_REC_MODE_LABELS[3][31] = {
   "THRESH AUTO START STOP",
   "THRESH AUTO START, MANUAL STOP",
   "MANUAL START STOP"
@@ -1275,10 +1287,11 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
   if (smpKeyClearModeActive) {
     const int ovW = SX(268);
     const int ovX = (SCREEN_W - ovW) / 2;
-    const int hdrY = SY(80);
+    const int rowCount = smpKeyClearCanDelWav ? 2 : 1;
+    const int hdrY = (rowCount == 2) ? SY(80) : SY(92);
     const int hdrH = SY(22);
     const int rowH = SY(24);
-    const int cur = constrain(smpKeyClearCursor, 0, 1);
+    const int cur = constrain(smpKeyClearCursor, 0, rowCount - 1);
     const bool delConfirm = isSamplerKeyDelConfirmActive();
     const int instIdx = constrain(smpKeyModalInst, 0, NUM_INSTRUMENTS - 1);
     const int targetKey = constrain(smpKeyModalKey, 0, SAMPLER_NUM_KEYS - 1);
@@ -1293,7 +1306,7 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
         hdrTitle[strlen(hdrTitle) - 1] = '\0';
       }
       uint64_t bk = hashStr(hashInit(), hdrTitle);
-      bk = hashMix(bk, (uint64_t)accent);
+      bk = hashMix(bk, (uint64_t)accent | ((uint64_t)(uint16_t)hdrY << 16));
       if (full || bk != prevSmpKeyRowKey[0]) {
         prevSmpKeyRowKey[0] = bk;
         Surface s(ovW, hdrH);
@@ -1308,10 +1321,10 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
       }
     }
 
-    // 2. Option Pill Rows: [ CLEAR FROM KEY ] and [ CLEAR & DELETE WAV / SURE? DELETE WAV ]
-    for (int i = 0; i < 2; i++) {
+    // 2. Option Pill Rows: [ CLEAR FROM KEY ] and optional [ CLEAR & DELETE WAV / SURE? DELETE WAV ]
+    for (int i = 0; i < rowCount; i++) {
       const bool sel = (cur == i);
-      const bool isLast = (i == 1);
+      const bool isLast = (i == rowCount - 1);
       const bool isConfirmRow = (i == 1 && delConfirm);
       const int ry = hdrY + hdrH + i * rowH;
       const char *lbl = (i == 0) ? "CLEAR FROM KEY"
@@ -1326,7 +1339,7 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
       uint64_t rk = hashStr(hashInit(), lbl);
       rk = hashMix(rk, (uint64_t)pillBg | ((uint64_t)pillFg << 16) |
                        ((uint64_t)pillBd << 32) | ((uint64_t)rowBg << 48));
-      rk = hashMix(rk, sel ? 1ULL : 0ULL);
+      rk = hashMix(rk, (sel ? 1ULL : 0ULL) | (isLast ? 2ULL : 0ULL) | ((uint64_t)(uint16_t)ry << 16));
       if (full || rk != prevSmpKeyRowKey[1 + i]) {
         prevSmpKeyRowKey[1 + i] = rk;
         Surface s(ovW, rowH);
