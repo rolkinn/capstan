@@ -88,7 +88,7 @@ FLASHMEM static void keyboardBackspace() {
   }
 }
 
-FLASHMEM static void commitSaveKeyboard() {
+FLASHMEM static void executeConfirmedSaveKeyboard() {
   const KeyboardTarget tgt = saveKeyboardTarget();
   if (tgt == KeyboardTarget::PlaylistNew || tgt == KeyboardTarget::PlaylistRename) {
     commitPlaylistKeyboard(saveKeyboardBuf, tgt == KeyboardTarget::PlaylistRename);
@@ -134,6 +134,46 @@ FLASHMEM static void commitSaveKeyboard() {
     uiShowToast("SAVE FAILED");
   }
   uiForceRedraw();
+}
+
+FLASHMEM static void commitSaveKeyboard() {
+  const KeyboardTarget tgt = saveKeyboardTarget();
+  char existLbl[28] = {};
+  bool exists = false;
+  if (tgt == KeyboardTarget::PlaylistNew) {
+    exists = storagePlaylistNewTargetExists(saveKeyboardBuf, existLbl, sizeof(existLbl));
+  } else if (tgt == KeyboardTarget::PlaylistRename) {
+    exists = storagePlaylistRenameTargetExists(sysPlaylistSelectedName(), saveKeyboardBuf, existLbl, sizeof(existLbl));
+  } else if (tgt == KeyboardTarget::MidiMapPreset) {
+    exists = storageMidiMapPresetTargetExists(saveKeyboardBuf, existLbl, sizeof(existLbl));
+  } else if (tgt == KeyboardTarget::SamplerRecord) {
+    exists = storagePendingSamplerRecTargetExists(saveKeyboardBuf, existLbl, sizeof(existLbl));
+  } else if (tgt == KeyboardTarget::Song) {
+    exists = storageSongSaveTargetExists(saveKeyboardBuf, existLbl, sizeof(existLbl));
+  }
+  if (exists) {
+    openOverwriteConfirmModal(OverwriteSource::SaveKeyboard, existLbl);
+    swallowModalKeys = true;
+    return;
+  }
+  executeConfirmedSaveKeyboard();
+}
+
+FLASHMEM static void handleOverwriteConfirmAccept() {
+  if (!isOverwriteConfirmModalOpen()) return;
+  if (overwriteConfirmModalCursor() != 0) {
+    closeOverwriteConfirmModal();
+    swallowModalKeys = true;
+    return;
+  }
+  const OverwriteSource src = overwriteConfirmModalSource();
+  closeOverwriteConfirmModal();
+  if (src == OverwriteSource::SaveKeyboard) {
+    executeConfirmedSaveKeyboard();
+  } else {
+    instSaveToModalExecuteSave();
+  }
+  swallowModalKeys = true;
 }
 
 FLASHMEM static void handleKeyboardDir(uint8_t dir) {
@@ -617,6 +657,7 @@ FLASHMEM static float timelineScrubHoldSpeed(float holdSec) {
 FLASHMEM static bool canOptScrubTimeline() {
   if (isSysPlaylistPlayLocked() ||
       isHelpOverlayOpen() ||
+      isOverwriteConfirmModalOpen() ||
       isSaveKeyboardOpen() ||
       isSamplerKeyModalOpen() ||
       isSamplerBrowserOpen() ||
@@ -1259,6 +1300,37 @@ FLASHMEM void pollKeys() {
       waveOptScrubDir = 0;
       uiForceRedraw();
     }
+  }
+
+  // Modal File Overwrite Confirmation ("EXISTS: <NAME>" / "Overwrite?  [YES]  [NO]")
+  if (isOverwriteConfirmModalOpen()) {
+    releaseSamplerEditHold();
+    if ((pressed & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT)) && !midiEditHeld) {
+      closeOverwriteConfirmModal();
+      repeatDir = 0;
+      shiftUsedAsModifier = true;
+      prevKeys = now;
+      return;
+    }
+    uint8_t activeDir = (now & BTN_SHIFT) ? 0 : pollDirectionalRepeat(pressed, now, ms, 85);
+    if (activeDir) {
+      int step = ((activeDir & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
+                 ((activeDir & (BTN_UP | BTN_LEFT)) ? 1 : 0);
+      if (step != 0) {
+        overwriteConfirmModalMove(step);
+      }
+    }
+    if ((pressed & BTN_EDIT) && !(now & (BTN_SHIFT | BTN_OPT))) {
+      editUsedAsModifier = true;
+      handleOverwriteConfirmAccept();
+    } else if (pressed & BTN_OPT) {
+      closeOverwriteConfirmModal();
+      swallowModalKeys = true;
+      optUsedAsModifier = true;
+      lastOptTapMs = 0;
+    }
+    prevKeys = now;
+    return;
   }
 
   // Modal On-Screen Keyboard input handling when saving a song or naming an instrument
@@ -2516,7 +2588,7 @@ FLASHMEM uint32_t inputCurrentRepeatIntervalMs() {
   if (isHelpOverlayOpen()) {
     return ((effectiveKeys() & (BTN_LEFT | BTN_RIGHT)) != 0) ? 110u : 55u;
   }
-  if (isSamplerKeyModalOpen() || isInstSaveToModalOpen() ||
+  if (isOverwriteConfirmModalOpen() || isSamplerKeyModalOpen() || isInstSaveToModalOpen() ||
       isUsbSavePromptModalOpen() || isClearTrackModalOpen()) {
     return 85u;
   }
@@ -2638,6 +2710,21 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
   }
   if (effShift) {
     shiftUsedAsModifier = true;
+  }
+
+  if (isOverwriteConfirmModalOpen()) {
+    if ((dirBit & BTN_LEFT) && (now & BTN_SHIFT) && !(now & (BTN_OPT | BTN_EDIT))) {
+      closeOverwriteConfirmModal();
+      repeatDir = 0;
+      shiftUsedAsModifier = true;
+      return;
+    }
+    if (!effShift) {
+      int step = ((dirBit & (BTN_DOWN | BTN_RIGHT)) ? 1 : 0) -
+                 ((dirBit & (BTN_UP | BTN_LEFT)) ? 1 : 0);
+      if (step != 0) overwriteConfirmModalMove(step);
+    }
+    return;
   }
 
   if (isSaveKeyboardOpen()) {
@@ -3009,7 +3096,7 @@ FLASHMEM bool inputStartMidiEditHoldAction() {
   uint8_t hwNow = effectiveKeys();
   if (hwNow & (BTN_SHIFT | BTN_OPT)) return false;
 
-  if (!isSaveKeyboardOpen() && !isSamplerKeyModalOpen() && !isSamplerBrowserOpen() &&
+  if (!isOverwriteConfirmModalOpen() && !isSaveKeyboardOpen() && !isSamplerKeyModalOpen() && !isSamplerBrowserOpen() &&
       !isSf2BrowserOpen() && !isInstBrowserOpen() && !isInstSaveToModalOpen() && !isSysPresetsModalOpen() &&
       !isSysPlaylistsModalOpen() && !isSysMidiMapModalOpen() && !isUsbSavePromptModalOpen() &&
       !isTypePresetModalOpen() && !isClearTrackModalOpen() &&
@@ -3052,7 +3139,7 @@ FLASHMEM void inputTriggerMidiOptEdit() {
     return;
   }
 
-  if (isSaveKeyboardOpen() || isSamplerKeyModalOpen() || isSamplerBrowserOpen() ||
+  if (isOverwriteConfirmModalOpen() || isSaveKeyboardOpen() || isSamplerKeyModalOpen() || isSamplerBrowserOpen() ||
       isSf2BrowserOpen() || isInstBrowserOpen() || isInstSaveToModalOpen() ||
       isUsbSavePromptModalOpen() || isTypePresetModalOpen() ||
       isClearTrackModalOpen() || isMidiClipBrowserOpen() || trackEditIsModalOpen() ||
@@ -3123,6 +3210,13 @@ FLASHMEM void inputTriggerMidiEditTap() {
 
   bool shiftHeld = (hwNow & BTN_SHIFT) != 0;
   if (shiftHeld) shiftUsedAsModifier = true;
+
+  if (isOverwriteConfirmModalOpen()) {
+    if (!shiftHeld) {
+      handleOverwriteConfirmAccept();
+    }
+    return;
+  }
 
   if (isSaveKeyboardOpen()) {
     handleKeyboardEditPress();

@@ -409,6 +409,11 @@ static bool instSaveToModalActive = false;
 static int instSaveToModalCursorIdx = 0; // 0 = SONG, 1 = PRESET
 static Page presetEditSavedRow2Page = Page::Audio;
 
+static bool overwriteConfirmActive = false;
+static uint8_t overwriteConfirmCursorIdx = 1; // 0 = YES, 1 = NO (defaults to safe NO)
+static OverwriteSource overwriteConfirmSrc = OverwriteSource::SaveKeyboard;
+static char overwriteConfirmLbl[28] = "";
+
 static bool deleteConfirmPending = false;
 static uint8_t deleteConfirmAct = MAIN_ROW_ACT_DELETE;
 static int deleteConfirmIdx = -1;
@@ -441,6 +446,7 @@ FLASHMEM void setPage(Page p) {
   clearTrackModalReveal = false;
   clearTrackConfirmCol = -1;
   instSaveToModalActive = false;
+  overwriteConfirmActive = false;
   deleteConfirmPending = false;
   closeSamplerBrowser();
   closeSf2Browser();
@@ -501,6 +507,7 @@ FLASHMEM static void openKeyboardModal(KeyboardTarget target, const char *initia
   }
   deleteConfirmPending = false;
   instSaveToModalActive = false;
+  overwriteConfirmActive = false;
   closeSamplerBrowser();
   closeSf2Browser();
   closeSamplerKeyModal();
@@ -532,6 +539,7 @@ FLASHMEM void openPlaylistKeyboard(bool isRename, const char *initialText, bool 
   storageDiscardPendingSamplerKeyRecord();
   deleteConfirmPending = false;
   instSaveToModalActive = false;
+  overwriteConfirmActive = false;
   closeSamplerBrowser();
   closeSf2Browser();
   closeSamplerKeyModal();
@@ -557,6 +565,7 @@ FLASHMEM void openMidiMapPresetKeyboard(const char *initialText, bool startInGri
   storageDiscardPendingSamplerKeyRecord();
   deleteConfirmPending = false;
   instSaveToModalActive = false;
+  overwriteConfirmActive = false;
   closeSamplerBrowser();
   closeSf2Browser();
   closeSamplerKeyModal();
@@ -575,6 +584,7 @@ FLASHMEM void openMidiMapPresetKeyboard(const char *initialText, bool startInGri
 }
 
 FLASHMEM void closeSaveKeyboard() {
+  overwriteConfirmActive = false;
   if (!saveKeyboardActive) return;
   saveKeyboardActive = false;
   storageDiscardPendingSamplerKeyRecord();
@@ -627,6 +637,7 @@ FLASHMEM int instSaveToModalCursor() {
 
 FLASHMEM void openInstSaveToModal() {
   saveKeyboardActive = false;
+  overwriteConfirmActive = false;
   closeSamplerBrowser();
   closeSf2Browser();
   closeSamplerKeyModal();
@@ -638,6 +649,7 @@ FLASHMEM void openInstSaveToModal() {
 }
 
 FLASHMEM void closeInstSaveToModal() {
+  overwriteConfirmActive = false;
   if (!instSaveToModalActive) return;
   instSaveToModalActive = false;
   inputSwallowModalKeys();
@@ -650,10 +662,11 @@ FLASHMEM void instSaveToModalMove(int delta) {
   uiForceRedraw();
 }
 
-FLASHMEM bool instSaveToModalConfirm() {
+FLASHMEM bool instSaveToModalExecuteSave() {
   if (!instSaveToModalActive) return false;
   int choice = instSaveToModalCursorIdx;
   instSaveToModalActive = false;
+  overwriteConfirmActive = false;
   inputSwallowModalKeys();
   int instIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
   bool ok = false;
@@ -682,6 +695,55 @@ FLASHMEM bool instSaveToModalConfirm() {
   }
   uiForceRedraw();
   return ok;
+}
+
+FLASHMEM bool instSaveToModalConfirm() {
+  if (!instSaveToModalActive) return false;
+  int instIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
+  bool toSong = (instSaveToModalCursorIdx == 0);
+  char existLbl[28] = {};
+  if (fmSynthInstrumentSaveTargetExists(instIdx, toSong, existLbl, sizeof(existLbl))) {
+    openOverwriteConfirmModal(OverwriteSource::InstSaveTo, existLbl);
+    inputSwallowModalKeys();
+    return false;
+  }
+  return instSaveToModalExecuteSave();
+}
+
+FLASHMEM bool isOverwriteConfirmModalOpen() {
+  return overwriteConfirmActive;
+}
+
+FLASHMEM int overwriteConfirmModalCursor() {
+  return (int)overwriteConfirmCursorIdx;
+}
+
+FLASHMEM OverwriteSource overwriteConfirmModalSource() {
+  return overwriteConfirmSrc;
+}
+
+FLASHMEM const char *overwriteConfirmModalLabel() {
+  return overwriteConfirmLbl;
+}
+
+FLASHMEM void openOverwriteConfirmModal(OverwriteSource src, const char *label) {
+  overwriteConfirmSrc = src;
+  overwriteConfirmCursorIdx = 1; // Default to safe "NO"
+  snprintf(overwriteConfirmLbl, sizeof(overwriteConfirmLbl), "%s", label ? label : "");
+  overwriteConfirmActive = true;
+  uiForceRedraw();
+}
+
+FLASHMEM void closeOverwriteConfirmModal() {
+  if (!overwriteConfirmActive) return;
+  overwriteConfirmActive = false;
+  uiForceRedraw();
+}
+
+FLASHMEM void overwriteConfirmModalMove(int delta) {
+  if (!overwriteConfirmActive || delta == 0) return;
+  overwriteConfirmCursorIdx = (uint8_t)(((int)overwriteConfirmCursorIdx + delta + 2) % 2);
+  uiForceRedraw();
 }
 
 FLASHMEM bool appStartSysPresetEdit() {

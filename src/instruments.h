@@ -398,6 +398,7 @@ bool fmSynthSaveSong(FsFile &f);
 bool fmSynthLoadSong(FsFile &f);
 bool fmSynthSaveInstrumentToSong(int instIdx);
 bool fmSynthSaveInstrumentPreset(int instIdx);
+bool fmSynthInstrumentSaveTargetExists(int instIdx, bool toSong, char *outLabel = nullptr, size_t labelSz = 0);
 bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath);
 
 // On-demand `.FMI` / `.sf2` / `.wav` browser preview control

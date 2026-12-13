@@ -340,6 +340,21 @@ void openInstSaveToModal();
 void closeInstSaveToModal();
 void instSaveToModalMove(int delta);
 bool instSaveToModalConfirm();
+bool instSaveToModalExecuteSave();
+
+// Shared File Overwrite Confirmation Modal ("EXISTS: <NAME>" / "Overwrite?  [YES]  [NO]")
+enum class OverwriteSource : uint8_t {
+  SaveKeyboard = 0,
+  InstSaveTo   = 1
+};
+
+bool isOverwriteConfirmModalOpen();
+int overwriteConfirmModalCursor(); // 0 = YES, 1 = NO
+OverwriteSource overwriteConfirmModalSource();
+const char *overwriteConfirmModalLabel();
+void openOverwriteConfirmModal(OverwriteSource src, const char *label);
+void closeOverwriteConfirmModal();
+void overwriteConfirmModalMove(int delta);
 
 // Standalone Instrument Preset Edit / Create navigation helpers
 bool appStartSysPresetEdit();

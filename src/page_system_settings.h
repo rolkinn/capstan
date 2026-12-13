@@ -21,6 +21,7 @@ void toggleSysPlaylistPlayLock();
 void closeSysPlaylistsModal();
 void drawSysPlaylistsConfirmModal(bool full);
 void handleSysPlaylistsModalInput(uint8_t pressed, uint8_t now, uint32_t ms);
+const char *sysPlaylistSelectedName();
 void commitPlaylistKeyboard(const char *enteredName, bool isRename);
 void sysPlaylistPlayService();
 void sysPlaylistPlayOnOutputSwitched(bool phonesConnected);

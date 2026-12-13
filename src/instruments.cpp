@@ -2235,6 +2235,29 @@ FLASHMEM bool fmSynthSaveInstrumentPreset(int instIdx) {
   return saveInstrumentFileToDir(instIdx, INST_PRESETS_DIR);
 }
 
+FLASHMEM bool fmSynthInstrumentSaveTargetExists(int instIdx, bool toSong, char *outLabel, size_t labelSz) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if (fmSynthIsSlotEmpty(instIdx)) return false;
+
+  InstType iType = (InstType)patches[instIdx].type;
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeInstName(patches[instIdx].name, clean, sizeof(clean), instIdx, iType);
+
+  char path[128];
+  if (toSong) {
+    const char *song = currentSongName();
+    if (!song || !song[0]) song = "INIT";
+    snprintf(path, sizeof(path), "%s/%s/INSTRUMENTS/%s.FMI", SONGS_DIR, song, clean);
+  } else {
+    snprintf(path, sizeof(path), "%s/%s.FMI", INST_PRESETS_DIR, clean);
+  }
+  if (!SD.sdfs.exists(path)) return false;
+  if (outLabel && labelSz > 0) {
+    snprintf(outLabel, labelSz, "%s.FMI", clean);
+  }
+  return true;
+}
+
 FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || !fullPath || !fullPath[0]) return false;
   FsFile f = SD.sdfs.open(fullPath, O_RDONLY);

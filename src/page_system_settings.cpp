@@ -686,6 +686,10 @@ FLASHMEM void closeSysPlaylistsModal() {
   invalidateSysPlaylistsModalCache();
 }
 
+FLASHMEM const char *sysPlaylistSelectedName() {
+  return playlistNameAt(playlistManageCursor);
+}
+
 FLASHMEM void commitPlaylistKeyboard(const char *enteredName, bool isRename) {
   char outName[MAX_PLAYLIST_NAME_LEN + 1] = {};
   bool ok = false;

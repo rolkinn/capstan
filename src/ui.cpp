@@ -60,6 +60,7 @@ static uint64_t prevKbBannerKey = 0;
 static uint64_t prevKbKey[KB_GRID_ROWS][KB_GRID_COLS] = {};
 static uint64_t prevKbBtnKey[2] = {};
 static uint64_t prevClearTrackRowKey[3] = {};
+static uint64_t prevOverwriteRowKey[2] = {};
 
 FLASHMEM bool uiIsImmediateFrame() {
   return uiCurFrameImmediate;
@@ -141,6 +142,7 @@ FLASHMEM static void invalidateUiCache() {
   memset(prevKbKey, 0, sizeof(prevKbKey));
   memset(prevKbBtnKey, 0, sizeof(prevKbBtnKey));
   memset(prevClearTrackRowKey, 0, sizeof(prevClearTrackRowKey));
+  memset(prevOverwriteRowKey, 0, sizeof(prevOverwriteRowKey));
   invalidateTrackEditOverlayCache();
   invalidateMidiGenModalCache();
   invalidateMidiPerfOverlayCache();
@@ -1345,6 +1347,69 @@ FLASHMEM static void drawClearTrackModal(bool full) {
   }
 }
 
+FLASHMEM static void drawOverwriteConfirmModal(bool full) {
+  if (!isOverwriteConfirmModalOpen()) return;
+
+  const int cur = constrain(overwriteConfirmModalCursor(), 0, 1);
+  const int ovX = SX(12);
+  const int ovW = SX(296);
+  const int r0Y = SY(84);
+  const int r0H = SY(22);
+  const int r1Y = r0Y + r0H;
+  const int r1H = SY(24);
+
+  // Row 0: "EXISTS: <FILENAME>"
+  {
+    char line0[40];
+    snprintf(line0, sizeof(line0), "EXISTS: %s", overwriteConfirmModalLabel());
+    const int maxW = ovW - SX(18);
+    while (textWidth(line0) > maxW && strlen(line0) > 10) {
+      line0[strlen(line0) - 1] = '\0';
+    }
+    uint64_t k0 = hashStr(hashInit(), line0);
+    if (full || k0 != prevOverwriteRowKey[0]) {
+      prevOverwriteRowKey[0] = k0;
+      Surface s(ovW, r0H);
+      s.fillRect(0, 0, ovW, r0H, DARK);
+      s.fillRect(0, 0, ovW, PX, COLOR_WARN);
+      s.fillRect(0, 0, PX, r0H, COLOR_WARN);
+      s.fillRect(ovW - PX, 0, PX, r0H, COLOR_WARN);
+      s.fillRect(PX, r0H - 1, ovW - 2 * PX, 1, MID);
+      s.drawText(SX(10), TY(r0H), line0, COLOR_WARN);
+      s.blit(ovX, r0Y);
+    }
+  }
+
+  // Row 1: "Overwrite?                 [YES]  [NO]"
+  {
+    uint64_t k1 = hashMix(hashInit(), (uint64_t)(cur + 1) | ((uint64_t)ACCENT << 16));
+    if (full || k1 != prevOverwriteRowKey[1]) {
+      prevOverwriteRowKey[1] = k1;
+      Surface s(ovW, r1H);
+      s.fillRect(0, 0, ovW, r1H, DARK);
+      s.fillRect(0, 0, PX, r1H, COLOR_WARN);
+      s.fillRect(ovW - PX, 0, PX, r1H, COLOR_WARN);
+      s.fillRect(0, r1H - PX, ovW, PX, COLOR_WARN);
+      s.drawText(SX(10), TY(r1H), "Overwrite?", INK);
+
+      PROGMEM static const char *const OPT_LABELS[2] = {"YES", "NO"};
+      const int pillW = SX(42);
+      const int pillH = SY(16);
+      const int pillY = max(1, (r1H - pillH) / 2 - PX / 2);
+      const int pillX[2] = {SX(196), SX(244)};
+
+      for (int i = 0; i < 2; i++) {
+        const bool sel = (cur == i);
+        uint16_t pBg = sel ? (i == 0 ? COLOR_WARN : COLOR_PLAY) : PANEL;
+        uint16_t pFg = sel ? BG : INK;
+        uint16_t pBd = sel ? INK : MID;
+        s.drawPill(pillX[i], pillY, pillW, pillH, OPT_LABELS[i], pFg, pBg, pBd);
+      }
+      s.blit(ovX, r1Y);
+    }
+  }
+}
+
 FLASHMEM void uiClearRegionStreaming(int y0, int h, uint16_t color) {
   if (h <= 0) return;
   keepStreaming();
@@ -1555,6 +1620,7 @@ FLASHMEM void uiRefresh() {
 
   Page pg = currentPage();
   static bool lastKeyboardOpen = false;
+  static bool lastOverwriteConfirmOpen = false;
   static bool lastTeModalOpen = false;
   static bool lastClearModalOpen = false;
   static bool lastNoteEdOpen = false;
@@ -1577,6 +1643,7 @@ FLASHMEM void uiRefresh() {
   bool kbOpen = isSaveKeyboardOpen() &&
                 (pg == Page::Main || pg == Page::Instruments || pg == Page::InstrumentEdit ||
                  pg == Page::SystemSettings);
+  bool overwriteConfirmOpen = isOverwriteConfirmModalOpen();
   bool teModalOpen = trackEditIsModalOpen() && (pg == Page::Audio || pg == Page::Midi);
   bool clearModalOpen = isClearTrackModalOpen() && (pg == Page::Audio || pg == Page::Midi);
   bool noteEdOpen = isMidiNoteEditorOpen() && (pg == Page::Midi);
@@ -1603,7 +1670,9 @@ FLASHMEM void uiRefresh() {
                           : 0u;
   bool pageOrScreenChanged = (lastDrawnGen != uiGeneration) || (lastDrawnPage != pg);
   bool modalChanged = (!pageOrScreenChanged) &&
-                      ((kbOpen != lastKeyboardOpen) || (teModalOpen != lastTeModalOpen) ||
+                      ((kbOpen != lastKeyboardOpen) ||
+                       (overwriteConfirmOpen != lastOverwriteConfirmOpen) ||
+                       (teModalOpen != lastTeModalOpen) ||
                        (clearModalOpen != lastClearModalOpen) ||
                        (noteEdOpen != lastNoteEdOpen) || (smpBrowserOpen != lastSmpBrowserOpen) ||
                        (sf2BrowserSt != lastSf2BrowserState) ||
@@ -1636,6 +1705,7 @@ FLASHMEM void uiRefresh() {
     lastDrawnGen = uiGeneration;
     lastDrawnPage = pg;
     lastKeyboardOpen = kbOpen;
+    lastOverwriteConfirmOpen = overwriteConfirmOpen;
     lastTeModalOpen = teModalOpen;
     lastClearModalOpen = clearModalOpen;
     lastNoteEdOpen = noteEdOpen;
@@ -1660,7 +1730,7 @@ FLASHMEM void uiRefresh() {
       drawHeaderBar(true);
       headerDrawnFull = true;
       const bool hasModalOrSubview =
-          helpOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
+          helpOpen || overwriteConfirmOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || sysPresetsOpen || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || (sysMidiMapState != 0) || typePresetOpen ||
@@ -1676,6 +1746,7 @@ FLASHMEM void uiRefresh() {
   } else if (modalChanged) {
     keepStreaming(true);
     lastKeyboardOpen = kbOpen;
+    lastOverwriteConfirmOpen = overwriteConfirmOpen;
     lastTeModalOpen = teModalOpen;
     lastClearModalOpen = clearModalOpen;
     lastNoteEdOpen = noteEdOpen;
@@ -1717,6 +1788,16 @@ FLASHMEM void uiRefresh() {
   const PageOps &ops = pageOpsFor(pg);
   if (helpOpen) {
     drawHelpOverlay(pageOrScreenChanged || modalChanged);
+  } else if (overwriteConfirmOpen) {
+    if (pageOrScreenChanged || modalChanged) {
+      if (ops.drawPage) {
+        ops.drawPage(true);
+      }
+      if (instSaveToOpen) {
+        drawInstSaveToModal(true);
+      }
+    }
+    drawOverwriteConfirmModal(pageOrScreenChanged || modalChanged);
   } else if (smpKeyModalSt != 0) {
     if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
       ops.drawPage(true);
