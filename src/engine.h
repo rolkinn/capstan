@@ -213,6 +213,15 @@ uint32_t beatsToFrames(double beats, float bpm);
 uint32_t framesToMidiTicks(uint32_t frames, float bpm);
 uint32_t midiTicksToFrames(uint32_t ticks, float bpm);
 
+struct PunchLoopCue {
+  bool active;       // true when punch/loop window or armed punch pre-roll cue is active
+  bool isPreRoll;    // true = armed pre-roll approaching punch-in; false = inside IN..OUT window
+  uint8_t tier;      // 0 = normal (+0 st), 1 = 2 bars out (+3 st), 2 = last bar / final beat (+5 st)
+  uint16_t permille; // 0..1000 progress across active pre-roll span or IN..OUT window
+};
+
+PunchLoopCue evaluatePunchLoopCue(bool armed);
+
 // Mixer & Metronome controls
 void setTrackMix(int t, int volume, int balance);
 uint8_t getAudioTrackFx(int t, AudioTrackFxSlot slot);

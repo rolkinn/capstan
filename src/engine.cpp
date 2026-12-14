@@ -346,11 +346,105 @@ static float clickLevel() {
 
 static constexpr float CLICK_DECAY = __builtin_expf(-1.0f / (0.012f * AUDIO_SAMPLE_RATE_EXACT));
 static constexpr float CLICK_DECAY_HI = __builtin_expf(-1.0f / (0.004f * AUDIO_SAMPLE_RATE_EXACT));
+static constexpr float CLICK_PITCH_UP_3ST = __builtin_powf(2.0f, 3.0f / 12.0f);
+static constexpr float CLICK_PITCH_UP_5ST = __builtin_powf(2.0f, 5.0f / 12.0f);
 static float clickAmp = 0.0f, clickAmpHi = 0.0f;
 static uint32_t clickPhase32 = 0, clickPhaseHi32 = 0, clickStep32 = 0, clickStepHi32 = 0;
 
+FLASHMEM __attribute__((noinline)) PunchLoopCue evaluatePunchLoopCue(bool armed) {
+  PunchLoopCue cue = {false, false, 0, 0};
+  if (transport.mode != TransportMode::Running) return cue;
+
+  const bool punchOn = transport.punchEnabled;
+  const bool loopOn  = transport.loopEnabled;
+  if (!punchOn && !loopOn) return cue;
+
+  const uint32_t inF  = transport.punchInFrame;
+  const uint32_t outF = transport.punchOutFrame;
+  if (outF <= inF) return cue;
+
+  const uint32_t tf       = transport.tapeFrame;
+  const bool rev          = (transport.speedQuarter < 0);
+  const uint32_t beatF    = max(1u, (uint32_t)transport.spb);
+  const uint32_t tol      = beatF >> 4; // ~1/16 beat tolerance for integer spb rounding across BPMs
+  const uint32_t minExtra = beatF >> 2; // 1/4 beat margin so exact 1B/2B loops keep reference pitch
+  const uint32_t oneBar   = 4u * beatF;
+  const uint32_t twoBars  = 8u * beatF;
+
+  // 1. Inside [punchInFrame, punchOutFrame): progress toward punch-out / loop turnaround
+  if (tf >= inF && tf < outF) {
+    const uint32_t winLen  = outF - inF;
+    const uint32_t elapsed = !rev ? (tf - inF) : ((outF - 1u) - tf);
+    const uint32_t rem     = !rev ? (outF - tf) : ((tf - inF) + 1u);
+
+    cue.active    = true;
+    cue.isPreRoll = false;
+    cue.permille  = (uint16_t)min((uint64_t)1000u, ((uint64_t)elapsed * 1000ULL) / (uint64_t)winLen);
+
+    if (rem > tol) {
+      if (winLen > twoBars + minExtra) {
+        if (rem <= oneBar + tol)       cue.tier = 2;
+        else if (rem <= twoBars + tol) cue.tier = 1;
+      } else if (winLen > oneBar + minExtra) {
+        if (rem <= oneBar + tol)       cue.tier = 2;
+      } else if (winLen > beatF + minExtra) {
+        if (rem <= beatF + tol)        cue.tier = 2;
+      }
+    }
+    return cue;
+  }
+
+  // 2. Armed pre-roll approaching punch-in boundary (forward: tf < inF; reverse: tf >= outF)
+  if (punchOn && armed) {
+    if (!rev && tf < inF) {
+      const uint32_t rem = inF - tf;
+      if (rem <= tol) {
+        cue.active    = true;
+        cue.isPreRoll = false;
+        cue.tier      = 0;
+        cue.permille  = 0;
+        return cue;
+      }
+      if (rem <= twoBars + tol) {
+        const uint32_t span       = max(1u, min(inF, twoBars));
+        const uint32_t clampedRem = min(rem, span);
+        cue.active    = true;
+        cue.isPreRoll = true;
+        cue.tier      = (rem <= oneBar + tol) ? 2 : 1;
+        cue.permille  = (uint16_t)(((uint64_t)(span - clampedRem) * 1000ULL) / (uint64_t)span);
+        return cue;
+      }
+    } else if (rev && tf >= outF) {
+      const uint32_t rem = (tf - outF) + 1u;
+      if (rem <= tol) {
+        cue.active    = true;
+        cue.isPreRoll = false;
+        cue.tier      = 0;
+        cue.permille  = 0;
+        return cue;
+      }
+      if (rem <= twoBars + tol) {
+        const uint32_t maxPre     = (MAX_REC_FRAMES > outF) ? (MAX_REC_FRAMES - outF) : 1u;
+        const uint32_t span       = max(1u, min(maxPre, twoBars));
+        const uint32_t clampedRem = min(rem, span);
+        cue.active    = true;
+        cue.isPreRoll = true;
+        cue.tier      = (rem <= oneBar + tol) ? 2 : 1;
+        cue.permille  = (uint16_t)(((uint64_t)(span - clampedRem) * 1000ULL) / (uint64_t)span);
+        return cue;
+      }
+    }
+  }
+
+  return cue;
+}
+
 FLASHMEM static void startClick(bool bar) {
-  float hz = bar ? CLICK_BAR_HZ : CLICK_BEAT_HZ;
+  const PunchLoopCue cue = evaluatePunchLoopCue(anyTrackArmed());
+  const float pitchMul = (cue.tier == 2) ? CLICK_PITCH_UP_5ST
+                       : (cue.tier == 1) ? CLICK_PITCH_UP_3ST
+                                         : 1.0f;
+  const float hz = (bar ? CLICK_BAR_HZ : CLICK_BEAT_HZ) * pitchMul;
   constexpr float phaseScale = 4294967296.0f / AUDIO_SAMPLE_RATE_EXACT;
   clickStep32 = (uint32_t)(hz * phaseScale + 0.5f);
   clickStepHi32 = (uint32_t)(hz * 2.76f * phaseScale + 0.5f);

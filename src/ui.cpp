@@ -43,6 +43,7 @@ uint16_t cellBuf[CELL_BUF_MAX];
 // Shared header, transport, and modal keyboard state caches
 static uint64_t prevHeaderKey = 0;
 static uint64_t prevHeaderTagKey = 0;
+static uint64_t prevHeaderProgKey = 0;
 static int16_t prevHeaderMidX = -1;
 static int16_t prevHeaderSubX0 = 0;
 static int16_t prevHeaderSubX1 = 0;
@@ -131,6 +132,7 @@ FLASHMEM void invalidateAllPagesCache() {
 FLASHMEM static void invalidateUiCache() {
   prevHeaderKey = 0;
   prevHeaderTagKey = 0;
+  prevHeaderProgKey = 0;
   prevHeaderMidX = -1;
   prevHeaderSubX0 = 0;
   prevHeaderSubX1 = 0;
@@ -246,6 +248,121 @@ FLASHMEM static void drawPageMap(int x, int y, Page active) {
   s.blit(x, y);
 }
 
+// Bottom edge of Top Header Bar: Punch/Loop window & armed Pre-Roll progress + beat-pulsed turnaround cue
+FLASHMEM static void drawHeaderPunchLoopBar(bool full, Page pg) {
+  constexpr int progH = (SCREEN_H >= 320) ? 3 : 2;
+  const int hdrH = SY(24);
+  const int progY = hdrH - progH;
+
+  bool armedRec = false;
+  bool armedDub = false;
+  bool recActive = looper::recording.activeInWindow;
+  for (int i = 0; i < NUM_AUDIO_TRACKS; i++) {
+    if (tracks[i].recSrc == AudioRecSrc::Off) continue;
+    if (tracks[i].armMode == ArmMode::Record) armedRec = true;
+    else if (tracks[i].armMode == ArmMode::Overdub) armedDub = true;
+  }
+  for (int i = 0; i < NUM_MIDI_TRACKS; i++) {
+    if (midiTracks[i].armMode == ArmMode::Record) {
+      armedRec = true;
+      if (midiTracks[i].recWindowActive) recActive = true;
+    } else if (midiTracks[i].armMode == ArmMode::Overdub) {
+      armedDub = true;
+      if (midiTracks[i].recWindowActive) recActive = true;
+    }
+  }
+
+  const looper::PunchLoopCue cue = looper::evaluatePunchLoopCue(armedRec || armedDub);
+  if (!cue.active) {
+    const uint64_t idleKey = hashMix(hashInit(), 0ULL);
+    if (full) {
+      prevHeaderProgKey = idleKey;
+      return;
+    }
+    if (prevHeaderProgKey == idleKey) return;
+    prevHeaderProgKey = idleKey;
+    Surface s(SCREEN_W, progH);
+    if (progH > 1) {
+      s.fillRect(0, 0, SCREEN_W, progH - 1, PANEL);
+    }
+    s.fillRect(0, progH - 1, SCREEN_W, 1, DARK);
+    s.blit(0, progY);
+    return;
+  }
+
+  const int fillW = constrain(((int)cue.permille * SCREEN_W + 500) / 1000, PX, SCREEN_W);
+  bool beatPulse = false;
+  if (cue.tier == 2 && transport.speedQuarter != 0) {
+    const uint32_t safeSpb = max(1u, (uint32_t)transport.spb);
+    const uint32_t sib = min((uint32_t)transport.sampleInBeat, safeSpb - 1u);
+    beatPulse = (sib < (safeSpb * 2u) / 5u);
+  }
+
+  const uint16_t pageAccent = (pg == Page::Midi) ? COLOR_MIDI : ACCENT;
+  const uint16_t armCol = armedRec ? COLOR_REC : (armedDub ? COLOR_OVERDUB : pageAccent);
+  const uint16_t warnTrackGlow = blend565(COLOR_WARN, DARK, 110);
+  const uint16_t armTrackGlow = armedRec ? COLOR_REC_DIM : (armedDub ? COLOR_DUB_DIM : warnTrackGlow);
+
+  uint16_t barCol = pageAccent;
+  uint16_t tipCol = INK;
+  uint16_t trackCol = DARK;
+  uint16_t endCapCol = DIM;
+
+  if (cue.isPreRoll) {
+    if (cue.tier >= 2) {
+      barCol    = beatPulse ? INK : armCol;
+      tipCol    = INK;
+      trackCol  = beatPulse ? armTrackGlow : DARK;
+      endCapCol = beatPulse ? INK : armCol;
+    } else {
+      barCol    = COLOR_WARN;
+      tipCol    = armCol;
+      trackCol  = DARK;
+      endCapCol = armCol;
+    }
+  } else {
+    const uint16_t baseCol = recActive ? armCol : pageAccent;
+    if (cue.tier >= 2) {
+      const bool punchOutStop = !transport.loopEnabled && recActive;
+      barCol    = beatPulse ? INK : (punchOutStop ? armCol : COLOR_WARN);
+      tipCol    = INK;
+      trackCol  = beatPulse ? (punchOutStop ? armTrackGlow : warnTrackGlow) : DARK;
+      endCapCol = beatPulse ? INK : COLOR_WARN;
+    } else if (cue.tier == 1) {
+      barCol    = COLOR_WARN;
+      tipCol    = INK;
+      trackCol  = DARK;
+      endCapCol = COLOR_WARN;
+    } else {
+      barCol    = baseCol;
+      tipCol    = INK;
+      trackCol  = DARK;
+      endCapCol = DIM;
+    }
+  }
+
+  uint64_t pk = hashMix(hashInit(), 1ULL);
+  pk = hashMix(pk, (uint32_t)fillW);
+  pk = hashMix(pk, (uint64_t)barCol | ((uint64_t)tipCol << 16) |
+                   ((uint64_t)trackCol << 32) | ((uint64_t)endCapCol << 48));
+  if (!full && pk == prevHeaderProgKey) return;
+  prevHeaderProgKey = pk;
+
+  Surface s(SCREEN_W, progH);
+  if (fillW < SCREEN_W) {
+    s.fillRect(fillW, 0, SCREEN_W - fillW, progH, trackCol);
+    const int capX = max(fillW, SCREEN_W - PX);
+    if (capX < SCREEN_W) {
+      s.fillRect(capX, 0, SCREEN_W - capX, progH, endCapCol);
+    }
+  }
+  s.fillRect(0, 0, fillW, progH, barCol);
+  if (fillW > PX && tipCol != barCol) {
+    s.fillRect(fillW - PX, 0, PX, progH, tipCol);
+  }
+  s.blit(0, progY);
+}
+
 // Top Header Bar: Page title, Playhead MM:SS.mmm + Bar.Beat, Page map, Battery
 FLASHMEM static void drawHeaderBar(bool full) {
   auto &t = board.tft();
@@ -276,11 +393,14 @@ FLASHMEM static void drawHeaderBar(bool full) {
     drawBatteryIcon(true, LIGHT, PANEL);
     prevHeaderKey = 0;
     prevHeaderTagKey = 0;
+    prevHeaderProgKey = 0;
     prevHeaderMidX = -1;
     prevHeaderWasPlain = false;
   } else {
     drawBatteryIcon(false, LIGHT, PANEL);
   }
+
+  drawHeaderPunchLoopBar(full, pg);
 
   // Toast notification or live playhead counter in the middle of the header bar
   bool hasToast = toastMsg[0] && (int32_t)(toastUntilMs - millis()) > 0;
