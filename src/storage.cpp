@@ -3920,6 +3920,7 @@ FLASHMEM bool storageCommitPendingSamplerKeyRecord(const char *sampleName) {
   char finalPath[SAMPLER_PATH_MAX];
   snprintf(finalPath, sizeof(finalPath), "%s/%s.wav", smpRecDir, stem);
 
+  const bool keepRand = samplerIsKeyRandomize(smpRecInst, smpRecKey);
   samplerStopAllStreams();
   samplerClearKey(smpRecInst, smpRecKey);
   if (SD.sdfs.exists(finalPath)) {
@@ -3933,6 +3934,10 @@ FLASHMEM bool storageCommitPendingSamplerKeyRecord(const char *sampleName) {
 
   if (ok) {
     samplerAssignSample(smpRecInst, smpRecKey, finalPath);
+    if (keepRand) {
+      samplerSetKeyRandomize(smpRecInst, smpRecKey, true);
+    }
+    samplerRefreshDirRandomVariants(smpRecDir);
     if (!isPresetEditSessionActive()) {
       markSongDirty();
     }

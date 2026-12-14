@@ -792,10 +792,19 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
   const bool wasActive = v.active;
   const InstType prevVoiceType = wasActive ? (InstType)patches[v.instIdx].type : InstType::None;
   const bool wasActiveSf2 = wasActive && (prevVoiceType == InstType::SoundFont);
+  int16_t stolenSmpPrevL = 0;
+  int16_t stolenSmpPrevR = 0;
   // Release any active shared stream owned by a stolen Sampler voice before repurposing
   if (wasActive && prevVoiceType == InstType::Sampler && v.opPhase[0] < SHARED_NUM_STREAMS) {
     SamplerStream *oldSt = samplerStreamSlot(v.opPhase[0]);
     if (oldSt && oldSt->generation == v.opPhase[1]) {
+      if (v.opPhase[0] != samplerStreamIdx) {
+        stolenSmpPrevL = oldSt->prevOutL;
+        stolenSmpPrevR = oldSt->prevOutR;
+        oldSt->prevOutL = 0;
+        oldSt->prevOutR = 0;
+        oldSt->declickRem = 0;
+      }
       oldSt->active = false;
       oldSt->pendingVoice = false;
       oldSt->loopLockedInRing = false;
@@ -832,7 +841,7 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
     v.opPrev[1] = 0.0f;
     v.fltLp1 = 0.0f;
     v.fltLp2 = 0.0f;
-    samplerActivateStream(samplerStreamIdx, samplerStreamGen, chosen);
+    samplerActivateStream(samplerStreamIdx, samplerStreamGen, chosen, stolenSmpPrevL, stolenSmpPrevR);
   } else if (iType == InstType::SoundFont) {
     v.ampEnv = 0.0f;
     v.fltEnv = 0.0f;
@@ -2074,6 +2083,7 @@ FLASHMEM bool fmSynthSaveSong(FsFile &f) {
   }
   if (f.write(&fxExt, sizeof(fxExt)) != (int)sizeof(fxExt)) return false;
   if (!samplerSave6PadSongData(f)) return false;
+  if (!samplerSaveRandomSongData(f)) return false;
   f.truncate();
   f.sync();
   return true;
@@ -2112,6 +2122,7 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
       f.seekSet(posBeforeFx);
     }
     samplerLoad6PadSongData(f);
+    samplerLoadRandomSongData(f);
     return true;
   }
   if (df.version == 2) {
@@ -2191,6 +2202,9 @@ FLASHMEM static bool saveInstrumentFileToPath(int instIdx, const char *fullPath,
   }
   if (ok) {
     ok = samplerSave6PadSingleInstData(f, instIdx);
+  }
+  if (ok) {
+    ok = samplerSaveRandomSingleInstData(f, instIdx);
   }
   f.truncate();
   f.sync();
@@ -2384,6 +2398,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   }
   if ((InstType)patches[instIdx].type == InstType::Sampler) {
     samplerLoad6PadSingleInstData(f, instIdx);
+    samplerLoadRandomSingleInstData(f, instIdx);
   }
   f.close();
   return true;

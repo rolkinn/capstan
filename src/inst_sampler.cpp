@@ -59,7 +59,40 @@ static uint8_t samplerKeyDirIdx[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS];
 static char samplerKeyFile[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS][SAMPLER_FILE_MAX];
 static uint64_t samplerPopulatedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerFailedMask[NUM_INSTRUMENTS] = {};
+static uint64_t samplerRandomMask[NUM_INSTRUMENTS] = {};
+static uint64_t samplerMultiRandMask[NUM_INSTRUMENTS] = {};
 static int8_t samplerPadKey[NUM_INSTRUMENTS][SAMPLER_NUM_6PAD_BTNS];
+
+// Pre-indexed per-key "<stem>*.wav" randomize pool (zero trigger-time directory scans or header parses)
+static constexpr int SAMPLER_MAX_RAND_GROUPS   = 24;
+static constexpr int SAMPLER_MAX_RAND_VARIANTS = 48;
+static constexpr int SAMPLER_MAX_KEY_VARIANTS  = 16;
+
+struct SamplerRandGroup {
+  uint16_t slotKey;    // instIdx * SAMPLER_NUM_KEYS + keyIdx (0..383), or 0xFFFFu if unused
+  uint8_t  startIdx;   // 0..SAMPLER_MAX_RAND_VARIANTS-1
+  uint8_t  count;      // 1..SAMPLER_MAX_KEY_VARIANTS
+  uint8_t  lastPicked; // 0..count-1 (0xFFu = none yet)
+  uint8_t  reserved;
+};
+
+struct SamplerRandMeta {
+  uint32_t baseStepFp;
+  uint16_t dirIndex;
+  uint8_t  fmtPacked;     // bits 0..1: ch-1, bits 2..4: bitsPerSample>>3, bit 5: audioFmt==3
+  uint8_t  bytesPerFrame;
+};
+
+struct SamplerRandSpan {
+  uint32_t dataOffset;
+  uint32_t totalFrames;
+};
+
+static SamplerRandGroup randGroups[SAMPLER_MAX_RAND_GROUPS];
+static SamplerRandMeta randMeta[SAMPLER_MAX_RAND_VARIANTS];
+DMAMEM static SamplerRandSpan randSpan[SAMPLER_MAX_RAND_VARIANTS];
+static uint8_t randVariantUsed = 0;
+static uint32_t randPrngState = 0x9E3779B9u;
 
 PROGMEM static const char CLIP_SAMPLER_PATH[] = "/Capstan/_CLIPSMP.TMP";
 static int8_t clipboardSamplerSrcSlot = -1; // -1 = none, 0..7 = live slot, -2 = spilled to CLIP_SAMPLER_PATH
@@ -80,7 +113,7 @@ static volatile int8_t wavPreviewStreamIdx = -1;
 static volatile int16_t wavPreviewDeclickL = 0;
 static volatile int16_t wavPreviewDeclickR = 0;
 static volatile uint8_t wavPreviewDeclickRem = 0;
-static char wavPreviewPath[168] = "";
+static char wavPreviewPath[SAMPLER_PATH_MAX] = "";
 
 SamplerStream *samplerStreamSlot(uint32_t streamIdx) {
   return (streamIdx < (uint32_t)NUM_SAMPLER_STREAMS) ? &samplerStreams[streamIdx] : nullptr;
@@ -194,6 +227,29 @@ FLASHMEM static uint8_t allocOrFindSamplerDir(const char *dirPath) {
   return SAMPLER_DIR_POOL_FULL;
 }
 
+FLASHMEM static void resolveKeyDirPath(int instIdx, int keyIdx, char *outDir, size_t outSz) {
+  if (!outDir || outSz == 0) return;
+  outDir[0] = '\0';
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
+  const char *fName = samplerKeyFile[instIdx][keyIdx];
+  if (fName[0] == '/') {
+    const char *slash = strrchr(fName, '/');
+    if (!slash || slash == fName) {
+      snprintf(outDir, outSz, "/");
+    } else {
+      size_t dLen = min((size_t)(slash - fName), outSz - 1u);
+      memcpy(outDir, fName, dLen);
+      outDir[dLen] = '\0';
+    }
+    return;
+  }
+  uint8_t dIdx = samplerKeyDirIdx[instIdx][keyIdx];
+  const char *dir = (dIdx < NUM_SAMPLER_DIRS && samplerDirs[dIdx][0] != '\0')
+                        ? samplerDirs[dIdx]
+                        : SAMPLES_DIR;
+  snprintf(outDir, outSz, "%s", dir);
+}
+
 FLASHMEM static void resolveKeyFullPath(int instIdx, int keyIdx, char *outFull, size_t outSz) {
   if (!outFull || outSz == 0) return;
   if (!samplerHasSample(instIdx, keyIdx)) {
@@ -287,6 +343,7 @@ FLASHMEM static void invalidateCachedStreamsForKey(int instIdx, int keyIdx) {
       }
       st.cachedInstIdx = -1;
       st.cachedKeyIdx = -1;
+      st.cachedVarIdx = 0xFFu;
       if (instIdx < 0) {
         st.cachedSf2Tag = 0;
         st.streamKind = 0;
@@ -318,6 +375,7 @@ FLASHMEM void samplerInvalidateSf2Tag(uint16_t sf2FileTag) {
     st.cachedSf2Tag = 0;
     st.cachedInstIdx = -1;
     st.cachedKeyIdx = -1;
+    st.cachedVarIdx = 0xFFu;
     st.streamKind = 0;
     st.totalFrames = 0;
   }
@@ -334,13 +392,24 @@ static inline uint32_t rdLe32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
-  if (!st.file.isOpen()) return false;
-  uint64_t fSize = st.file.fileSize();
+struct ParsedWavHeader {
+  uint32_t dataOffset;
+  uint32_t totalFrames;
+  uint32_t sampleRate;
+  uint32_t baseStepFp;
+  uint8_t  channels;
+  uint8_t  bitsPerSample;
+  uint8_t  audioFormat;
+  uint8_t  bytesPerFrame;
+};
+
+FLASHMEM static bool parseWavFileHeader(FsFile &f, ParsedWavHeader &out) {
+  if (!f.isOpen()) return false;
+  uint64_t fSize = f.fileSize();
   if (fSize < 44) return false;
 
   alignas(4) uint8_t hdr[44];
-  if (!st.file.seekSet(0) || st.file.read(hdr, 12) != 12) return false;
+  if (!f.seekSet(0) || f.read(hdr, 12) != 12) return false;
   if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return false;
 
   bool gotFmt = false;
@@ -352,15 +421,15 @@ FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
 
   uint64_t pos = 12;
   while (pos + 8 <= fSize) {
-    if (!st.file.seekSet(pos)) return false;
+    if (!f.seekSet(pos)) return false;
     alignas(4) uint8_t chdr[8];
-    if (st.file.read(chdr, 8) != 8) return false;
+    if (f.read(chdr, 8) != 8) return false;
     uint32_t cSize = rdLe32(chdr + 4);
     uint64_t dataPos = pos + 8;
 
     if (memcmp(chdr, "fmt ", 4) == 0 && cSize >= 16) {
       size_t toRead = (size_t)min((uint32_t)sizeof(hdr), cSize);
-      if (st.file.read(hdr, toRead) != (int)toRead) return false;
+      if (f.read(hdr, toRead) != (int)toRead) return false;
       audioFmt   = rdLe16(hdr + 0);
       numCh      = rdLe16(hdr + 2);
       sRate      = rdLe32(hdr + 4);
@@ -387,15 +456,15 @@ FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
       uint32_t frames = (bpf > 0) ? (uint32_t)(availBytes / bpf) : 0;
       if (frames == 0) return false;
 
-      st.dataOffset = (uint32_t)dataPos;
-      st.totalFrames = frames;
-      st.sampleRate = sRate;
-      st.baseStepFp = (uint32_t)(((uint64_t)sRate * 65536ULL + (SAMPLE_RATE_HZ / 2)) / SAMPLE_RATE_HZ);
-      if (st.baseStepFp == 0) st.baseStepFp = 1;
-      st.channels = (uint8_t)numCh;
-      st.bitsPerSample = (uint8_t)bits;
-      st.audioFormat = (uint8_t)audioFmt;
-      st.bytesPerFrame = bpf;
+      out.dataOffset = (uint32_t)dataPos;
+      out.totalFrames = frames;
+      out.sampleRate = sRate;
+      out.baseStepFp = (uint32_t)(((uint64_t)sRate * 65536ULL + (SAMPLE_RATE_HZ / 2)) / SAMPLE_RATE_HZ);
+      if (out.baseStepFp == 0) out.baseStepFp = 1;
+      out.channels = (uint8_t)numCh;
+      out.bitsPerSample = (uint8_t)bits;
+      out.audioFormat = (uint8_t)audioFmt;
+      out.bytesPerFrame = bpf;
       return true;
     }
 
@@ -403,7 +472,7 @@ FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
     if ((cSize & 1u) && (dataPos + cSize + 8 <= fSize)) {
       // Handle non-compliant WAV writers that omit the 1-byte RIFF pad on odd-sized chunks
       alignas(4) uint8_t peek[4];
-      if (st.file.seekSet(dataPos + cSize) && st.file.read(peek, 4) == 4) {
+      if (f.seekSet(dataPos + cSize) && f.read(peek, 4) == 4) {
         if (memcmp(peek, "data", 4) == 0 || memcmp(peek, "fmt ", 4) == 0) {
           nextPos = dataPos + cSize;
         }
@@ -413,6 +482,345 @@ FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
     pos = nextPos;
   }
   return false;
+}
+
+FLASHMEM static bool parseStreamWavHeader(SamplerStream &st) {
+  ParsedWavHeader info{};
+  if (!parseWavFileHeader(st.file, info)) return false;
+  st.dataOffset    = info.dataOffset;
+  st.totalFrames   = info.totalFrames;
+  st.sampleRate    = info.sampleRate;
+  st.baseStepFp    = info.baseStepFp;
+  st.channels      = info.channels;
+  st.bitsPerSample = info.bitsPerSample;
+  st.audioFormat   = info.audioFormat;
+  st.bytesPerFrame = info.bytesPerFrame;
+  return true;
+}
+
+FLASHMEM static bool hasWavExtension(const char *name) {
+  if (!name) return false;
+  size_t len = strlen(name);
+  if (len < 5) return false;
+  return strcasecmp(name + len - 4, ".wav") == 0;
+}
+
+FLASHMEM static bool matchesStrictRandomWavStem(const char *assignedFile, const char *candFile) {
+  if (!assignedFile || !candFile) return false;
+  const char *slash = strrchr(assignedFile, '/');
+  const char *base = slash ? (slash + 1) : assignedFile;
+  if (!hasWavExtension(base) || !hasWavExtension(candFile)) return false;
+  size_t stemLen = strlen(base) - 4u;
+  if (stemLen == 0) return false;
+  return strncasecmp(candFile, base, stemLen) == 0;
+}
+
+FLASHMEM static void resetAllRandGroups() {
+  memset(samplerRandomMask, 0, sizeof(samplerRandomMask));
+  memset(samplerMultiRandMask, 0, sizeof(samplerMultiRandMask));
+  memset(randMeta, 0, sizeof(randMeta));
+  memset(randSpan, 0, sizeof(randSpan));
+  for (int g = 0; g < SAMPLER_MAX_RAND_GROUPS; g++) {
+    randGroups[g].slotKey = 0xFFFFu;
+    randGroups[g].startIdx = 0;
+    randGroups[g].count = 0;
+    randGroups[g].lastPicked = 0xFFu;
+    randGroups[g].reserved = 0;
+  }
+  randVariantUsed = 0;
+}
+
+FLASHMEM static SamplerRandGroup *findKeyRandGroup(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return nullptr;
+  const uint16_t want = (uint16_t)(instIdx * SAMPLER_NUM_KEYS + keyIdx);
+  for (int g = 0; g < SAMPLER_MAX_RAND_GROUPS; g++) {
+    if (randGroups[g].slotKey == want && randGroups[g].count > 0) {
+      return &randGroups[g];
+    }
+  }
+  return nullptr;
+}
+
+FLASHMEM static void freeKeyRandGroup(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
+  samplerMultiRandMask[instIdx] &= ~(1ULL << keyIdx);
+  const uint16_t want = (uint16_t)(instIdx * SAMPLER_NUM_KEYS + keyIdx);
+  for (int g = 0; g < SAMPLER_MAX_RAND_GROUPS; g++) {
+    if (randGroups[g].slotKey != want) continue;
+    const uint8_t start = randGroups[g].startIdx;
+    const uint8_t cnt   = randGroups[g].count;
+    randGroups[g].slotKey = 0xFFFFu;
+    randGroups[g].startIdx = 0;
+    randGroups[g].count = 0;
+    randGroups[g].lastPicked = 0xFFu;
+    if (cnt > 0 && start + cnt <= randVariantUsed) {
+      const uint8_t tailCnt = (uint8_t)(randVariantUsed - (start + cnt));
+      if (tailCnt > 0) {
+        memmove(&randMeta[start], &randMeta[start + cnt], (size_t)tailCnt * sizeof(SamplerRandMeta));
+        memmove(&randSpan[start], &randSpan[start + cnt], (size_t)tailCnt * sizeof(SamplerRandSpan));
+      }
+      randVariantUsed = (uint8_t)(randVariantUsed - cnt);
+      for (int j = 0; j < SAMPLER_MAX_RAND_GROUPS; j++) {
+        if (randGroups[j].slotKey != 0xFFFFu && randGroups[j].startIdx > start) {
+          randGroups[j].startIdx = (uint8_t)(randGroups[j].startIdx - cnt);
+        }
+      }
+      for (int s = 0; s < NUM_SAMPLER_STREAMS; s++) {
+        SamplerStream &st = samplerStreams[s];
+        if (st.cachedVarIdx == 0xFFu) continue;
+        if (st.cachedVarIdx >= start && st.cachedVarIdx < start + cnt) {
+          st.cachedVarIdx = 0xFFu;
+        } else if (st.cachedVarIdx >= start + cnt) {
+          st.cachedVarIdx = (uint8_t)(st.cachedVarIdx - cnt);
+        }
+      }
+    }
+    break;
+  }
+}
+
+FLASHMEM static void freeSlotRandGroups(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+    freeKeyRandGroup(instIdx, k);
+  }
+  samplerMultiRandMask[instIdx] = 0;
+}
+
+FLASHMEM static void buildKeyRandGroup(int instIdx, int keyIdx) {
+  freeKeyRandGroup(instIdx, keyIdx);
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
+  if ((samplerRandomMask[instIdx] & (1ULL << keyIdx)) == 0) return;
+  if (!samplerHasSample(instIdx, keyIdx)) return;
+
+  const char *rawFile = samplerKeyFile[instIdx][keyIdx];
+  const char *slash = strrchr(rawFile, '/');
+  const char *baseFile = slash ? (slash + 1) : rawFile;
+  if (!hasWavExtension(baseFile)) return;
+  const size_t stemLen = strlen(baseFile) - 4u;
+  if (stemLen == 0) return;
+
+  int grpIdx = -1;
+  for (int g = 0; g < SAMPLER_MAX_RAND_GROUPS; g++) {
+    if (randGroups[g].slotKey == 0xFFFFu) {
+      grpIdx = g;
+      break;
+    }
+  }
+  if (grpIdx < 0 || randVariantUsed >= SAMPLER_MAX_RAND_VARIANTS) return;
+
+  char dirPath[SAMPLER_DIR_MAX];
+  resolveKeyDirPath(instIdx, keyIdx, dirPath, sizeof(dirPath));
+  if (dirPath[0] == '\0') return;
+
+  FsFile dir = SD.sdfs.open(dirPath, O_RDONLY);
+  if (!dir.isOpen() || !dir.isDir()) {
+    if (dir.isOpen()) dir.close();
+    return;
+  }
+
+  const uint8_t startIdx = randVariantUsed;
+  const uint8_t maxAdd = min((uint8_t)SAMPLER_MAX_KEY_VARIANTS,
+                             (uint8_t)(SAMPLER_MAX_RAND_VARIANTS - startIdx));
+  uint8_t added = 0;
+
+  FsFile ent;
+  while (added < maxAdd && ent.openNext(&dir, O_RDONLY)) {
+    const bool isSub = ent.isDir();
+    const bool isHid = ent.isHidden();
+    const uint32_t dIdx = ent.dirIndex();
+    char nameBuf[64] = {};
+    if (!isSub && !isHid && dIdx <= 0xFFFEu) {
+      ent.getName(nameBuf, sizeof(nameBuf));
+      if (nameBuf[0] != '\0' && nameBuf[0] != '.' &&
+          hasWavExtension(nameBuf) &&
+          strncasecmp(nameBuf, baseFile, stemLen) == 0) {
+        ParsedWavHeader wh{};
+        if (parseWavFileHeader(ent, wh)) {
+          uint8_t slot = (uint8_t)(startIdx + added);
+          uint8_t fmtP = (uint8_t)((wh.channels - 1u) & 0x03u) |
+                         (uint8_t)(((wh.bitsPerSample >> 3) & 0x07u) << 2) |
+                         ((wh.audioFormat == 3u) ? 0x20u : 0u);
+          randMeta[slot].baseStepFp    = wh.baseStepFp;
+          randMeta[slot].dirIndex      = (uint16_t)dIdx;
+          randMeta[slot].fmtPacked     = fmtP;
+          randMeta[slot].bytesPerFrame = wh.bytesPerFrame;
+          randSpan[slot].dataOffset    = wh.dataOffset;
+          randSpan[slot].totalFrames   = wh.totalFrames;
+          added++;
+        }
+      }
+    }
+    ent.close();
+    keepStreaming();
+  }
+  dir.close();
+
+  if (added > 0) {
+    randGroups[grpIdx].slotKey    = (uint16_t)(instIdx * SAMPLER_NUM_KEYS + keyIdx);
+    randGroups[grpIdx].startIdx   = startIdx;
+    randGroups[grpIdx].count      = added;
+    randGroups[grpIdx].lastPicked = 0xFFu;
+    randGroups[grpIdx].reserved   = 0;
+    randVariantUsed = (uint8_t)(startIdx + added);
+    if (added >= 2u) {
+      samplerMultiRandMask[instIdx] |= (1ULL << keyIdx);
+    }
+  }
+}
+
+FLASHMEM static void rebuildSlotRandGroups(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  freeSlotRandGroups(instIdx);
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return;
+  uint64_t m = samplerRandomMask[instIdx] & samplerPopulatedMask[instIdx];
+  if (!m) return;
+  for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+    if (m & (1ULL << k)) {
+      buildKeyRandGroup(instIdx, k);
+    }
+  }
+}
+
+FLASHMEM static uint8_t pickNextGroupVariantIdx(SamplerRandGroup &grp) {
+  uint32_t x = randPrngState ^ micros();
+  if (x == 0) x = 0x9E3779B9u;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  randPrngState = x;
+
+  if (grp.count <= 1u) {
+    grp.lastPicked = 0;
+    return grp.startIdx;
+  }
+  uint8_t pick = 0;
+  if (grp.lastPicked < grp.count) {
+    uint8_t step = (uint8_t)(x % (uint32_t)(grp.count - 1u));
+    pick = (uint8_t)((grp.lastPicked + 1u + step) % grp.count);
+  } else {
+    pick = (uint8_t)(x % (uint32_t)grp.count);
+  }
+  grp.lastPicked = pick;
+  return (uint8_t)(grp.startIdx + pick);
+}
+
+FLASHMEM static bool openSamplerKeyStreamFile(SamplerStream &st, int instIdx, int keyIdx) {
+  if (st.file.isOpen()) {
+    st.file.close();
+  }
+  st.cachedInstIdx = -1;
+  st.cachedKeyIdx = -1;
+  st.cachedSf2Tag = 0;
+  st.cachedVarIdx = 0xFFu;
+  st.streamKind = (uint8_t)SharedStreamKind::WavSampler;
+  st.totalFrames = 0;
+
+  SamplerRandGroup *grp = findKeyRandGroup(instIdx, keyIdx);
+  if (grp != nullptr && grp->count >= 2u) {
+    const uint8_t varIdx = pickNextGroupVariantIdx(*grp);
+    if (varIdx < randVariantUsed) {
+      char dirPath[SAMPLER_DIR_MAX];
+      resolveKeyDirPath(instIdx, keyIdx, dirPath, sizeof(dirPath));
+      if (dirPath[0] != '\0') {
+        FsFile dir = SD.sdfs.open(dirPath, O_RDONLY);
+        if (dir.isOpen() && dir.isDir()) {
+          bool opened = st.file.open(&dir, (uint32_t)randMeta[varIdx].dirIndex, O_RDONLY);
+          dir.close();
+          if (opened) {
+            const SamplerRandMeta &rm = randMeta[varIdx];
+            const SamplerRandSpan &rs = randSpan[varIdx];
+            st.dataOffset    = rs.dataOffset;
+            st.totalFrames   = rs.totalFrames;
+            st.baseStepFp    = rm.baseStepFp;
+            st.sampleRate    = (uint32_t)(((uint64_t)rm.baseStepFp * SAMPLE_RATE_HZ + 32768ULL) >> 16);
+            st.channels      = (uint8_t)((rm.fmtPacked & 0x03u) + 1u);
+            st.bitsPerSample = (uint8_t)(((rm.fmtPacked >> 2) & 0x07u) << 3);
+            st.audioFormat   = ((rm.fmtPacked & 0x20u) != 0) ? 3u : 1u;
+            st.bytesPerFrame = rm.bytesPerFrame;
+            st.cachedVarIdx  = varIdx;
+            st.cachedInstIdx = (int8_t)instIdx;
+            st.cachedKeyIdx  = (int8_t)keyIdx;
+            return true;
+          }
+        } else if (dir.isOpen()) {
+          dir.close();
+        }
+      }
+    }
+  }
+
+  char fullPath[SAMPLER_PATH_MAX];
+  resolveKeyFullPath(instIdx, keyIdx, fullPath, sizeof(fullPath));
+  st.file = SD.sdfs.open(fullPath, O_RDONLY);
+  if (!st.file.isOpen() || !parseStreamWavHeader(st)) {
+    if (st.file.isOpen()) st.file.close();
+    return false;
+  }
+  st.cachedInstIdx = (int8_t)instIdx;
+  st.cachedKeyIdx = (int8_t)keyIdx;
+  return true;
+}
+
+FLASHMEM bool samplerIsKeyRandomize(int instIdx, int keyIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return false;
+  return (samplerRandomMask[instIdx] & (1ULL << keyIdx)) != 0;
+}
+
+FLASHMEM uint64_t samplerRandomizeMask(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return 0;
+  return samplerRandomMask[instIdx];
+}
+
+FLASHMEM int samplerKeyRandomVariantCount(int instIdx, int keyIdx) {
+  const SamplerRandGroup *grp = findKeyRandGroup(instIdx, keyIdx);
+  if (grp != nullptr) return (int)grp->count;
+  return (samplerIsKeyRandomize(instIdx, keyIdx) && samplerHasSample(instIdx, keyIdx)) ? 1 : 0;
+}
+
+FLASHMEM static void spillClipboardIfSlot(int instIdx);
+
+FLASHMEM void samplerSetKeyRandomize(int instIdx, int keyIdx, bool enabled) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
+  const uint64_t bit = (1ULL << keyIdx);
+  const bool wasOn = (samplerRandomMask[instIdx] & bit) != 0;
+  if (wasOn == enabled) return;
+  spillClipboardIfSlot(instIdx);
+  if (enabled) {
+    samplerRandomMask[instIdx] |= bit;
+  } else {
+    samplerRandomMask[instIdx] &= ~bit;
+  }
+  invalidateCachedStreamsForKey(instIdx, keyIdx);
+  if (enabled && samplerHasSample(instIdx, keyIdx)) {
+    buildKeyRandGroup(instIdx, keyIdx);
+  } else {
+    freeKeyRandGroup(instIdx, keyIdx);
+  }
+}
+
+FLASHMEM void samplerToggleKeyRandomize(int instIdx, int keyIdx) {
+  samplerSetKeyRandomize(instIdx, keyIdx, !samplerIsKeyRandomize(instIdx, keyIdx));
+}
+
+FLASHMEM void samplerRefreshDirRandomVariants(const char *dirPath) {
+  if (!dirPath || !dirPath[0]) return;
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if ((InstType)fmSynthPatch(i).type != InstType::Sampler) continue;
+    uint64_t m = samplerRandomMask[i] & samplerPopulatedMask[i];
+    if (!m) continue;
+    for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+      if ((m & (1ULL << k)) == 0) continue;
+      char kDir[SAMPLER_DIR_MAX];
+      resolveKeyDirPath(i, k, kDir, sizeof(kDir));
+      if (strcasecmp(kDir, dirPath) == 0) {
+        invalidateCachedStreamsForKey(i, k);
+        buildKeyRandGroup(i, k);
+      }
+    }
+  }
 }
 
 static inline int16_t decodeSampleChannel(const uint8_t *p, uint8_t bits, uint8_t audioFmt) {
@@ -819,28 +1227,14 @@ FLASHMEM __attribute__((noinline)) static bool prepareSamplerStreamSlow(int inst
   st.prevOutR = 0;
   interrupts();
 
-  if (!st.file.isOpen() || st.streamKind != (uint8_t)SharedStreamKind::WavSampler ||
+  const bool needFreshRand = (samplerMultiRandMask[instIdx] & (1ULL << keyIdx)) != 0;
+  if (needFreshRand || !st.file.isOpen() || st.streamKind != (uint8_t)SharedStreamKind::WavSampler ||
       st.cachedInstIdx != instIdx || st.cachedKeyIdx != keyIdx || st.totalFrames == 0) {
-    if (st.file.isOpen()) {
-      st.file.close();
-    }
-    st.cachedInstIdx = -1;
-    st.cachedKeyIdx = -1;
-    st.cachedSf2Tag = 0;
-    st.streamKind = (uint8_t)SharedStreamKind::WavSampler;
-    st.totalFrames = 0;
-
-    char fullPath[SAMPLER_PATH_MAX];
-    resolveKeyFullPath(instIdx, keyIdx, fullPath, sizeof(fullPath));
-    st.file = SD.sdfs.open(fullPath, O_RDONLY);
-    if (!st.file.isOpen() || !parseStreamWavHeader(st)) {
-      if (st.file.isOpen()) st.file.close();
+    if (!openSamplerKeyStreamFile(st, instIdx, keyIdx)) {
       samplerFailedMask[instIdx] |= (1ULL << keyIdx);
       fillingStreamIdx = -1;
       return false;
     }
-    st.cachedInstIdx = (int8_t)instIdx;
-    st.cachedKeyIdx = (int8_t)keyIdx;
   }
 
   noInterrupts();
@@ -886,17 +1280,29 @@ FLASHMEM void samplerPrewarmSf2File(const char *sf2Path, uint16_t sf2FileTag) {
     SamplerStream &st = samplerStreams[s];
     if (st.active || st.pendingVoice) continue;
     if (st.file.isOpen() && st.cachedSf2Tag == sf2FileTag) continue;
-    // Keep any already-cached WAV Sampler key intact if that Sampler slot is still populated
+    // Keep primary cached WAV Sampler keys intact if that Sampler slot is still populated,
+    // while allowing duplicate standby randomize slots to yield when SF2 needs a stream handle.
     if (st.file.isOpen() && st.streamKind == (uint8_t)SharedStreamKind::WavSampler &&
         st.cachedInstIdx >= 0 && st.cachedInstIdx < NUM_INSTRUMENTS &&
         (InstType)fmSynthPatch(st.cachedInstIdx).type == InstType::Sampler) {
-      continue;
+      bool isDuplicateStandby = false;
+      for (int j = 0; j < s; j++) {
+        if (samplerStreams[j].file.isOpen() &&
+            samplerStreams[j].streamKind == (uint8_t)SharedStreamKind::WavSampler &&
+            samplerStreams[j].cachedInstIdx == st.cachedInstIdx &&
+            samplerStreams[j].cachedKeyIdx == st.cachedKeyIdx) {
+          isDuplicateStandby = true;
+          break;
+        }
+      }
+      if (!isDuplicateStandby) continue;
     }
     if (st.file.isOpen()) {
       st.file.close();
     }
     st.cachedInstIdx = -1;
     st.cachedKeyIdx = -1;
+    st.cachedVarIdx = 0xFFu;
     st.cachedSf2Tag = 0;
     st.prewarmed = false;
     st.file = SD.sdfs.open(sf2Path, O_RDONLY);
@@ -965,6 +1371,7 @@ FLASHMEM bool samplerOpenSf2Stream(const SharedSf2StreamReq &req, uint32_t &outS
     }
     st.cachedInstIdx = -1;
     st.cachedKeyIdx = -1;
+    st.cachedVarIdx = 0xFFu;
     st.cachedSf2Tag = 0;
     st.file = SD.sdfs.open(req.sf2Path, O_RDONLY);
     if (!st.file.isOpen()) {
@@ -979,6 +1386,7 @@ FLASHMEM bool samplerOpenSf2Stream(const SharedSf2StreamReq &req, uint32_t &outS
   gen = nextSharedStreamGen();
   st.cachedInstIdx = -1;
   st.cachedKeyIdx = -1;
+  st.cachedVarIdx = 0xFFu;
   st.streamKind = (uint8_t)req.kind;
   st.sf2LoopMode = req.sf2LoopMode;
   st.dataOffset = req.dataOffsetL;
@@ -1034,13 +1442,15 @@ bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, ui
   }
 
   // Fast Path (Zero SD I/O — safe from ISR or loop()):
-  // If this (instIdx, keyIdx) is already cached and its initial frames [0..head) are intact in st.ring,
-  // claim or rewind the stream in-place in < 1 us without touching SdFat or chunk.
+  // Prefer an unplayed pre-warmed stream first (essential for multi-variant RANDOMIZE ping-pong standby slots);
+  // for single-file keys, also allow rewinding an active/played stream whose initial frames [0..head) are intact.
+  const bool isMultiRand = (samplerMultiRandMask[instIdx] & (1ULL << keyIdx)) != 0;
   uint32_t irq = saveIrq();
+  int chosenFast = -1;
 #pragma GCC unroll 1
   for (int s = 0; s < NUM_SAMPLER_STREAMS; s++) {
     if (s == (int)fillingStreamIdx) continue;
-    SamplerStream &st = samplerStreams[s];
+    const SamplerStream &st = samplerStreams[s];
     if (st.streamKind == (uint8_t)SharedStreamKind::WavSampler &&
         st.cachedInstIdx == instIdx &&
         st.cachedKeyIdx == keyIdx &&
@@ -1048,31 +1458,41 @@ bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, ui
         st.head > 0 &&
         st.head <= SAMPLER_RING_FRAMES &&
         st.fileFrame == st.head) {
-      uint32_t gen = nextSharedStreamGen();
-      const bool wasActive = st.active;
-      const int16_t prevL = st.prevOutL;
-      const int16_t prevR = st.prevOutR;
-      st.active = false;
-      st.pendingVoice = true;
-      st.prewarmed = false;
-      st.instIdx = (uint8_t)instIdx;
-      st.keyIdx = (uint8_t)keyIdx;
-      st.generation = gen;
-      st.tail = 0;
-      st.fracFp = 0;
-      st.lastL = 0;
-      st.lastR = 0;
-      st.prevOutL = 0;
-      st.prevOutR = 0;
-      st.declickL = wasActive ? prevL : 0;
-      st.declickR = wasActive ? prevR : 0;
-      st.declickRem = (wasActive && (prevL != 0 || prevR != 0)) ? 32 : 0;
-      st.eofReached = (st.fileFrame >= st.totalFrames);
-      restoreIrq(irq);
-      outStreamIdx = (uint32_t)s;
-      outStreamGen = gen;
-      return true;
+      if (!st.active && !st.pendingVoice && st.prewarmed) {
+        chosenFast = s;
+        break;
+      }
+      if (!isMultiRand && chosenFast < 0) {
+        chosenFast = s;
+      }
     }
+  }
+  if (chosenFast >= 0) {
+    SamplerStream &st = samplerStreams[chosenFast];
+    uint32_t gen = nextSharedStreamGen();
+    const bool wasActive = st.active;
+    const int16_t prevL = st.prevOutL;
+    const int16_t prevR = st.prevOutR;
+    st.active = false;
+    st.pendingVoice = true;
+    st.prewarmed = false;
+    st.instIdx = (uint8_t)instIdx;
+    st.keyIdx = (uint8_t)keyIdx;
+    st.generation = gen;
+    st.tail = 0;
+    st.fracFp = 0;
+    st.lastL = 0;
+    st.lastR = 0;
+    st.prevOutL = 0;
+    st.prevOutR = 0;
+    st.declickL = wasActive ? prevL : 0;
+    st.declickR = wasActive ? prevR : 0;
+    st.declickRem = (wasActive && (prevL != 0 || prevR != 0)) ? 32 : 0;
+    st.eofReached = (st.fileFrame >= st.totalFrames);
+    restoreIrq(irq);
+    outStreamIdx = (uint32_t)chosenFast;
+    outStreamGen = gen;
+    return true;
   }
   restoreIrq(irq);
 
@@ -1082,10 +1502,16 @@ bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, ui
   return prepareSamplerStreamSlow(instIdx, keyIdx, outStreamIdx, outStreamGen);
 }
 
-void samplerActivateStream(uint32_t streamIdx, uint32_t streamGen, int voiceIdx) {
+void samplerActivateStream(uint32_t streamIdx, uint32_t streamGen, int voiceIdx,
+                           int16_t prevDeclickL, int16_t prevDeclickR) {
   if (streamIdx >= (uint32_t)NUM_SAMPLER_STREAMS) return;
   SamplerStream &st = samplerStreams[streamIdx];
   if (st.generation == streamGen) {
+    if (st.declickRem == 0 && (prevDeclickL != 0 || prevDeclickR != 0)) {
+      st.declickL = prevDeclickL;
+      st.declickR = prevDeclickR;
+      st.declickRem = 32;
+    }
     st.voiceIdx = (uint8_t)voiceIdx;
     st.active = true;
     st.pendingVoice = false;
@@ -1175,94 +1601,73 @@ FLASHMEM void samplerServiceActiveStreams(bool topUp) {
   }
 }
 
+FLASHMEM static bool prewarmOpenKeyIntoSlot(int slotIdx, int inst, int k) {
+  SamplerStream &st = samplerStreams[slotIdx];
+  fillingStreamIdx = (int8_t)slotIdx;
+  if (!openSamplerKeyStreamFile(st, inst, k)) {
+    samplerFailedMask[inst] |= (1ULL << k);
+    fillingStreamIdx = -1;
+    return false;
+  }
+  st.loopLockedInRing = false;
+  st.instIdx = (uint8_t)inst;
+  st.keyIdx = (uint8_t)k;
+  st.head = 0;
+  st.tail = 0;
+  st.fileFrame = 0;
+  st.fracFp = 0;
+  st.lastL = 0;
+  st.lastR = 0;
+  st.eofReached = false;
+  fillSamplerStream(st, 4, true);
+  noInterrupts();
+  if (!st.active && !st.pendingVoice && st.head > 0) {
+    st.prewarmed = true;
+  }
+  interrupts();
+  fillingStreamIdx = -1;
+  return true;
+}
+
 FLASHMEM void samplerServiceStreams() {
   if (fillingStreamIdx >= 0) return;
   samplerServiceActiveStreams();
 
-  // Pre-warm at most 1 idle stream slot per pass so up to 8 Sampler keys trigger in ISR with 0 SD I/O
+  // Pass 0: Re-warm at most 1 already-cached idle WAV stream slot (rolling a fresh non-repeating
+  // variant when RANDOMIZE is active with >= 2 matched files).
   for (int s = 0; s < NUM_SAMPLER_STREAMS; s++) {
     SamplerStream &st = samplerStreams[s];
     if (st.active || st.pendingVoice || st.prewarmed) continue;
-
-    if (st.file.isOpen() && st.streamKind == (uint8_t)SharedStreamKind::WavSampler &&
-        st.cachedInstIdx >= 0 && st.cachedKeyIdx >= 0 && st.totalFrames > 0) {
-      fillingStreamIdx = (int8_t)s;
-      if (st.head > 0 && st.head <= SAMPLER_RING_FRAMES && st.fileFrame == st.head) {
-        if (!st.eofReached && st.head < SAMPLER_RING_FRAMES) {
-          fillSamplerStream(st, 2, true);
-        }
-        noInterrupts();
-        if (!st.active && !st.pendingVoice) {
-          st.tail = 0;
-          st.fracFp = 0;
-          st.lastL = 0;
-          st.lastR = 0;
-          st.eofReached = (st.fileFrame >= st.totalFrames);
-          st.prewarmed = true;
-        }
-        interrupts();
-      } else {
-        noInterrupts();
-        if (!st.active && !st.pendingVoice) {
-          st.head = 0;
-          st.tail = 0;
-          st.fileFrame = 0;
-          st.fracFp = 0;
-          st.lastL = 0;
-          st.lastR = 0;
-          st.eofReached = false;
-        }
-        interrupts();
-        fillSamplerStream(st, 4, true);
-        noInterrupts();
-        if (!st.active && !st.pendingVoice && st.head > 0) {
-          st.prewarmed = true;
-        }
-        interrupts();
-      }
-      fillingStreamIdx = -1;
+    if (!st.file.isOpen() || st.streamKind != (uint8_t)SharedStreamKind::WavSampler ||
+        st.cachedInstIdx < 0 || st.cachedKeyIdx < 0 || st.totalFrames == 0) {
+      continue;
+    }
+    const int cInst = (int)st.cachedInstIdx;
+    const int cKey  = (int)st.cachedKeyIdx;
+    if (cInst < NUM_INSTRUMENTS && cKey < SAMPLER_NUM_KEYS &&
+        (samplerMultiRandMask[cInst] & (1ULL << cKey)) != 0) {
+      prewarmOpenKeyIntoSlot(s, cInst, cKey);
       return;
     }
 
-    // Slot has no WAV file open yet: look for an uncached populated key on any Sampler instrument
-    for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
-      if ((InstType)fmSynthPatch(inst).type != InstType::Sampler) continue;
-      uint64_t availMask = samplerPopulatedMask[inst] & ~samplerFailedMask[inst];
-      if (!availMask) continue;
-      for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
-        if ((availMask & (1ULL << k)) == 0) continue;
-        bool alreadyCached = false;
-        for (int j = 0; j < NUM_SAMPLER_STREAMS; j++) {
-          if (samplerStreams[j].streamKind == (uint8_t)SharedStreamKind::WavSampler &&
-              samplerStreams[j].cachedInstIdx == inst &&
-              samplerStreams[j].cachedKeyIdx == k &&
-              samplerStreams[j].file.isOpen()) {
-            alreadyCached = true;
-            break;
-          }
-        }
-        if (alreadyCached) continue;
-
-        fillingStreamIdx = (int8_t)s;
-        if (st.file.isOpen()) {
-          st.file.close();
-        }
-        st.cachedSf2Tag = 0;
-        st.streamKind = (uint8_t)SharedStreamKind::WavSampler;
-        st.loopLockedInRing = false;
-        char fullPath[SAMPLER_PATH_MAX];
-        resolveKeyFullPath(inst, k, fullPath, sizeof(fullPath));
-        st.file = SD.sdfs.open(fullPath, O_RDONLY);
-        if (!st.file.isOpen() || !parseStreamWavHeader(st)) {
-          if (st.file.isOpen()) st.file.close();
-          samplerFailedMask[inst] |= (1ULL << k);
-          fillingStreamIdx = -1;
-          return;
-        }
-        st.cachedInstIdx = (int8_t)inst;
-        st.cachedKeyIdx = (int8_t)k;
-        st.instIdx = (uint8_t)inst;
-        st.keyIdx = (uint8_t)k;
+    fillingStreamIdx = (int8_t)s;
+    if (st.head > 0 && st.head <= SAMPLER_RING_FRAMES && st.fileFrame == st.head) {
+      if (!st.eofReached && st.head < SAMPLER_RING_FRAMES) {
+        fillSamplerStream(st, 2, true);
+      }
+      noInterrupts();
+      if (!st.active && !st.pendingVoice) {
+        st.tail = 0;
+        st.fracFp = 0;
+        st.lastL = 0;
+        st.lastR = 0;
+        st.eofReached = (st.fileFrame >= st.totalFrames);
+        st.prewarmed = true;
+      }
+      interrupts();
+    } else {
+      noInterrupts();
+      if (!st.active && !st.pendingVoice) {
         st.head = 0;
         st.tail = 0;
         st.fileFrame = 0;
@@ -1270,13 +1675,83 @@ FLASHMEM void samplerServiceStreams() {
         st.lastL = 0;
         st.lastR = 0;
         st.eofReached = false;
-        fillSamplerStream(st, 4, true);
-        noInterrupts();
-        if (!st.active && !st.pendingVoice && st.head > 0) {
-          st.prewarmed = true;
+      }
+      interrupts();
+      fillSamplerStream(st, 4, true);
+      noInterrupts();
+      if (!st.active && !st.pendingVoice && st.head > 0) {
+        st.prewarmed = true;
+      }
+      interrupts();
+    }
+    fillingStreamIdx = -1;
+    return;
+  }
+
+  // Find first idle stream slot not currently holding a valid WAV Sampler cache
+  int freeSlot = -1;
+  int emptySlot = -1;
+  for (int s = 0; s < NUM_SAMPLER_STREAMS; s++) {
+    const SamplerStream &st = samplerStreams[s];
+    if (st.active || st.pendingVoice || st.prewarmed) continue;
+    if (st.file.isOpen() && st.streamKind == (uint8_t)SharedStreamKind::WavSampler &&
+        st.cachedInstIdx >= 0 && st.cachedKeyIdx >= 0 && st.totalFrames > 0) {
+      continue;
+    }
+    if (freeSlot < 0) freeSlot = s;
+    if (emptySlot < 0 && !st.file.isOpen() && st.cachedSf2Tag == 0) emptySlot = s;
+  }
+  if (freeSlot < 0) return;
+
+  // Pass 1: Primary coverage — ensure every populated Sampler key has at least 1 pre-warmed stream
+  for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
+    if ((InstType)fmSynthPatch(inst).type != InstType::Sampler) continue;
+    uint64_t availMask = samplerPopulatedMask[inst] & ~samplerFailedMask[inst];
+    if (!availMask) continue;
+    for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+      if ((availMask & (1ULL << k)) == 0) continue;
+      bool alreadyCached = false;
+      for (int j = 0; j < NUM_SAMPLER_STREAMS; j++) {
+        if (samplerStreams[j].streamKind == (uint8_t)SharedStreamKind::WavSampler &&
+            samplerStreams[j].cachedInstIdx == inst &&
+            samplerStreams[j].cachedKeyIdx == k &&
+            samplerStreams[j].file.isOpen()) {
+          alreadyCached = true;
+          break;
         }
-        interrupts();
-        fillingStreamIdx = -1;
+      }
+      if (alreadyCached) continue;
+      prewarmOpenKeyIntoSlot((emptySlot >= 0) ? emptySlot : freeSlot, inst, k);
+      return;
+    }
+  }
+
+  // Pass 2: Ping-pong standby lookahead — if a completely empty stream slot is still unused,
+  // pre-warm a 2nd non-repeating random variant for multi-variant RANDOMIZE keys so rapid
+  // back-to-back retriggers fire in < 1 us from the ISR without waiting for the previous tail.
+  if (emptySlot < 0) return;
+  for (int activeFirst = 1; activeFirst >= 0; activeFirst--) {
+    for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
+      if ((InstType)fmSynthPatch(inst).type != InstType::Sampler) continue;
+      uint64_t multiMask = samplerMultiRandMask[inst] & samplerPopulatedMask[inst] & ~samplerFailedMask[inst];
+      if (!multiMask) continue;
+      for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+        if ((multiMask & (1ULL << k)) == 0) continue;
+        int totalCached = 0;
+        int idlePrewarmed = 0;
+        bool hasActive = false;
+        for (int j = 0; j < NUM_SAMPLER_STREAMS; j++) {
+          const SamplerStream &js = samplerStreams[j];
+          if (js.streamKind == (uint8_t)SharedStreamKind::WavSampler &&
+              js.cachedInstIdx == inst && js.cachedKeyIdx == k && js.file.isOpen()) {
+            totalCached++;
+            if (js.active || js.pendingVoice) hasActive = true;
+            else if (js.prewarmed) idlePrewarmed++;
+          }
+        }
+        if (activeFirst == 1 && !hasActive) continue;
+        if (idlePrewarmed >= 2 || totalCached >= 2) continue;
+        prewarmOpenKeyIntoSlot(emptySlot, inst, k);
         return;
       }
     }
@@ -1355,6 +1830,10 @@ FLASHMEM static void spillClipboardIfSlot(int instIdx) {
       memcpy(padStage, samplerPadKey[instIdx], sizeof(padStage));
       ok = (f.write(padStage, sizeof(padStage)) == (int)sizeof(padStage));
     }
+    if (ok) {
+      uint64_t randStage = samplerRandomMask[instIdx];
+      ok = (f.write(&randStage, sizeof(randStage)) == (int)sizeof(randStage));
+    }
     f.close();
     clipboardSamplerSrcSlot = ok ? -2 : -1;
   } else {
@@ -1371,6 +1850,8 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
     samplerKeyDirIdx[instIdx][keyIdx] = 0xFFu;
     samplerKeyFile[instIdx][keyIdx][0] = '\0';
     samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
+    samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
+    freeKeyRandGroup(instIdx, keyIdx);
     return true;
   }
 
@@ -1408,8 +1889,14 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
   }
   if (samplerKeyFile[instIdx][keyIdx][0] != '\0') {
     samplerPopulatedMask[instIdx] |= (1ULL << keyIdx);
+    if ((samplerRandomMask[instIdx] & (1ULL << keyIdx)) != 0) {
+      buildKeyRandGroup(instIdx, keyIdx);
+    } else {
+      freeKeyRandGroup(instIdx, keyIdx);
+    }
   } else {
     samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
+    freeKeyRandGroup(instIdx, keyIdx);
   }
   return true;
 }
@@ -1423,6 +1910,8 @@ FLASHMEM void samplerClearKey(int instIdx, int keyIdx) {
   samplerKeyDirIdx[instIdx][keyIdx] = 0xFFu;
   samplerKeyFile[instIdx][keyIdx][0] = '\0';
   samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
+  samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
+  freeKeyRandGroup(instIdx, keyIdx);
 }
 
 FLASHMEM bool samplerCanDeleteKeySampleFile(int instIdx, int keyIdx) {
@@ -1460,6 +1949,9 @@ FLASHMEM int samplerDeleteKeySampleFile(int instIdx, int keyIdx) {
     return 0;
   }
 
+  char delDir[SAMPLER_DIR_MAX] = {};
+  resolveKeyDirPath(instIdx, keyIdx, delDir, sizeof(delDir));
+
   wavPreviewStop();
   samplerStopAllStreams();
 
@@ -1479,11 +1971,15 @@ FLASHMEM int samplerDeleteKeySampleFile(int instIdx, int keyIdx) {
   }
 
   if (!SD.sdfs.exists(fullPath)) {
+    samplerRefreshDirRandomVariants(delDir);
     return 0;
   }
   bool removed = SD.sdfs.remove(fullPath);
   if (removed && SD.sdfs.card()) {
     SD.sdfs.card()->syncDevice();
+  }
+  if (removed) {
+    samplerRefreshDirRandomVariants(delDir);
   }
   return removed ? 1 : -1;
 }
@@ -1563,6 +2059,7 @@ FLASHMEM void samplerResetAll() {
   memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
   memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
+  resetAllRandGroups();
   clipboardSamplerSrcSlot = -1;
   samplerRemoveClipboardFile();
 }
@@ -1571,9 +2068,11 @@ FLASHMEM void samplerClearSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   spillClipboardIfSlot(instIdx);
   invalidateCachedStreamsForKey(instIdx, -1);
+  freeSlotRandGroups(instIdx);
   memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
   memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
   samplerPopulatedMask[instIdx] = 0;
+  samplerRandomMask[instIdx] = 0;
   memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
 }
 
@@ -1588,17 +2087,21 @@ FLASHMEM void samplerCopySlot(int instIdx) {
 FLASHMEM void samplerPasteSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   invalidateCachedStreamsForKey(instIdx, -1);
+  freeSlotRandGroups(instIdx);
   if (clipboardSamplerSrcSlot >= 0 && clipboardSamplerSrcSlot < NUM_INSTRUMENTS) {
     if (clipboardSamplerSrcSlot != instIdx) {
       memcpy(samplerKeyDirIdx[instIdx], samplerKeyDirIdx[clipboardSamplerSrcSlot], sizeof(samplerKeyDirIdx[instIdx]));
       memcpy(samplerKeyFile[instIdx], samplerKeyFile[clipboardSamplerSrcSlot], sizeof(samplerKeyFile[instIdx]));
       samplerPopulatedMask[instIdx] = samplerPopulatedMask[clipboardSamplerSrcSlot];
+      samplerRandomMask[instIdx] = samplerRandomMask[clipboardSamplerSrcSlot];
       memcpy(samplerPadKey[instIdx], samplerPadKey[clipboardSamplerSrcSlot], sizeof(samplerPadKey[instIdx]));
     }
+    rebuildSlotRandGroups(instIdx);
   } else if (clipboardSamplerSrcSlot == -2) {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
     memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
+    samplerRandomMask[instIdx] = 0;
     FsFile f = SD.sdfs.open(CLIP_SAMPLER_PATH, O_RDONLY);
     if (f.isOpen()) {
       f.read(samplerKeyDirIdx[instIdx], SAMPLER_NUM_KEYS);
@@ -1612,14 +2115,21 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
       if (f.read(padStage, sizeof(padStage)) == (int)sizeof(padStage)) {
         memcpy(samplerPadKey[instIdx], padStage, sizeof(padStage));
       }
+      uint64_t randStage = 0;
+      if (f.read(&randStage, sizeof(randStage)) == (int)sizeof(randStage)) {
+        samplerRandomMask[instIdx] = randStage;
+      }
       f.close();
       SD.sdfs.remove(CLIP_SAMPLER_PATH);
     }
     rebuildSamplerSlotMask(instIdx);
+    samplerRandomMask[instIdx] &= samplerPopulatedMask[instIdx];
+    rebuildSlotRandGroups(instIdx);
   } else {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
     memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
     samplerPopulatedMask[instIdx] = 0;
+    samplerRandomMask[instIdx] = 0;
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
   }
   clipboardSamplerSrcSlot = -1;
@@ -1643,6 +2153,9 @@ FLASHMEM void samplerRemapSongFolder(const char *oldSongName, const char *newSon
     }
   }
   invalidateCachedStreamsForKey(-1, -1);
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    rebuildSlotRandGroups(i);
+  }
 }
 
 FLASHMEM static bool ensureDirectoryTree(const char *dirPath) {
@@ -1834,6 +2347,7 @@ FLASHMEM void samplerMigratePresetSampleDir(int instIdx, const char *oldSampleDi
       }
     }
   }
+  rebuildSlotRandGroups(instIdx);
 }
 
 FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targetSampleDir) {
@@ -1892,6 +2406,48 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
       if (!copySampleFileChunked(srcPath, dstPath)) {
         return false;
       }
+      // Also collect matching "<stem>*.wav" sibling takes when RANDOMIZE is enabled on this key
+      if ((samplerRandomMask[instIdx] & (1ULL << k)) != 0 &&
+          slash != nullptr && strcasecmp(srcBase, dstName) == 0 && hasWavExtension(srcBase)) {
+        char srcDirPath[SAMPLER_DIR_MAX];
+        size_t sDirLen = (slash == srcPath) ? 1u : min((size_t)(slash - srcPath), sizeof(srcDirPath) - 1u);
+        memcpy(srcDirPath, srcPath, sDirLen);
+        srcDirPath[sDirLen] = '\0';
+        if (strcasecmp(srcDirPath, targetSampleDir) != 0) {
+          FsFile sDir = SD.sdfs.open(srcDirPath, O_RDONLY);
+          if (sDir.isOpen() && sDir.isDir()) {
+            int sibCopied = 0;
+            FsFile sibEnt;
+            while (sibCopied < SAMPLER_MAX_KEY_VARIANTS && sibEnt.openNext(&sDir, O_RDONLY)) {
+              bool isSub = sibEnt.isDir();
+              bool isHid = sibEnt.isHidden();
+              char sibName[SAMPLER_FILE_MAX] = {};
+              if (!isSub && !isHid) {
+                sibEnt.getName(sibName, sizeof(sibName));
+              }
+              sibEnt.close();
+              if (!isSub && !isHid && sibName[0] != '\0' && sibName[0] != '.' &&
+                  strcasecmp(sibName, srcBase) != 0 &&
+                  matchesStrictRandomWavStem(srcBase, sibName) &&
+                  !isPresetWavNameClaimed(instIdx, doneMask, sibName)) {
+                char sibSrc[SAMPLER_PATH_MAX];
+                char sibDst[SAMPLER_PATH_MAX];
+                if (strcmp(srcDirPath, "/") == 0) {
+                  snprintf(sibSrc, sizeof(sibSrc), "/%s", sibName);
+                } else {
+                  snprintf(sibSrc, sizeof(sibSrc), "%s/%s", srcDirPath, sibName);
+                }
+                snprintf(sibDst, sizeof(sibDst), "%s/%s", targetSampleDir, sibName);
+                if (copySampleFileChunked(sibSrc, sibDst)) {
+                  sibCopied++;
+                }
+              }
+              keepStreaming();
+            }
+          }
+          if (sDir.isOpen()) sDir.close();
+        }
+      }
     } else if (SD.sdfs.exists(dstPath)) {
       SD.sdfs.remove(dstPath);
     }
@@ -1937,7 +2493,13 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
         if (!isSub && fName[0] != '\0' && strcmp(fName, ".") != 0 && strcmp(fName, "..") != 0) {
           bool referenced = false;
           for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
-            if ((popMask & (1ULL << k)) && strcasecmp(samplerKeyFile[instIdx][k], fName) == 0) {
+            if (!(popMask & (1ULL << k))) continue;
+            if (strcasecmp(samplerKeyFile[instIdx][k], fName) == 0) {
+              referenced = true;
+              break;
+            }
+            if ((samplerRandomMask[instIdx] & (1ULL << k)) != 0 &&
+                matchesStrictRandomWavStem(samplerKeyFile[instIdx][k], fName)) {
               referenced = true;
               break;
             }
@@ -1953,6 +2515,7 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
     }
     dir.close();
   }
+  rebuildSlotRandGroups(instIdx);
   return true;
 }
 
@@ -2018,6 +2581,7 @@ FLASHMEM bool samplerLoadSongData(FsFile &f) {
   memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
   memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
+  resetAllRandGroups();
   if (!f.isOpen()) return false;
 
   uint64_t startPos = f.curPosition();
@@ -2310,16 +2874,108 @@ FLASHMEM bool samplerLoad6PadSingleInstData(FsFile &f, int instIdx) {
   return true;
 }
 
+struct DiskSamplerRandomSongChunk {
+  char magic[4];       // "SRN1"
+  uint16_t version;    // 1
+  uint16_t numInst;    // NUM_INSTRUMENTS (8)
+  uint64_t randomMask[NUM_INSTRUMENTS];
+};
+
+struct DiskSamplerRandomSingleChunk {
+  char magic[4];       // "SR1N"
+  uint16_t version;    // 1
+  uint16_t reserved;
+  uint64_t randomMask;
+};
+
+FLASHMEM bool samplerSaveRandomSongData(FsFile &f) {
+  if (!f.isOpen()) return false;
+  bool anySampler = false;
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if ((InstType)fmSynthPatch(i).type == InstType::Sampler) {
+      anySampler = true;
+      break;
+    }
+  }
+  if (!anySampler) return true;
+
+  DiskSamplerRandomSongChunk rec{};
+  memcpy(rec.magic, "SRN1", 4);
+  rec.version = 1;
+  rec.numInst = (uint16_t)NUM_INSTRUMENTS;
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    rec.randomMask[i] = ((InstType)fmSynthPatch(i).type == InstType::Sampler)
+                            ? (samplerRandomMask[i] & ((1ULL << SAMPLER_NUM_KEYS) - 1ULL))
+                            : 0ULL;
+  }
+  return f.write(&rec, sizeof(rec)) == (int)sizeof(rec);
+}
+
+FLASHMEM bool samplerLoadRandomSongData(FsFile &f) {
+  resetAllRandGroups();
+  if (!f.isOpen()) return false;
+
+  uint64_t startPos = f.curPosition();
+  DiskSamplerRandomSongChunk rec{};
+  int hdrRd = f.read(&rec, 8);
+  if (hdrRd < 8 || memcmp(rec.magic, "SRN1", 4) != 0 || rec.version != 1) {
+    if (hdrRd > 0) f.seekSet(startPos);
+    return true;
+  }
+
+  int instCnt = min((int)rec.numInst, NUM_INSTRUMENTS);
+  for (int i = 0; i < (int)rec.numInst; i++) {
+    uint64_t m = 0;
+    if (f.read(&m, sizeof(m)) != (int)sizeof(m)) return true;
+    if (i < instCnt && (InstType)fmSynthPatch(i).type == InstType::Sampler) {
+      samplerRandomMask[i] = m & samplerPopulatedMask[i] & ((1ULL << SAMPLER_NUM_KEYS) - 1ULL);
+    }
+  }
+  for (int i = 0; i < instCnt; i++) {
+    if (samplerRandomMask[i] != 0) {
+      rebuildSlotRandGroups(i);
+    }
+  }
+  return true;
+}
+
+FLASHMEM bool samplerSaveRandomSingleInstData(FsFile &f, int instIdx) {
+  if (!f.isOpen() || instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+
+  DiskSamplerRandomSingleChunk rec{};
+  memcpy(rec.magic, "SR1N", 4);
+  rec.version = 1;
+  rec.reserved = 0;
+  rec.randomMask = samplerRandomMask[instIdx] & ((1ULL << SAMPLER_NUM_KEYS) - 1ULL);
+  return f.write(&rec, sizeof(rec)) == (int)sizeof(rec);
+}
+
+FLASHMEM bool samplerLoadRandomSingleInstData(FsFile &f, int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  samplerRandomMask[instIdx] = 0;
+  freeSlotRandGroups(instIdx);
+  if (!f.isOpen()) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+
+  uint64_t startPos = f.curPosition();
+  DiskSamplerRandomSingleChunk rec{};
+  int rd = f.read(&rec, sizeof(rec));
+  if (rd != (int)sizeof(rec) || memcmp(rec.magic, "SR1N", 4) != 0 || rec.version != 1) {
+    if (rd > 0) f.seekSet(startPos);
+    return true;
+  }
+
+  samplerRandomMask[instIdx] = rec.randomMask & samplerPopulatedMask[instIdx] & ((1ULL << SAMPLER_NUM_KEYS) - 1ULL);
+  if (samplerRandomMask[instIdx] != 0) {
+    rebuildSlotRandGroups(instIdx);
+  }
+  return true;
+}
+
 // ============================================================================
 // SD Card Sample Browser Modal Implementation (32-Entry Sliding Window)
 // ============================================================================
-FLASHMEM static bool hasWavExtension(const char *name) {
-  if (!name) return false;
-  size_t len = strlen(name);
-  if (len < 5) return false;
-  return strcasecmp(name + len - 4, ".wav") == 0;
-}
-
 FLASHMEM static bool acceptSamplerWavFile(const char *name, uint64_t) {
   return hasWavExtension(name);
 }

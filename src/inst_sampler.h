@@ -87,6 +87,7 @@ struct SamplerStream {
   int16_t declickL = 0;
   int16_t declickR = 0;
   uint8_t declickRem = 0;
+  uint8_t cachedVarIdx = 0xFFu;
 
   uint32_t ring[SHARED_STEREO_RING_FRAMES];
 };
@@ -113,6 +114,14 @@ void samplerClearKey(int instIdx, int keyIdx);
 bool samplerCanDeleteKeySampleFile(int instIdx, int keyIdx);
 int samplerDeleteKeySampleFile(int instIdx, int keyIdx);
 bool samplerIsKeyPlaying(int instIdx, int keyIdx);
+
+// Per-slot, per-key randomize ("<stem>*.wav") humanize toggle & status
+bool samplerIsKeyRandomize(int instIdx, int keyIdx);
+uint64_t samplerRandomizeMask(int instIdx);
+void samplerSetKeyRandomize(int instIdx, int keyIdx, bool enabled);
+void samplerToggleKeyRandomize(int instIdx, int keyIdx);
+int samplerKeyRandomVariantCount(int instIdx, int keyIdx);
+void samplerRefreshDirRandomVariants(const char *dirPath);
 
 // Per-slot 6-SMPLR button <-> piano key assignments (-1 = unassigned, 0..47 = keyIdx C3..B6)
 int samplerGet6PadKey(int instIdx, int btnIdx);
@@ -142,7 +151,8 @@ bool samplerOpenSf2Stream(const SharedSf2StreamReq &req, uint32_t &outStreamIdx,
 void samplerPrewarmSf2File(const char *sf2Path, uint16_t sf2FileTag);
 void samplerInvalidateSf2Tag(uint16_t sf2FileTag);
 bool samplerPrepareVoiceOn(int instIdx, uint8_t note, uint32_t &outStreamIdx, uint32_t &outStreamGen, bool allowSdIo = true);
-void samplerActivateStream(uint32_t streamIdx, uint32_t streamGen, int voiceIdx);
+void samplerActivateStream(uint32_t streamIdx, uint32_t streamGen, int voiceIdx,
+                           int16_t prevDeclickL = 0, int16_t prevDeclickR = 0);
 void samplerServiceActiveStreams(bool topUp = false);
 void samplerServiceStreams();
 
@@ -155,6 +165,10 @@ bool samplerSave6PadSongData(FsFile &f);
 bool samplerLoad6PadSongData(FsFile &f);
 bool samplerSave6PadSingleInstData(FsFile &f, int instIdx);
 bool samplerLoad6PadSingleInstData(FsFile &f, int instIdx);
+bool samplerSaveRandomSongData(FsFile &f);
+bool samplerLoadRandomSongData(FsFile &f);
+bool samplerSaveRandomSingleInstData(FsFile &f, int instIdx);
+bool samplerLoadRandomSingleInstData(FsFile &f, int instIdx);
 
 // SD Card Sample Browser Modal state & actions
 constexpr int SAMPLER_BROWSER_VISIBLE_ROWS = 7;

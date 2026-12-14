@@ -794,6 +794,20 @@ def verify_dma_and_storage_source_invariants():
         and '"%s sample folder"' in page_sys_cpp,
         "Sampler Global & Song presets collect/prune WAVs in /Capstan/SAMPLES/PRESETS/<NAME> and <Song>/SAMPLES/<NAME>, migrate on preset rename, restrict WAV deletion to active song folder, and present independent .fmi & sample folder delete selection",
     )
+    smp_dma_pattern = re.compile(r"\.\s*(?:read|write)\s*\(\s*(?:randSpan|sharedBrowserPool)")
+    check(
+        not smp_dma_pattern.search(inst_sampler_cpp)
+        and '"SRN1"' in inst_sampler_cpp
+        and '"SR1N"' in inst_sampler_cpp
+        and "samplerSaveRandomSongData(" in instruments_cpp
+        and "samplerLoadRandomSongData(" in instruments_cpp
+        and "samplerSaveRandomSingleInstData(" in instruments_cpp
+        and "samplerLoadRandomSingleInstData(" in instruments_cpp
+        and "samplerToggleKeyRandomize(" in page_inst_edit_cpp
+        and '"RANDOMIZE [sample]*.wav"' in page_inst_edit_cpp
+        and '"RANDOMIZE %.*s*.wav"' in page_inst_edit_cpp,
+        "Sampler per-key RANDOMIZE <stem>*.wav humanization indexes dirIndex + WAV offsets safely without direct DMAMEM I/O, wires SHIFT+EDIT checkbox UI, and persists SRN1/SR1N trailers",
+    )
 
     ui_help_h = (SRC_DIR / "ui_help.h").read_text(encoding="utf-8")
     ui_help_cpp = (SRC_DIR / "ui_help.cpp").read_text(encoding="utf-8")

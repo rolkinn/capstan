@@ -36,7 +36,7 @@ static uint64_t prevInstBrowserBannerKey = 0;
 static uint64_t prevInstBrowserRowKey[INST_BROWSER_VISIBLE_ROWS] = {};
 static uint64_t prevSaveToBannerKey = 0;
 static uint64_t prevSaveToRowKey[2] = {};
-static uint64_t prevSmpKeyRowKey[5] = {};
+static uint64_t prevSmpKeyRowKey[6] = {};
 static uint64_t prevSmpKeyRecKey = 0;
 static bool smpKeyModalActive = false;
 static bool smpKeyRecModeActive = false;
@@ -44,8 +44,8 @@ static bool smpKeyClearModeActive = false;
 static bool smpKeyClearCanDelWav = false;
 static bool smpKeyDelConfirmActive = false;
 static uint32_t smpKeyDelConfirmUntilMs = 0;
-static int smpKeyModalCursor = 0;   // 0 = Load, 1 = Record, 2 = 6-SMPLR [L..EDIT], 3 = SHIFT+ [L..EDIT]
-static int smpKeyModalCol = 0;      // 0..5 on rows 2..3
+static int smpKeyModalCursor = 0;   // 0 = Load, 1 = Record, 2 = Randomize, 3 = 6-SMPLR [L..EDIT], 4 = SHIFT+ [L..EDIT]
+static int smpKeyModalCol = 0;      // 0..5 on rows 3..4
 static int smpKeyRecModeCursor = 0; // 0 = ThreshAutoStartStop, 1 = ThreshAutoManualStop, 2 = ManualStartStop
 static int smpKeyClearCursor = 0;   // 0 = Clear from key, 1 = Clear & delete WAV
 static int smpKeyModalInst = 0;
@@ -383,15 +383,22 @@ FLASHMEM static void drawSamplerPressAndKeyStatus(int instIdx, uint8_t pressMode
     }
   }
 
-  // 2. Right Box: Selected Key & Connected Sample Filename ("C4: KICK.WAV" or "C4: ---")
+  // 2. Right Box: Selected Key & Connected Sample Filename ("C4: KICK.WAV", "C4: KICK*.WAV", or "C4: ---")
   {
     const int x = SX(138), w = SX(176);
     const bool hasSmp = samplerHasSample(instIdx, curKey);
+    const bool randOn = hasSmp && samplerIsKeyRandomize(instIdx, curKey);
     const char *noteStr = samplerKeyNoteName(curKey);
     const char *smpName = samplerSampleDisplayName(instIdx, curKey);
 
-    char infoTxt[32];
-    snprintf(infoTxt, sizeof(infoTxt), "%s: %s", noteStr, smpName);
+    char infoTxt[40];
+    const size_t sLen = strlen(smpName);
+    if (randOn && sLen >= 5 && strcasecmp(smpName + sLen - 4, ".wav") == 0) {
+      snprintf(infoTxt, sizeof(infoTxt), "%s: %.*s*%s",
+               noteStr, (int)(sLen - 4), smpName, smpName + sLen - 4);
+    } else {
+      snprintf(infoTxt, sizeof(infoTxt), "%s: %s", noteStr, smpName);
+    }
     while (textWidth(infoTxt) > w - SX(12) && strlen(infoTxt) > 6) {
       infoTxt[strlen(infoTxt) - 1] = '\0';
     }
@@ -399,7 +406,8 @@ FLASHMEM static void drawSamplerPressAndKeyStatus(int instIdx, uint8_t pressMode
     uint16_t bg = PANEL;
     uint16_t border = DARK;
     uint64_t ck = hashStr(hashInit(), infoTxt);
-    ck = hashMix(ck, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)hasSmp << 32));
+    ck = hashMix(ck, (uint64_t)bg | ((uint64_t)border << 16) |
+                     ((uint64_t)hasSmp << 32) | ((uint64_t)randOn << 33));
     if (full || ck != prevFmCellKey[SMP_ROW_PRESS][1]) {
       prevFmCellKey[SMP_ROW_PRESS][1] = ck;
       Surface s(w, h);
@@ -1130,23 +1138,23 @@ FLASHMEM void samplerKeyModalMove(int dx, int dy) {
   int prevRow = smpKeyModalCursor;
   int prevCol = smpKeyModalCol;
   if (dy != 0) {
-    int nextRow = constrain(smpKeyModalCursor + dy, 0, 3);
+    int nextRow = constrain(smpKeyModalCursor + dy, 0, 4);
     if (nextRow != smpKeyModalCursor) {
-      if (smpKeyModalCursor <= 1 && nextRow == 2) {
+      if (smpKeyModalCursor <= 2 && nextRow == 3) {
         int curBtn = samplerGetKey6PadBtn(smpKeyModalInst, smpKeyModalKey);
         smpKeyModalCol = (curBtn >= 0 && curBtn < SAMPLER_NUM_6PAD_BTNS) ? (curBtn % 6) : 0;
-      } else if (nextRow >= 2) {
+      } else if (nextRow >= 3) {
         smpKeyModalCol = constrain(smpKeyModalCol, 0, 5);
       }
       smpKeyModalCursor = nextRow;
     }
   }
   if (dx != 0) {
-    if (smpKeyModalCursor >= 2) {
+    if (smpKeyModalCursor >= 3) {
       smpKeyModalCol = constrain(smpKeyModalCol + dx, 0, 5);
     } else {
-      int nextRow = constrain(smpKeyModalCursor + dx, 0, 2);
-      if (nextRow == 2 && smpKeyModalCursor <= 1) {
+      int nextRow = constrain(smpKeyModalCursor + dx, 0, 3);
+      if (nextRow == 3 && smpKeyModalCursor <= 2) {
         int curBtn = samplerGetKey6PadBtn(smpKeyModalInst, smpKeyModalKey);
         smpKeyModalCol = (curBtn >= 0 && curBtn < SAMPLER_NUM_6PAD_BTNS) ? (curBtn % 6) : 0;
       }
@@ -1201,8 +1209,14 @@ FLASHMEM void samplerKeyModalConfirm() {
       smpKeyRecModeCursor = 0;
       memset(prevSmpKeyRowKey, 0, sizeof(prevSmpKeyRowKey));
       inputSwallowModalKeys();
+    } else if (smpKeyModalCursor == 2) {
+      samplerToggleKeyRandomize(instIdx, keyIdx);
+      if (!isPresetEditSessionActive()) {
+        saveSessionWhenIdle();
+      }
+      inputSwallowModalKeys();
     } else {
-      int btnIdx = ((smpKeyModalCursor == 2) ? 0 : 6) + constrain(smpKeyModalCol, 0, 5);
+      int btnIdx = ((smpKeyModalCursor == 3) ? 0 : 6) + constrain(smpKeyModalCol, 0, 5);
       if (samplerGet6PadKey(instIdx, btnIdx) == keyIdx) {
         samplerSet6PadKey(instIdx, btnIdx, -1);
       } else {
@@ -1419,10 +1433,10 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
 
   const int ovW = SX(284);
   const int ovX = (SCREEN_W - ovW) / 2;
-  const int r0Y = SY(74);
+  const int r0Y = SY(60);
   const int rowH = SY(24);
   const int hdrH = SY(18);
-  const int curRow = constrain(smpKeyModalCursor, 0, 3);
+  const int curRow = constrain(smpKeyModalCursor, 0, 4);
   const int instIdx = constrain(smpKeyModalInst, 0, NUM_INSTRUMENTS - 1);
   const int targetKey = constrain(smpKeyModalKey, 0, SAMPLER_NUM_KEYS - 1);
 
@@ -1458,15 +1472,87 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
     }
   }
 
-  // Visual Row 2: Section label "6-SMPLR assign:"
+  // Visual Row 2: Checkbox [x] RANDOMIZE [sample]*.wav
   {
     const int ry = r0Y + 2 * rowH;
-    const bool inAssignSec = (curRow >= 2);
+    const bool sel = (curRow == 2);
+    const bool hasSmp = samplerHasSample(instIdx, targetKey);
+    const bool randOn = samplerIsKeyRandomize(instIdx, targetKey);
+    const int varCnt = (randOn && hasSmp) ? samplerKeyRandomVariantCount(instIdx, targetKey) : 0;
+
+    char randLbl[56];
+    if (hasSmp) {
+      const char *disp = samplerSampleDisplayName(instIdx, targetKey);
+      const size_t dLen = strlen(disp);
+      const size_t stemLen = (dLen >= 5 && strcasecmp(disp + dLen - 4, ".wav") == 0) ? (dLen - 4u) : dLen;
+      snprintf(randLbl, sizeof(randLbl), "RANDOMIZE %.*s*.wav", (int)stemLen, disp);
+    } else {
+      snprintf(randLbl, sizeof(randLbl), "RANDOMIZE [sample]*.wav");
+    }
+
+    char cntTxt[12] = "";
+    if (randOn && hasSmp) {
+      snprintf(cntTxt, sizeof(cntTxt), "(%d)", varCnt);
+    }
+
+    const int bx = SX(8);
+    const int bw = ovW - SX(16);
+    const int bh = rowH - SY(4);
+    const int by = max(1, (rowH - bh) / 2);
+    const int cbS = SY(12);
+    const int cbX = bx + SX(6);
+    const int cbY = by + (bh - cbS) / 2;
+    const int textX = cbX + cbS + SX(6);
+    const int cntW = (cntTxt[0] != '\0') ? (textWidth(cntTxt) + SX(6)) : 0;
+    const int maxTextW = max(SX(40), (bx + bw - SX(6) - cntW) - textX);
+    while (textWidth(randLbl) > maxTextW && strlen(randLbl) > 10) {
+      randLbl[strlen(randLbl) - 1] = '\0';
+    }
+
+    uint64_t rk = hashStr(hashInit(), randLbl);
+    rk = hashStr(rk, cntTxt);
+    rk = hashMix(rk, (uint64_t)accent);
+    rk = hashMix(rk, (sel ? 1ULL : 0ULL) | (randOn ? 2ULL : 0ULL) | (hasSmp ? 4ULL : 0ULL));
+    if (full || rk != prevSmpKeyRowKey[2]) {
+      prevSmpKeyRowKey[2] = rk;
+      Surface s(ovW, rowH);
+      s.fillRect(0, 0, ovW, rowH, PANEL);
+      s.fillRect(0, 0, PX, rowH, accent);
+      s.fillRect(ovW - PX, 0, PX, rowH, accent);
+
+      const uint16_t boxBg = sel ? DARK : PANEL;
+      const uint16_t boxBd = sel ? accent : (randOn ? ACCENT_DARK : MID);
+      s.fillRect(bx, by, bw, bh, boxBd);
+      s.fillRect(bx + PX, by + PX, bw - 2 * PX, bh - 2 * PX, boxBg);
+
+      const uint16_t cbBd = randOn ? accent : (sel ? INK : MID);
+      s.fillRect(cbX, cbY, cbS, cbS, cbBd);
+      s.fillRect(cbX + PX, cbY + PX, cbS - 2 * PX, cbS - 2 * PX, BG);
+      if (randOn) {
+        const int inPad = PX + 1;
+        s.fillRect(cbX + inPad, cbY + inPad, cbS - 2 * inPad, cbS - 2 * inPad, accent);
+      }
+
+      const uint16_t txtFg = sel ? INK : (randOn ? accent : LIGHT);
+      s.drawText(textX, by + TY(bh), randLbl, txtFg);
+      if (cntTxt[0] != '\0') {
+        const int cw = textWidth(cntTxt);
+        const uint16_t cntFg = (varCnt >= 2) ? COLOR_PLAY : DIM;
+        s.drawText(bx + bw - SX(6) - cw, by + TY(bh), cntTxt, cntFg);
+      }
+      s.blit(ovX, ry);
+    }
+  }
+
+  // Visual Row 3: Section label "6-SMPLR assign:"
+  {
+    const int ry = r0Y + 3 * rowH;
+    const bool inAssignSec = (curRow >= 3);
     uint64_t rk = hashStr(hashInit(), "6-SMPLR assign:");
     rk = hashMix(rk, (uint64_t)accent);
     rk = hashMix(rk, inAssignSec ? 1ULL : 0ULL);
-    if (full || rk != prevSmpKeyRowKey[2]) {
-      prevSmpKeyRowKey[2] = rk;
+    if (full || rk != prevSmpKeyRowKey[3]) {
+      prevSmpKeyRowKey[3] = rk;
       Surface s(ovW, hdrH);
       s.fillRect(0, 0, ovW, hdrH, PANEL);
       s.fillRect(0, 0, PX, hdrH, accent);
@@ -1477,12 +1563,12 @@ FLASHMEM void drawSamplerKeyModal(bool full) {
     }
   }
 
-  // Visual Rows 3..4: [L] [U] [R] [D] [OPT] [EDIT] and SHIFT+ [L] [U] [R] [D] [OPT] [EDIT]
+  // Visual Rows 4..5: [L] [U] [R] [D] [OPT] [EDIT] and SHIFT+ [L] [U] [R] [D] [OPT] [EDIT]
   for (int bank = 0; bank < 2; bank++) {
-    const int selRow = 2 + bank;
-    const int cacheIdx = 3 + bank;
+    const int selRow = 3 + bank;
+    const int cacheIdx = 4 + bank;
     const bool isShiftRow = (bank == 1);
-    const int ry = r0Y + (2 + bank) * rowH + hdrH;
+    const int ry = r0Y + (3 + bank) * rowH + hdrH;
     const int curCol = constrain(smpKeyModalCol, 0, 5);
     const int btnBase = bank * 6;
 
