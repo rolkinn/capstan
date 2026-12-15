@@ -685,6 +685,7 @@ FLASHMEM static bool canOptScrubTimeline() {
       isClearTrackModalRevealing() ||
       isMidiClipBrowserOpen() ||
       isMidiGenModalOpen() ||
+      isBounceSamplerModalOpen() ||
       isSongTunerOpen() ||
       isSongInputFxOpen() ||
       isSongExportSpeedModalOpen() ||
@@ -769,7 +770,9 @@ FLASHMEM void handleTransportCellAction(int cell, bool shiftHeld) {
       }
       break;
     case TR_CELL_PLAY:
-      if (!shiftHeld) {
+      if (shiftHeld) {
+        appCycleVarispeedUiMode();
+      } else {
         appToggleTransport();
       }
       break;
@@ -802,10 +805,10 @@ FLASHMEM void handleTransportCellOptAdjust(int cell, int dx, int dy, int delta) 
       appStepPlaybackSpeed(dx);
       uiForceRedraw();
     } else if (dy > 0) {
-      appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
+      appFlipPlaybackDirection(false);
       uiForceRedraw();
     } else if (dy < 0) {
-      appSetPlaybackSpeedQuarter(REVERSE_1X_SPEED_QUARTER);
+      appFlipPlaybackDirection(true);
       uiForceRedraw();
     }
   }
@@ -836,6 +839,7 @@ FLASHMEM void handleTransportCellReset(int cell) {
       uiForceRedraw();
     }
   } else if (cell == TR_CELL_PLAY) {
+    appResetVarispeedUiState();
     appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
     uiShowToast("SPEED: 1.00X");
     uiForceRedraw();
@@ -1878,6 +1882,35 @@ FLASHMEM void pollKeys() {
     return;
   }
 
+  // Modal Bounce-to-Sampler Chopper input handling
+  if (isBounceSamplerModalOpen()) {
+    uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 75);
+    if (activeDir) {
+      if ((now & BTN_EDIT) || midiEditHeld) {
+        editUsedAsModifier = true;
+        midiEditUsedAsModifier = true;
+        int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
+        int dy = ((activeDir & BTN_UP) ? 1 : 0) - ((activeDir & BTN_DOWN) ? 1 : 0);
+        bounceSamplerModalAdjust(dx, dy);
+      } else if (!(now & BTN_SHIFT)) {
+        bounceSamplerModalDir(activeDir);
+      }
+    }
+    if (pressed & BTN_EDIT) {
+      editUsedAsModifier = false;
+    }
+    if ((released & BTN_EDIT) && !editUsedAsModifier && !(now & (BTN_OPT | BTN_SHIFT))) {
+      bounceSamplerModalConfirm();
+    } else if (pressed & BTN_OPT) {
+      closeBounceSamplerModal();
+      swallowModalKeys = true;
+      optUsedAsModifier = true;
+      lastOptTapMs = 0;
+    }
+    prevKeys = now;
+    return;
+  }
+
   // Modal SD Card MIDI Clip Browser input handling ("LOAD MIDI CLIP" on MIDI Track Edit overlay)
   if (isMidiClipBrowserOpen()) {
     uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
@@ -2286,7 +2319,7 @@ FLASHMEM void pollKeys() {
       if (lastShiftTapMs != 0 && (uint32_t)(ms - lastShiftTapMs) <= 280u) {
         lastShiftTapMs = 0;
         Page pg = currentPage();
-        if ((pg == Page::Audio || pg == Page::Midi ||
+        if ((pg == Page::Audio || pg == Page::Midi || pg == Page::Master ||
              pg == Page::Instruments || pg == Page::InstrumentEdit) &&
             trackEditPhase() == TrackEditPhase::Off &&
             !(pg == Page::InstrumentEdit && isInstMidiMapOpen())) {
@@ -2685,7 +2718,8 @@ FLASHMEM uint32_t inputCurrentRepeatIntervalMs() {
   }
   if (isSaveKeyboardOpen() || isSamplerBrowserOpen() || isSf2BrowserOpen() || isInstBrowserOpen() ||
       isSysPresetsModalOpen() || isSysPlaylistsModalOpen() || isSysMidiMapModalOpen() ||
-      isTypePresetModalOpen() || isMidiClipBrowserOpen() || isMidiGenModalOpen() || trackEditIsModalOpen() ||
+      isTypePresetModalOpen() || isMidiClipBrowserOpen() || isMidiGenModalOpen() ||
+      isBounceSamplerModalOpen() || trackEditIsModalOpen() ||
       (isMidiPerfOverlayOpen() && isMidiPerfSetupMode())) {
     return 65u;
   }
@@ -2983,6 +3017,19 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
     return;
   }
 
+  if (isBounceSamplerModalOpen()) {
+    if ((now & BTN_EDIT) || midiEditHeld) {
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
+      int dy = ((dirBit & BTN_UP) ? 1 : 0) - ((dirBit & BTN_DOWN) ? 1 : 0);
+      bounceSamplerModalAdjust(dx, dy);
+    } else if (!effShift) {
+      bounceSamplerModalDir(dirBit);
+    }
+    return;
+  }
+
   if (isMidiClipBrowserOpen()) {
     if (!effShift) {
       int dy = ((dirBit & BTN_DOWN) ? 1 : 0) - ((dirBit & BTN_UP) ? 1 : 0);
@@ -3207,7 +3254,7 @@ FLASHMEM bool inputStartMidiEditHoldAction() {
       !isSf2BrowserOpen() && !isInstBrowserOpen() && !isInstSaveToModalOpen() && !isSysPresetsModalOpen() &&
       !isSysPlaylistsModalOpen() && !isSysMidiMapModalOpen() && !isUsbSavePromptModalOpen() &&
       !isTypePresetModalOpen() && !isClearTrackModalOpen() &&
-      !isMidiClipBrowserOpen() && !isMidiGenModalOpen() && !trackEditIsModalOpen() &&
+      !isMidiClipBrowserOpen() && !isMidiGenModalOpen() && !isBounceSamplerModalOpen() && !trackEditIsModalOpen() &&
       trackEditPhase() != TrackEditPhase::DuplReveal && !isMidiNoteEditorOpen() &&
       !isMidiPerfOverlayOpen()) {
     if (currentPage() == Page::InstrumentEdit &&
@@ -3249,7 +3296,7 @@ FLASHMEM void inputTriggerMidiOptEdit() {
   if (isOverwriteConfirmModalOpen() || isSaveKeyboardOpen() || isSamplerKeyModalOpen() || isSamplerBrowserOpen() ||
       isSf2BrowserOpen() || isInstBrowserOpen() || isInstSaveToModalOpen() ||
       isUsbSavePromptModalOpen() || isTypePresetModalOpen() ||
-      isClearTrackModalOpen() || isMidiClipBrowserOpen() || trackEditIsModalOpen() ||
+      isClearTrackModalOpen() || isMidiClipBrowserOpen() || isBounceSamplerModalOpen() || trackEditIsModalOpen() ||
       trackEditPhase() == TrackEditPhase::DuplReveal) {
     return;
   }
@@ -3408,6 +3455,11 @@ FLASHMEM void inputTriggerMidiEditTap() {
 
   if (isMidiGenModalOpen()) {
     midiGenModalEditTap();
+    return;
+  }
+
+  if (isBounceSamplerModalOpen()) {
+    bounceSamplerModalConfirm();
     return;
   }
 

@@ -24,7 +24,7 @@ PROGMEM static const uint16_t ARP_RATE_TICKS[ARP_RATE_COUNT] = {
 };
 
 PROGMEM static const char *const PERF_MODE_SHORT[PERF_MODE_COUNT] = {
-  "COMPASS", "6-CHORD", "6-NOTE", "6-SMPLR"
+  "COMPASS", "6-CHORD", "6-NOTE", "6-SMPLR", "6-DUB"
 };
 PROGMEM static const char *const PERF_ARTIC_NAMES[PERF_ARTIC_COUNT] = {
   "DIRECT", "STRUM", "ARP REP", "ARP ONCE"
@@ -145,6 +145,155 @@ static int8_t lastActivePadIdx = -1;
 static bool   lastShiftHeldInPlay = false;
 static uint8_t playConsumedDirMask = 0;
 static bool    playConsumedOpt     = false;
+
+// 6-DUB Momentary Tape Dub Perform state (P4.6 — restores cleanly without marking song dirty)
+struct DubPerformSnapshot {
+  bool active = false;
+  uint8_t baseTapePct = 0;
+  TapeOxideMode baseOxide = TAPE_OXIDE_CHROME;
+  MasterEqParams baseEq = {};
+};
+static DubPerformSnapshot dubSnap;
+static uint8_t dubHeldMask = 0;    // bit 0..5 = L, U, R, D, OPT, EDIT
+static uint8_t dubIntenseMask = 0; // bit 0..5 = SHIFT intense variant active
+
+PROGMEM static const char *const DUB_PAD_NAMES[PAD_COUNT] = {
+  "STUT 1B", "DUB DLY", "VRB WSH", "FLUTTR", "RADIOEQ", "BRAKE"
+};
+PROGMEM static const char *const DUB_PAD_SHIFT_NAMES[PAD_COUNT] = {
+  "STUT/4", "INF DLY", "CAVERN", "WORN100", "MEGAPH", "GRAB65"
+};
+PROGMEM static const char *const DUB_PILL_SHORT[PAD_COUNT] = {
+  "STUT", "DLY", "VERB", "FLUT", "EQ", "BRK"
+};
+
+FLASHMEM static void captureDubBaselineIfNeeded() {
+  if (dubSnap.active) return;
+  dubSnap.active = true;
+  dubSnap.baseTapePct = songSettings().masterTape;
+  dubSnap.baseOxide = getTapeOxideMode();
+  dubSnap.baseEq = masterEqParams();
+}
+
+FLASHMEM static void applyDubPadState(int padIdx, bool engage, bool intense) {
+  if (engage) {
+    captureDubBaselineIfNeeded();
+  }
+  switch (padIdx) {
+    case 0: // LEFT: Beat Stutter (1-Beat / 1/4-Beat)
+      if (engage) {
+        uint32_t spb = spbForBpm(bpm);
+        uint32_t len = intense ? max(256u, spb / 4u) : spb;
+        storageEngageLiveStutter(len);
+      } else {
+        storageReleaseLiveStutter();
+      }
+      break;
+    case 1: // UP: Dub Delay Send Throw (with post-release ringing tail)
+      if (engage) {
+        setMasterDubDelayThrow(true, intense ? 88u : 65u, intense ? 91u : 72u);
+      } else {
+        setMasterDubDelayThrow(false, 0u, 0u);
+      }
+      break;
+    case 2: // RIGHT: Reverb Wash Throw (with post-release decaying tail)
+      if (engage) {
+        setMasterDubReverbThrow(true, intense ? 95u : 70u);
+      } else {
+        setMasterDubReverbThrow(false, 0u);
+      }
+      break;
+    case 3: // DOWN: Tape Flutter Gust (WORN 4-TRK)
+      if (engage) {
+        setTapeOxideMode(TAPE_OXIDE_WORN);
+        uint8_t tgt = intense ? 100u : max(dubSnap.baseTapePct, (uint8_t)85u);
+        setMasterTape(tgt);
+      } else if (dubSnap.active) {
+        setTapeOxideMode((uint8_t)dubSnap.baseOxide);
+        setMasterTape(dubSnap.baseTapePct);
+      }
+      break;
+    case 4: // OPT: Radio / Telephone EQ Isolate
+      if (engage) {
+        MasterEqParams req;
+        req.lowHalfDb   = -36;
+        req.lowFreqIdx  = 230; // 250 Hz
+        req.midHalfDb   = intense ? 18 : 12;
+        req.midFreqIdx  = 78;  // ~1.15 kHz
+        req.highHalfDb  = -32;
+        req.highFreqIdx = 10;  // ~4.50 kHz
+        setMasterEqParams(req, false);
+      } else if (dubSnap.active) {
+        setMasterEqParams(dubSnap.baseEq, false);
+      }
+      break;
+    case 5: // EDIT: Tape Brake (450 ms / 65 ms fast grab)
+      if (engage) {
+        if (!anyTrackArmed()) {
+          transport.tapeBrakeFastOverride = intense;
+          transport.tapeBrakeHeld = true;
+        }
+      } else {
+        transport.tapeBrakeHeld = false;
+        transport.tapeBrakeFastOverride = false;
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+FLASHMEM static void releaseAllDubMacros() {
+  if (dubHeldMask == 0 && !dubSnap.active) return;
+  for (int p = 0; p < PAD_COUNT; p++) {
+    if (dubHeldMask & (1u << p)) {
+      applyDubPadState(p, false, false);
+    }
+  }
+  dubHeldMask = 0;
+  dubIntenseMask = 0;
+  dubSnap.active = false;
+}
+
+FLASHMEM static void handleDubPerformPlayInput(uint8_t now) {
+  const bool shiftHeld = (now & BTN_SHIFT) != 0;
+  const bool playHeld = (now & BTN_PLAY) != 0;
+  bool anyChange = (shiftHeld != lastShiftHeldInPlay);
+  lastShiftHeldInPlay = shiftHeld;
+
+  for (int p = 0; p < PAD_COUNT; p++) {
+    uint8_t bit = PAD_BITS[p];
+    bool consumed = (bit == BTN_OPT) ? playConsumedOpt : ((playConsumedDirMask & bit) != 0);
+    bool down = !playHeld && !consumed && ((now & bit) != 0);
+    const uint8_t maskBit = (uint8_t)(1u << p);
+    const bool wasDown = (dubHeldMask & maskBit) != 0;
+    const bool wasIntense = (dubIntenseMask & maskBit) != 0;
+
+    if (down && !wasDown) {
+      dubHeldMask |= maskBit;
+      if (shiftHeld) dubIntenseMask |= maskBit;
+      else dubIntenseMask &= (uint8_t)~maskBit;
+      applyDubPadState(p, true, shiftHeld);
+      anyChange = true;
+    } else if (down && wasDown && shiftHeld != wasIntense) {
+      if (shiftHeld) dubIntenseMask |= maskBit;
+      else dubIntenseMask &= (uint8_t)~maskBit;
+      applyDubPadState(p, true, shiftHeld);
+      anyChange = true;
+    } else if (!down && wasDown) {
+      dubHeldMask &= (uint8_t)~maskBit;
+      dubIntenseMask &= (uint8_t)~maskBit;
+      applyDubPadState(p, false, false);
+      anyChange = true;
+    }
+  }
+  if (dubHeldMask == 0 && dubSnap.active) {
+    dubSnap.active = false;
+  }
+  if (anyChange) {
+    uiForceRedraw();
+  }
+}
 
 // Strum queue
 struct StrumEntry {
@@ -838,6 +987,9 @@ FLASHMEM bool isMidiPerfBackgroundLatchActive() {
 }
 
 FLASHMEM const char *midiPerfHeaderTitle() {
+  if (perfMode == PERF_MODE_TAPE_DUB) {
+    return "DUB:PERF";
+  }
   if (perfTarget < NUM_MIDI_TRACKS) {
     snprintf(perfHdrTitleBuf, sizeof(perfHdrTitleBuf), "M%u:PLAY", (unsigned)(perfTarget + 1));
   } else {
@@ -851,6 +1003,7 @@ FLASHMEM void invalidateMidiPerfOverlayCache() {
 }
 
 FLASHMEM void midiPerfStopAll() {
+  releaseAllDubMacros();
   groupPhysicallyHeld = false;
   groupLatched = false;
   activeGroupCount = 0;
@@ -872,10 +1025,16 @@ FLASHMEM void midiPerfStopAll() {
 }
 
 FLASHMEM void openMidiPerfOverlay(Page fromPage) {
+  releaseAllDubMacros();
   const bool keepBgLatch = groupLatched && activeGroupCount > 0;
   if (!keepBgLatch) {
     perfTarget = defaultPerfTargetForPage(fromPage);
     resetVoiceLeadRepeatState(true);
+    if (fromPage == Page::Audio || fromPage == Page::Master) {
+      perfMode = PERF_MODE_TAPE_DUB;
+    } else if (perfMode == PERF_MODE_TAPE_DUB) {
+      perfMode = PERF_MODE_COMPASS;
+    }
   }
 
   perfOpen = true;
@@ -898,6 +1057,7 @@ FLASHMEM void openMidiPerfOverlay(Page fromPage) {
 }
 
 FLASHMEM void closeMidiPerfOverlay(bool silenceLatched) {
+  releaseAllDubMacros();
   if (!perfOpen && !silenceLatched) return;
   perfOpen = false;
   perfSetupMode = false;
@@ -921,6 +1081,7 @@ FLASHMEM void closeMidiPerfOverlay(bool silenceLatched) {
 }
 
 FLASHMEM void midiPerfService() {
+  serviceMasterDubFxTails();
   // Automatically stop background latch if transport transitions from Running/CountIn/Wait to Stopped
   TransportMode tm = transport.mode;
   if (lastSeenTransportMode != TransportMode::Stopped && tm == TransportMode::Stopped) {
@@ -1468,6 +1629,7 @@ FLASHMEM void midiPerfToggleSetupMode() {
   if (!perfOpen) return;
   perfSetupMode = !perfSetupMode;
   if (perfSetupMode) {
+    releaseAllDubMacros();
     // Release unlatched physical holds cleanly when entering setup
     prevCompassTrigMask = 0;
     prevCompassDirMask = 0;
@@ -1636,7 +1798,7 @@ FLASHMEM void midiPerfSetupReset() {
 }
 
 FLASHMEM void midiPerfPlayLiveAdjust(int dx, int dy) {
-  if (!perfOpen || perfSetupMode) return;
+  if (!perfOpen || perfSetupMode || perfMode == PERF_MODE_TAPE_DUB) return;
   bool changed = false;
 
   if (dx != 0 && (perfMode == PERF_MODE_COMPASS || perfMode == PERF_MODE_6PAD_CHORD)) {
@@ -1713,6 +1875,8 @@ FLASHMEM void midiPerfHandleKeys(uint8_t pressed, uint8_t released, uint8_t now,
   }
   if (perfMode == PERF_MODE_COMPASS) {
     handleCompassPlayInput(now, ms);
+  } else if (perfMode == PERF_MODE_TAPE_DUB) {
+    handleDubPerformPlayInput(now);
   } else {
     handleSixPadPlayInput(pressed, released, now);
   }
@@ -1903,6 +2067,11 @@ FLASHMEM static void formatSixPadCell(int padIdx, bool shiftHeld,
   snprintf(outTag, tagSz, "%s", PAD_TAGS[padIdx]);
   outRom[0] = '\0';
 
+  if (perfMode == PERF_MODE_TAPE_DUB) {
+    snprintf(outVal, valSz, "%s", shiftHeld ? DUB_PAD_SHIFT_NAMES[padIdx] : DUB_PAD_NAMES[padIdx]);
+    return;
+  }
+
   if (perfMode == PERF_MODE_6PAD_CHORD) {
     int deg = 0;
     bool borr = false;
@@ -1936,7 +2105,9 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
                    ((uint64_t)musicRoot() << 24) | ((uint64_t)musicScale() << 29) |
                    ((uint64_t)perfFlavor << 35) | ((uint64_t)perfOctave << 40) |
                    ((uint64_t)perfTarget << 46));
-  hk = hashMix(hk, (uint64_t)perfInvMode | ((uint64_t)perfArtic << 8));
+  hk = hashMix(hk, (uint64_t)perfInvMode | ((uint64_t)perfArtic << 8) |
+                   ((uint64_t)dubHeldMask << 16) | ((uint64_t)dubIntenseMask << 24) |
+                   ((uint64_t)anyTrackArmed() << 32));
   for (int p = 0; p < PAD_COUNT; p++) {
     hk = hashMix(hk, (uint64_t)(uint8_t)(padHeldNote[p] + 2));
   }
@@ -1958,9 +2129,14 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
     char tag[8], rom[10], val[16];
     formatSixPadCell(padIdx, shiftHeld, tag, sizeof(tag), rom, sizeof(rom), val, sizeof(val));
     bool assigned = (val[0] != '\0');
-    bool hot = assigned && ((padHeldNote[padIdx] >= 0) ||
-               (lastActivePadIdx == padIdx && (groupPhysicallyHeld || groupLatched)));
-    drawPerfPadCell(s, x, w, rowH, tag, rom, val, false, hot, shiftHeld, false);
+    bool hot = (perfMode == PERF_MODE_TAPE_DUB)
+                   ? ((dubHeldMask & (1u << padIdx)) != 0)
+                   : (assigned && ((padHeldNote[padIdx] >= 0) ||
+                                   (lastActivePadIdx == padIdx && (groupPhysicallyHeld || groupLatched))));
+    bool padShift = (perfMode == PERF_MODE_TAPE_DUB && hot)
+                        ? ((dubIntenseMask & (1u << padIdx)) != 0)
+                        : shiftHeld;
+    drawPerfPadCell(s, x, w, rowH, tag, rom, val, false, hot, padShift, false);
   };
 
   if (rowIdx == 0) {
@@ -1972,13 +2148,18 @@ FLASHMEM static void drawSixPadRow(int rowIdx, int y, bool shiftHeld, bool full)
     drawPadBox(2, dpadW + SX(4), dpadW);       // RIGHT
     s.fillRect(infoX, 0, infoW, rowH, DARK);
     const char *bankStr = shiftHeld
-                              ? ((perfMode == PERF_MODE_6PAD_CHORD) ? "SHIFT:BORROWED" : "SHIFT:BANK2")
+                              ? ((perfMode == PERF_MODE_TAPE_DUB)   ? "SHIFT:INTENSE"
+                                 : (perfMode == PERF_MODE_6PAD_CHORD) ? "SHIFT:BORROWED"
+                                                                      : "SHIFT:BANK2")
                               : PERF_MODE_SHORT[perfMode % PERF_MODE_COUNT];
     s.drawText(infoX + SX(5), TY(rowH), bankStr, shiftHeld ? COLOR_WARN : ACCENT);
   } else {
     drawPadBox(3, SX(45), dpadW);              // DOWN centered below L/R
     s.fillRect(infoX, 0, infoW, rowH, DARK);
-    if (perfMode == PERF_MODE_6PAD_CHORD) {
+    if (perfMode == PERF_MODE_TAPE_DUB) {
+      const char *subTxt = anyTrackArmed() ? "REC: BRK/STUT OFF" : "HOLD: MOMENTARY";
+      s.drawText(infoX + SX(5), TY(rowH), subTxt, anyTrackArmed() ? COLOR_WARN : LIGHT);
+    } else if (perfMode == PERF_MODE_6PAD_CHORD) {
       const char *flvStr = musicChordFlavorName(perfFlavor);
       const char *invStr = musicPerfInvName(perfInvMode);
       const char *artStr = PERF_ARTIC_NAMES[perfArtic % PERF_ARTIC_COUNT];
@@ -2040,7 +2221,9 @@ FLASHMEM void drawMidiPerfOverlay(bool full) {
     const uint8_t effArtic = (!perfSetupMode && isNoteOrSmp && perfArtic == PERF_ARTIC_STRUM)
                                  ? (uint8_t)PERF_ARTIC_DIRECT
                                  : perfArtic;
-    if (perfMode == PERF_MODE_COMPASS && !perfSetupMode) {
+    if (perfMode == PERF_MODE_TAPE_DUB && !perfSetupMode) {
+      snprintf(ctxStr, sizeof(ctxStr), "TAPE DUB PERFORM | COMBINE PADS  PLAY:RUN");
+    } else if (perfMode == PERF_MODE_COMPASS && !perfSetupMode) {
       snprintf(ctxStr, sizeof(ctxStr), "%s %s OCT%d | OPT:BASS  EDT:CHORD",
                keyRName, musicScaleShortName(curS), (int)perfOctave);
     } else {
@@ -2093,8 +2276,46 @@ FLASHMEM void drawMidiPerfOverlay(bool full) {
     }
   }
 
-  // Bands 4 & 5: 3-Octave Live Mini-Keyboard Visualizer (21 white keys = 36 semitones)
-  {
+  // Bands 4 & 5: Live Dub Telemetry (6-DUB) or 3-Octave Mini-Keyboard Visualizer
+  if (perfMode == PERF_MODE_TAPE_DUB && !perfSetupMode) {
+    char spdLbl[16];
+    appFormatPlaybackSpeedLabel(spdLbl, sizeof(spdLbl), true);
+    char line4[56];
+    snprintf(line4, sizeof(line4), "SPD:%s | MTR:%s | OX:%s",
+             spdLbl, appTapeMotorModeLabel(transport.motorMode), tapeBoxLabel(false));
+    uint64_t k4 = hashStr(hashInit(), line4);
+    k4 = hashMix(k4, (uint64_t)transport.tapeBrakeHeld | ((uint64_t)transport.mode << 4));
+    if (full || k4 != prevPerfBandKey[4]) {
+      prevPerfBandKey[4] = k4;
+      Surface s(ovW, SY(24));
+      s.drawBox(PANEL, MID);
+      s.drawText(max(SX(4), (ovW - textWidth(line4)) / 2), TY(SY(24)), line4,
+                 transport.tapeBrakeHeld ? COLOR_WARN : INK);
+      s.blit(ovX, SY(150));
+    }
+
+    uint64_t k5 = hashMix(hashInit(), (uint64_t)dubHeldMask | ((uint64_t)dubIntenseMask << 8) | 0x5D0000ULL);
+    if (full || k5 != prevPerfBandKey[5]) {
+      prevPerfBandKey[5] = k5;
+      Surface s(ovW, SY(24));
+      s.fillRect(0, 0, ovW, SY(24), BG);
+      const int gap = SX(4);
+      const int pw = (ovW - 5 * gap) / 6;
+      const int ph = SY(18);
+      const int py = (SY(24) - ph) / 2;
+      for (int p = 0; p < PAD_COUNT; p++) {
+        const bool on = (dubHeldMask & (1u << p)) != 0;
+        const bool hi = (dubIntenseMask & (1u << p)) != 0;
+        const int bx = p * (pw + gap);
+        const int bw = (p == PAD_COUNT - 1) ? (ovW - bx) : pw;
+        uint16_t bg = on ? (hi ? COLOR_WARN : ACCENT) : PANEL;
+        uint16_t fg = on ? BG : DIM;
+        uint16_t bd = on ? INK : MID;
+        s.drawPill(bx, py, bw, ph, DUB_PILL_SHORT[p], fg, bg, bd);
+      }
+      s.blit(ovX, SY(174));
+    }
+  } else {
     int centerOct = (int)perfOctave;
     if (perfMode == PERF_MODE_6PAD_SMP) {
       int smpInst = resolvedSamplerInstForTarget(perfTarget);

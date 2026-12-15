@@ -513,6 +513,77 @@ constexpr bool testPhase3TripletQuantizeDelayAndChoke() {
 }
 static_assert(testPhase3TripletQuantizeDelayAndChoke(), "Phase 3 Triplet Quantize, BBD Delay & Choke tests failed");
 
+// ---- 7. Phase 4 Portable Character Features (P4.1 Varispeed, P4.2 Motor, P4.5 Declick & Bit-Pack) ----
+constexpr bool testPhase4VarispeedMotorAndDeclick() {
+  // Exact octave & unity 16.16 fixed-point ratios
+  if (looper::semitoneCentsToSpeedFp(0, 0, false) != 65536) return false;
+  if (looper::semitoneCentsToSpeedFp(0, 0, true)  != -65536) return false;
+  if (looper::semitoneCentsToSpeedFp(-12, 0, false) != 32768) return false;
+  if (looper::semitoneCentsToSpeedFp(12, 0, false)  != 131072) return false;
+  if (looper::semitoneCentsToSpeedFp(-12, 0, true)  != -32768) return false;
+  if (looper::semitoneCentsToSpeedFp(12, 0, true)   != -131072) return false;
+
+  // Strict monotonicity across -12..+12 semitones & fifth (+7 st = 2^(7/12) ~= 1.4983071)
+  int32_t prev = 0;
+  for (int st = -12; st <= 12; st++) {
+    int32_t cur = looper::semitoneCentsToSpeedFp(st, 0, false);
+    if (cur <= prev) return false;
+    prev = cur;
+  }
+  float fifthRatio = (float)looper::semitoneCentsToSpeedFp(7, 0, false) * (1.0f / 65536.0f);
+  if (cfabs(fifthRatio - 1.4983071f) > 2e-4f) return false;
+
+  // Armed recording speed validation (+/-0.50x, +/-1.00x, +/-2.00x only)
+  if (!looper::isValidRecordingSpeedFp(32768)  || !looper::isValidRecordingSpeedFp(-32768)) return false;
+  if (!looper::isValidRecordingSpeedFp(65536)  || !looper::isValidRecordingSpeedFp(-65536)) return false;
+  if (!looper::isValidRecordingSpeedFp(131072) || !looper::isValidRecordingSpeedFp(-131072)) return false;
+  if (looper::isValidRecordingSpeedFp(0) || looper::isValidRecordingSpeedFp(49152)) return false;
+  if (looper::isValidRecordingSpeedFp(196608) || looper::isValidRecordingSpeedFp(looper::semitoneCentsToSpeedFp(5, 0, false))) return false;
+
+  // Continuous anti-alias pre-decimation weight
+  if (looper::varispeedDecimWeightFp(32768u)  != 0.0f) return false;
+  if (looper::varispeedDecimWeightFp(65536u)  != 0.0f) return false;
+  if (cfabs(looper::varispeedDecimWeightFp(98304u)  - 0.125f) > 1e-6f) return false;
+  if (cfabs(looper::varispeedDecimWeightFp(131072u) - 0.25f)  > 1e-6f) return false;
+  if (cfabs(looper::varispeedDecimWeightFp(262144u) - 0.25f)  > 1e-6f) return false;
+
+  // Capstan motor slew & zero-overshoot convergence
+  if (looper::motorSlewStepPerSample(0u) != 0) return false;
+  if (looper::motorSlewStepPerSample(1u) != 23) return false;
+  if (looper::motorSlewStepPerSample(2u) != 7) return false;
+  if (looper::motorSlewStepPerSample(3u) != 4) return false;
+  if (looper::stepMotorSpeedFp(65536, 0, 0) != 0) return false;
+  if (looper::stepMotorSpeedFp(10, 0, 23) != 0) return false;
+  if (looper::stepMotorSpeedFp(-10, 0, 23) != 0) return false;
+  if (looper::stepMotorSpeedFp(100, 0, 23) != 77) return false;
+
+  // 32-sample linear step-residual micro-splice declicker
+  if (looper::applySpliceDeclickResidual(3200, 32u) != 3200) return false;
+  if (looper::applySpliceDeclickResidual(3200, 16u) != 1600) return false;
+  if (looper::applySpliceDeclickResidual(-3200, 16u) != -1600) return false;
+  if (looper::applySpliceDeclickResidual(3200, 0u) != 0) return false;
+
+  // DiskSongV3 high-nibble bit-packing round-trip (selectedAudioTrack & selectedMidiTrack)
+  for (uint8_t row = 0; row < 10; row++) {
+    for (uint8_t link = 0; link < 2; link++) {
+      for (uint8_t mot = 0; mot < 4; mot++) {
+        uint8_t encA = (uint8_t)((row & 0x0Fu) | ((link & 1u) << 4) | ((mot & 3u) << 5));
+        if ((encA & 0x0Fu) != row || ((encA >> 4) & 1u) != link || ((encA >> 5) & 3u) != mot) {
+          return false;
+        }
+      }
+    }
+    for (uint8_t ox = 0; ox < 3; ox++) {
+      uint8_t encM = (uint8_t)((row & 0x0Fu) | ((ox & 3u) << 4));
+      if ((encM & 0x0Fu) != row || ((encM >> 4) & 3u) != ox) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(testPhase4VarispeedMotorAndDeclick(), "Phase 4 varispeed, motor inertia, declick & bit-pack tests failed");
+
 } // namespace
 
 #ifndef __ARM_EABI__

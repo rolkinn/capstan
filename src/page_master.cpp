@@ -375,7 +375,9 @@ FLASHMEM static void masterDrawPage(bool full) {
         uint8_t pct = getMasterFxPct(ps, c);
         snprintf(valStr, sizeof(valStr), "%u%%", (unsigned)pct);
         lbl = masterFxLabel(c);
-        active = (pct > 0) || (c == MASTER_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE);
+        active = (pct > 0) ||
+                 (c == MASTER_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE) ||
+                 (c == MASTER_FX_TAPE && getTapeOxideMode() != TAPE_OXIDE_CHROME);
       } else {
         formatMasterEqValue(c, valStr, sizeof(valStr));
         lbl = masterEqLabel(c);
@@ -837,6 +839,13 @@ FLASHMEM static void masterOnEditPress(bool shiftHeld) {
     uiForceRedraw();
     return;
   }
+  if (col == MASTER_FX_TAPE) {
+    cycleTapeOxideMode();
+    saveSessionWhenIdle();
+    uiShowToast(tapeOxideToastLabel());
+    uiForceRedraw();
+    return;
+  }
   uint8_t cur = getMasterFxPct(ps, col);
   uint8_t next = (cur < 25)  ? 25
                : (cur < 50)  ? 50
@@ -932,6 +941,11 @@ FLASHMEM static void masterOnResetParam() {
       setDelaySubdiv(DLY_SUBDIV_FREE, bpm);
       saveSessionWhenIdle();
       uiShowToast(delaySubdivToastLabel());
+    } else if (col == MASTER_FX_TAPE && getMasterFxPct(songSettings(), col) == 0 &&
+               getTapeOxideMode() != TAPE_OXIDE_CHROME) {
+      setTapeOxideMode(TAPE_OXIDE_CHROME);
+      saveSessionWhenIdle();
+      uiShowToast(tapeOxideToastLabel());
     } else {
       setMasterFxPct(songSettings(), col, 0);
     }

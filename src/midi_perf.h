@@ -8,7 +8,8 @@ enum PerfOverlayMode : uint8_t {
   PERF_MODE_6PAD_CHORD = 1,
   PERF_MODE_6PAD_NOTE  = 2,
   PERF_MODE_6PAD_SMP   = 3,
-  PERF_MODE_COUNT      = 4
+  PERF_MODE_TAPE_DUB   = 4,
+  PERF_MODE_COUNT      = 5
 };
 
 enum PerfArticMode : uint8_t {

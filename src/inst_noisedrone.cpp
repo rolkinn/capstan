@@ -411,7 +411,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
   // Section 0: DRONE OSC parameters
   const uint8_t droneWave = constrain((int)p.op[0].wave, 0, NUM_ND_WAVES - 1);
   const float tuneSt = ndSynthTuneSemitones(p.op[0].ratioX100);
-  const float basePitchRatio = ndFastExp2f(tuneSt * (1.0f / 12.0f)) * (rt.pitchBendRatio * tunerRefRatio());
+  const float basePitchRatio = ndFastExp2f(tuneSt * (1.0f / 12.0f)) * (rt.pitchBendRatio * tunerRefRatio() * instVarispeedPitchRatio);
   const float baseDroneStepF = (float)v.baseStep * basePitchRatio;
   const float shapeNorm = constrain(constrain((int)p.op[0].feedback, 0, 100) * 0.01f + rt.modWheelBoost * 0.30f, 0.0f, 1.0f);
   const float subLvl = constrain((int)p.op[0].reserved[0], 0, 100) * 0.01f;

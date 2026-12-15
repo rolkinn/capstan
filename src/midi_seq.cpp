@@ -1322,15 +1322,15 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
   }
   uint32_t tf = transport.tapeFrame;
   TransportMode tm = transport.mode;
-  int8_t speedQ = transport.speedQuarter;
-  uint8_t subF = transport.subFrame;
+  int32_t speedFp = transport.curSpeedFp;
+  uint32_t subFp = transport.subFrameFp;
   bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
   uint32_t punchInF = transport.punchInFrame;
   uint32_t punchOutF = transport.punchOutFrame;
   uint32_t wrapNow = transport.loopWrapCount;
   restoreIrq(irq);
 
-  if (tm != TransportMode::Running || speedQ == 0) {
+  if (tm != TransportMode::Running || speedFp == 0) {
     if (!fromIsr) {
       uint32_t irqOut = saveIrq();
       seqEditDepth--;
@@ -1352,7 +1352,7 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
       return;
     }
     // Pure playback loop wrap: release active sequenced track notes and re-index immediately in ISR
-    const uint32_t wrapTick = framesToMidiTicks((speedQ < 0) ? punchOutF : punchInF, curBpm);
+    const uint32_t wrapTick = framesToMidiTicks((speedFp < 0) ? punchOutF : punchInF, curBpm);
     for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
       MidiTrack &mt = midiTracks[t];
       uint32_t snapMask[4];
@@ -1377,11 +1377,12 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
     lastSeenLoopWrapCount = wrapNow;
   }
 
-  const bool rev = (speedQ < 0);
+  const bool rev = (speedFp < 0);
+  const uint32_t absFp = (uint32_t)(rev ? -speedFp : speedFp);
   const uint32_t curTick = framesToMidiTicks(tf, curBpm);
   uint32_t lookaheadTick = curTick;
-  if (!rev && speedQ > 0) {
-    uint32_t spanFrames = (((uint32_t)AUDIO_BLOCK_SAMPLES * (uint32_t)speedQ + (uint32_t)subF) >> 2);
+  if (!rev && speedFp > 0) {
+    uint32_t spanFrames = (uint32_t)(((uint64_t)AUDIO_BLOCK_SAMPLES * (uint64_t)absFp + (uint64_t)subFp) >> 16);
     uint32_t lookaheadEndFrame = (spanFrames > 0u)
                                      ? min((uint32_t)MAX_REC_FRAMES, tf + spanFrames - 1u)
                                      : tf;
@@ -1472,7 +1473,7 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
           if (limitTick != curTick) {
             uint32_t evFrame = midiTicksToFrames(e.tick, curBpm);
             if (evFrame > tf) {
-              uint32_t off = ((evFrame - tf) * 4u) / (uint32_t)speedQ;
+              uint32_t off = (uint32_t)(((uint64_t)(evFrame - tf) << 16) / max(1u, absFp));
               sampleOff = (off < AUDIO_BLOCK_SAMPLES) ? (uint8_t)off : (uint8_t)(AUDIO_BLOCK_SAMPLES - 1u);
             }
           }
@@ -1515,9 +1516,9 @@ FLASHMEM static void drainMidiInputRing(float curBpm, int selectedMidiTrack, boo
     noteUserActivity();
   }
   const bool running = (transport.mode == TransportMode::Running);
-  const int8_t speedQ = transport.speedQuarter;
-  const bool rev = (speedQ < 0);
-  const bool canRecordSpeed = (speedQ == DEFAULT_SPEED_QUARTER || speedQ == REVERSE_1X_SPEED_QUARTER);
+  const int32_t speedFp = transport.targetSpeedFp;
+  const bool rev = (speedFp < 0);
+  const bool canRecordSpeed = isValidRecordingSpeedFp(speedFp);
   const uint32_t punchInTick = framesToMidiTicks(transport.punchInFrame, curBpm);
   const uint32_t punchOutTick = framesToMidiTicks(transport.punchOutFrame, curBpm);
   const uint32_t maxAllowedTick = framesToMidiTicks(MAX_REC_FRAMES, curBpm);

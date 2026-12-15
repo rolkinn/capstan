@@ -3680,8 +3680,9 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
 
   const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
   uint32_t stepFp = st.baseStepFp;
-  if (rt.pitchBendRatio != 1.0f) {
-    stepFp = max(1u, (uint32_t)((float)stepFp * rt.pitchBendRatio + 0.5f));
+  const float effPitch = rt.pitchBendRatio * instVarispeedPitchRatio;
+  if (effPitch != 1.0f) {
+    stepFp = (uint32_t)constrain((int64_t)((float)stepFp * effPitch + 0.5f), (int64_t)1, (int64_t)(8 * 65536));
   }
   static constexpr float SAMPLER_VOICE_BASE_GAIN = 1.0f;
   const float voiceGain = v.velScale * SAMPLER_VOICE_BASE_GAIN;

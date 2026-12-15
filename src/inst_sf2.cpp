@@ -3305,7 +3305,7 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
                           ? ((float)sv.modPitchCents * sv.modEnv)
                           : 0.0f;
   float totalTuneCents = (float)tuneX100 + sv.livePitchCents + vibCents + modEnvPitch;
-  float pitchMul = ((defOvrMask & SF2_DEF_OVR_PITCHWHEEL) == 0u) ? rt.pitchBendRatio : 1.0f;
+  float pitchMul = (((defOvrMask & SF2_DEF_OVR_PITCHWHEEL) == 0u) ? rt.pitchBendRatio : 1.0f) * instVarispeedPitchRatio;
   if (z.scaleTuning > 0u) {
     pitchMul *= tunerRefRatio();
   }

@@ -1169,16 +1169,10 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
         label = "<<";
         break;
       case TR_CELL_PLAY: {
-        int sqVal = (int)transport.speedQuarter;
-        int absQ = abs(sqVal);
-        int whole = absQ / 4;
-        int frac = (absQ % 4) * 25;
-        char speedTxt[12];
-        snprintf(speedTxt, sizeof(speedTxt), "%s%d.%02dX", (sqVal < 0) ? "-" : "", whole, frac);
         if (tm == TransportMode::Running) {
-          snprintf(playLabel, sizeof(playLabel), "%s", speedTxt);
+          appFormatPlaybackSpeedLabel(playLabel, sizeof(playLabel), false);
           label = playLabel;
-          bg = pageAccent;
+          bg = transport.spinDownStopping ? COLOR_WARN : pageAccent;
           fg = BG;
           if (sel) border = INK;
         } else if (tm == TransportMode::CountIn) {
@@ -1192,7 +1186,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           fg = BG;
           if (sel) border = INK;
         } else {
-          snprintf(playLabel, sizeof(playLabel), "%c %s", (sqVal < 0) ? '<' : '>', speedTxt);
+          appFormatPlaybackSpeedLabel(playLabel, sizeof(playLabel), true);
           label = playLabel;
         }
         break;
@@ -1364,12 +1358,17 @@ FLASHMEM static void drawClearTrackModal(bool full) {
   const int pillH = SY(16);
   const int pillY = max(1, (rowH - pillH) / 2);
 
-  // Row 0: Clear Track Recording
+  // Row 0: Undo/Redo Pass & Clear Track Recording
   {
     const int rowSel = (curRow == 0) ? curCol : -1;
+    const int trkIdx = clearTrackModalTrack();
+    const bool canUndo = !isMidi && storageCanUndoTapePass(trkIdx);
+    const bool isRedo = !isMidi && storageIsTapePassRedo(trkIdx);
     uint64_t k0 = hashMix(hashInit(), (uint64_t)pageAccent | ((uint64_t)(rowSel + 2) << 16) |
-                                      ((uint64_t)clearTrackModalTrack() << 24) |
-                                      ((uint64_t)isMidi << 32));
+                                      ((uint64_t)trkIdx << 24) |
+                                      ((uint64_t)isMidi << 32) |
+                                      ((uint64_t)canUndo << 33) |
+                                      ((uint64_t)isRedo << 34));
     k0 = hashMix(k0, (uint64_t)(confirmCol + 2));
     if (full || k0 != prevClearTrackRowKey[0]) {
       prevClearTrackRowKey[0] = k0;
@@ -1395,17 +1394,24 @@ FLASHMEM static void drawClearTrackModal(bool full) {
           s.drawPill(pillX[i], pillY, pillW, pillH, lbl, pFg, pBg, pBd);
         }
       } else {
-        s.drawText(SX(8), TY(rowH), "Clear track recording?", INK);
-        const bool sel = (rowSel == 0);
-        const bool isConfirm = (confirmCol == 0);
-        const char *lbl = isConfirm ? "SURE?" : "YES";
-        const int pillW = SX(48);
-        const int pillX = SX(254);
-        uint16_t pBg = sel ? (isConfirm ? COLOR_REC : COLOR_WARN)
-                           : (isConfirm ? COLOR_REC_DIM : PANEL);
-        uint16_t pFg = sel ? BG : (isConfirm ? COLOR_REC : INK);
-        uint16_t pBd = sel ? INK : (isConfirm ? COLOR_REC : MID);
-        s.drawPill(pillX, pillY, pillW, pillH, lbl, pFg, pBg, pBd);
+        char trkLbl[16];
+        snprintf(trkLbl, sizeof(trkLbl), "AUDIO A%d:", trkIdx + 1);
+        s.drawText(SX(8), TY(rowH), trkLbl, INK);
+        const bool selUndo = (rowSel == 0);
+        const char *undoLbl = isRedo ? "REDO PASS" : "UNDO PASS";
+        uint16_t uBg = selUndo ? (canUndo ? pageAccent : DARK) : (canUndo ? PANEL : BG);
+        uint16_t uFg = selUndo ? (canUndo ? BG : DIM) : (canUndo ? INK : MID);
+        uint16_t uBd = selUndo ? (canUndo ? INK : DIM) : (canUndo ? MID : DARK);
+        s.drawPill(SX(84), pillY, SX(112), pillH, undoLbl, uFg, uBg, uBd);
+
+        const bool selClr = (rowSel == 1);
+        const bool isConfirm = (confirmCol == 1);
+        const char *clrLbl = isConfirm ? "SURE?" : "CLEAR";
+        uint16_t cBg = selClr ? (isConfirm ? COLOR_REC : COLOR_WARN)
+                              : (isConfirm ? COLOR_REC_DIM : PANEL);
+        uint16_t cFg = selClr ? BG : (isConfirm ? COLOR_REC : INK);
+        uint16_t cBd = selClr ? INK : (isConfirm ? COLOR_REC : MID);
+        s.drawPill(SX(202), pillY, SX(100), pillH, clrLbl, cFg, cBg, cBd);
       }
       s.blit(ovX, baseY);
     }
@@ -1762,6 +1768,7 @@ FLASHMEM void uiRefresh() {
   static bool lastTypePresetOpen = false;
   static bool lastMidiBrowserOpen = false;
   static bool lastMidiGenOpen = false;
+  static bool lastBounceModalOpen = false;
   static bool lastPerfOverlayOpen = false;
   static bool lastHelpOpen = false;
   static uint8_t lastSongSubState = 0;
@@ -1790,6 +1797,7 @@ FLASHMEM void uiRefresh() {
   bool typePresetOpen = isTypePresetModalOpen() && (pg == Page::InstrumentType);
   bool midiBrowserOpen = isMidiClipBrowserOpen() && (pg == Page::Midi || pg == Page::Audio);
   bool midiGenOpen = isMidiGenModalOpen() && (pg == Page::Midi);
+  bool bounceModalOpen = isBounceSamplerModalOpen() && (pg == Page::Audio || pg == Page::Midi);
   bool perfOverlayOpen = isMidiPerfOverlayOpen();
   bool helpOpen = isHelpOverlayOpen();
   uint8_t songSubSt = (pg == Page::SongSettings)
@@ -1813,6 +1821,7 @@ FLASHMEM void uiRefresh() {
                        (sysMidiMapState != lastSysMidiMapState) ||
                        (typePresetOpen != lastTypePresetOpen) || (midiBrowserOpen != lastMidiBrowserOpen) ||
                        (midiGenOpen != lastMidiGenOpen) ||
+                       (bounceModalOpen != lastBounceModalOpen) ||
                        (perfOverlayOpen != lastPerfOverlayOpen) ||
                        (helpOpen != lastHelpOpen) ||
                        (songSubSt != lastSongSubState));
@@ -1851,6 +1860,7 @@ FLASHMEM void uiRefresh() {
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;
+    lastBounceModalOpen = bounceModalOpen;
     lastPerfOverlayOpen = perfOverlayOpen;
     lastHelpOpen = helpOpen;
     lastSongSubState = songSubSt;
@@ -1863,7 +1873,7 @@ FLASHMEM void uiRefresh() {
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || (sysPresetsState != 0) || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || (sysMidiMapState != 0) || typePresetOpen ||
-          midiBrowserOpen || midiGenOpen || perfOverlayOpen || (songSubSt != 0);
+          midiBrowserOpen || midiGenOpen || bounceModalOpen || perfOverlayOpen || (songSubSt != 0);
       if (hasModalOrSubview) {
         uiClearRegionStreaming(SY(24), SCREEN_H - SY(24), BG);
       } else {
@@ -1892,6 +1902,7 @@ FLASHMEM void uiRefresh() {
     lastTypePresetOpen = typePresetOpen;
     lastMidiBrowserOpen = midiBrowserOpen;
     lastMidiGenOpen = midiGenOpen;
+    lastBounceModalOpen = bounceModalOpen;
     lastPerfOverlayOpen = perfOverlayOpen;
     lastHelpOpen = helpOpen;
     lastSongSubState = songSubSt;
@@ -1959,6 +1970,11 @@ FLASHMEM void uiRefresh() {
     drawClearTrackModal(pageOrScreenChanged || modalChanged);
   } else if (midiGenOpen) {
     drawMidiGenModal(pageOrScreenChanged || modalChanged);
+  } else if (bounceModalOpen) {
+    if ((pageOrScreenChanged || modalChanged) && ops.drawPage) {
+      ops.drawPage(true);
+    }
+    drawBounceSamplerModal(pageOrScreenChanged || modalChanged);
   } else if (midiBrowserOpen) {
     drawMidiClipBrowserModal(pageOrScreenChanged || modalChanged);
   } else if (teModalOpen) {

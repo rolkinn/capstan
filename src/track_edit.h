@@ -29,9 +29,10 @@ enum TrackEditOpId : uint8_t {
   TE_OP_CLR_NOTES   = 13,
   TE_OP_CLR_CC_PB   = 14,
   TE_OP_CLR_ALL     = 15,
-  TE_OP_EXPORT_CLIP = 16,
-  TE_OP_LOAD_CLIP   = 17,
-  TE_OP_COUNT       = 18
+  TE_OP_EXPORT_CLIP    = 16,
+  TE_OP_LOAD_CLIP      = 17,
+  TE_OP_BOUNCE_SAMPLER = 18,
+  TE_OP_COUNT          = 19
 };
 
 struct TrackEditContext {
@@ -79,5 +80,14 @@ void trackEditModalEditPress();
 // Rendering & cache invalidation
 void invalidateTrackEditOverlayCache();
 void invalidateMidiClipBrowserCache();
+void invalidateBounceSamplerModalCache();
 void drawTrackEditOverlay(bool full);
 void drawMidiClipBrowserModal(bool full);
+
+// Direct "Bounce Loop to Sampler Key" & 4/8/16 Auto-Chopper Modal (P4.3)
+bool isBounceSamplerModalOpen();
+void closeBounceSamplerModal();
+void bounceSamplerModalDir(uint8_t dir);
+void bounceSamplerModalAdjust(int dx, int dy);
+void bounceSamplerModalConfirm();
+void drawBounceSamplerModal(bool full);

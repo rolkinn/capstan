@@ -606,7 +606,21 @@ FLASHMEM static bool loadSystemSettingsFromDisk() {
   constexpr int MIN_V5_SIZE = 4 + 2 + (int)sizeof(LegacySystemSettingsV4) + 1;
   if (ver == 5 && rd >= MIN_V5_SIZE) {
     DiskSystem ds{};
-    memcpy(&ds, chunk, min((size_t)rd, sizeof(DiskSystem)));
+    constexpr size_t LEGACY_V5_164_EXT = 164u - (size_t)LEGACY_MIDI_TARGET_COUNT_V5;
+    constexpr size_t LEGACY_V5_164_PRESET_OFF =
+        offsetof(DiskSystem, globalMidiMapExt) + LEGACY_V5_164_EXT * sizeof(MidiCcMapEntry);
+    constexpr size_t LEGACY_V5_164_SIZE =
+        LEGACY_V5_164_PRESET_OFF + sizeof(ds.activeMidiMapPreset);
+    if ((size_t)rd == LEGACY_V5_164_SIZE) {
+      // Pre-Phase4 SYSTEM.DAT v5 (164 global MIDI targets before MIDI_TGT_TAPE_BRAKE):
+      // copy the 75 legacy ext entries and preserve activeMidiMapPreset at its 351-byte offset.
+      memcpy(&ds, chunk, LEGACY_V5_164_PRESET_OFF);
+      memcpy(ds.activeMidiMapPreset,
+             reinterpret_cast<const uint8_t *>(chunk) + LEGACY_V5_164_PRESET_OFF,
+             sizeof(ds.activeMidiMapPreset));
+    } else {
+      memcpy(&ds, chunk, min((size_t)rd, sizeof(DiskSystem)));
+    }
     ss.brightness = (uint8_t)constrain((int)ds.ss.brightness, (int)MIN_BRIGHTNESS, (int)MAX_BRIGHTNESS);
     ss.metroVolume = (uint8_t)constrain((int)ds.ss.metroVolume, 0, (int)VOLUME_MAX);
     savedUsbChargeOffEnc = (ds.usbChargeOffEnc != 0) ? 1u : 0u;
@@ -1389,6 +1403,7 @@ FLASHMEM static void resetSongToDefaults() {
   ps.masterDelay = 0;
   ps.masterDelayFeedback = 0;
   setDelaySubdiv(DLY_SUBDIV_FREE, DEFAULT_BPM, true);
+  setTapeOxideMode(TAPE_OXIDE_CHROME);
   ps.masterReverb = 0;
   ps.masterTape = 0;
   ps.masterComp = 0;
@@ -1418,7 +1433,18 @@ FLASHMEM static void resetSongToDefaults() {
   bpm = ps.bpm;
   transport.spb = spbForBpm(ps.bpm);
   transport.speedQuarter = DEFAULT_SPEED_QUARTER;
+  transport.targetSpeedFp = SPEED_FP_ONE;
+  transport.curSpeedFp = SPEED_FP_ONE;
   transport.subFrame = 0;
+  transport.subFrameFp = 0;
+  transport.motorMode = TapeMotorMode::Instant;
+  transport.varispeedPitchLink = false;
+  transport.tapeBrakeHeld = false;
+  transport.tapeBrakeFastOverride = false;
+  transport.spinDownStopping = false;
+  transport.spinDownDone = false;
+  instVarispeedPitchRatio = 1.0f;
+  ::appResetVarispeedUiState();
   transport.punchEnabled = ps.punchEnabled;
   transport.loopEnabled = ps.loopEnabled;
   transport.punchInFrame = ps.punchInFrame;
@@ -1463,6 +1489,7 @@ FLASHMEM static void resetSongToDefaults() {
 }
 
 static void drainRecordingBuffer(bool flushAll);
+static void finalizeTapeUndoPass();
 
 // Copy up to `numBytes` from `srcPath` to `dstPath` using RAM1 `chunk[]`
 FLASHMEM static bool copyFileChunked(const char *srcPath, const char *dstPath, uint64_t numBytes) {
@@ -1544,7 +1571,8 @@ FLASHMEM static void copySongSubfolder(const char *srcFolder, const char *dstFol
         }
         cDir.close();
       }
-    } else if (fSize > 0 && !(skipTrackStems && isTrackStemWavName(fName))) {
+    } else if (fSize > 0 &&
+               !(skipTrackStems && (isTrackStemWavName(fName) || strcasecmp(fName, "_UNDO.TMP") == 0))) {
       char sFile[176], dFile[176];
       snprintf(sFile, sizeof(sFile), "%s/%s", srcSub, fName);
       snprintf(dFile, sizeof(dFile), "%s/%s", dstSub, fName);
@@ -1852,8 +1880,13 @@ FLASHMEM bool saveSongAs(const char *newName) {
   sp.structBytes = (uint16_t)sizeof(DiskSongV3);
   sp.ps = songSettings();
   sp.tapeFrame = transport.tapeFrame;
-  sp.selectedAudioTrack = (uint8_t)constrain(audioRow, 0, PAGE_ROWS - 1);
-  sp.selectedMidiTrack = (uint8_t)constrain(midiRow, 0, PAGE_ROWS - 1);
+  const uint8_t aRowNib   = (uint8_t)(constrain(audioRow, 0, PAGE_ROWS - 1) & 0x0Fu);
+  const uint8_t vsLinkBit = transport.varispeedPitchLink ? 0x10u : 0x00u;
+  const uint8_t motorBits = (uint8_t)(((uint8_t)transport.motorMode & 0x03u) << 5);
+  sp.selectedAudioTrack = (uint8_t)(aRowNib | vsLinkBit | motorBits);
+  const uint8_t mRowNib  = (uint8_t)(constrain(midiRow, 0, PAGE_ROWS - 1) & 0x0Fu);
+  const uint8_t oxBits   = (uint8_t)(((uint8_t)getTapeOxideMode() & 0x03u) << 4);
+  sp.selectedMidiTrack = (uint8_t)(mRowNib | oxBits);
   sp.tunerRefTenthsEnc = tunerRefTenths();
   sp.inputFx = audioInputFxParams();
   sp.inputVol = (uint8_t)constrain((int)getAudioInputVolume(), 0, VOLUME_MAX);
@@ -1939,6 +1972,7 @@ FLASHMEM static void closeAllAudioTrackFiles(bool syncFirst = false) {
 }
 
 FLASHMEM static void discardUnsavedSessionChanges(const char *incomingFolder = nullptr) {
+  storageClearTapeUndoState();
   storageCancelSamplerKeyRecord();
   storageDiscardPendingSamplerKeyRecord();
   closeAllAudioTrackFiles(false);
@@ -1965,6 +1999,7 @@ FLASHMEM bool loadSongByName(const char *name) {
 
   // Stop transport WITHOUT auto-saving
   storageStopTransport();
+  storageClearTapeUndoState();
   discardUnsavedSessionChanges(clean);
 
   storageForget();
@@ -1985,8 +2020,13 @@ FLASHMEM bool loadSongByName(const char *name) {
     ps = sp.ps;
     setTunerRefTenths(sp.tunerRefTenthsEnc);
     restoredTapeFrame = min(sp.tapeFrame, MAX_REC_FRAMES);
-    audioRow = constrain((int)sp.selectedAudioTrack, 0, PAGE_ROWS - 1);
-    midiRow = constrain((int)sp.selectedMidiTrack, 0, PAGE_ROWS - 1);
+    audioRow = constrain((int)(sp.selectedAudioTrack & 0x0Fu), 0, PAGE_ROWS - 1);
+    transport.varispeedPitchLink = ((sp.selectedAudioTrack & 0x10u) != 0u);
+    const uint8_t rawMotor = (uint8_t)((sp.selectedAudioTrack >> 5) & 0x03u);
+    transport.motorMode = (TapeMotorMode)min((int)rawMotor, (int)TapeMotorMode::Brake450ms);
+    midiRow = constrain((int)(sp.selectedMidiTrack & 0x0Fu), 0, PAGE_ROWS - 1);
+    const uint8_t rawOxide = (uint8_t)((sp.selectedMidiTrack >> 4) & 0x03u);
+    setTapeOxideMode(rawOxide);
     syncAudioScroll();
     syncMidiScroll();
     for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
@@ -2115,7 +2155,16 @@ FLASHMEM bool loadSongByName(const char *name) {
   bpm = ps.bpm;
   transport.spb = spbForBpm(ps.bpm);
   transport.speedQuarter = DEFAULT_SPEED_QUARTER;
+  transport.targetSpeedFp = SPEED_FP_ONE;
+  transport.curSpeedFp = SPEED_FP_ONE;
   transport.subFrame = 0;
+  transport.subFrameFp = 0;
+  transport.tapeBrakeHeld = false;
+  transport.tapeBrakeFastOverride = false;
+  transport.spinDownStopping = false;
+  transport.spinDownDone = false;
+  instVarispeedPitchRatio = 1.0f;
+  ::appResetVarispeedUiState();
   transport.punchEnabled = ps.punchEnabled;
   transport.loopEnabled = ps.loopEnabled;
   transport.punchInFrame = ps.punchInFrame;
@@ -2211,6 +2260,7 @@ FLASHMEM bool loadSong(int slot) {
 
 FLASHMEM bool createNewSong() {
   storageStopTransport();
+  storageClearTapeUndoState();
   discardUnsavedSessionChanges(nullptr);
 
   storageForget();
@@ -2238,6 +2288,7 @@ FLASHMEM bool deleteSongByName(const char *name) {
   bool isCurrent = (strcasecmp(clean, activeSongName) == 0);
   if (isCurrent) {
     storageStopTransport();
+    storageClearTapeUndoState();
     for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
       Track &tr = tracks[t];
       noInterrupts();
@@ -2284,6 +2335,9 @@ FLASHMEM void clearAudioTrack(int t) {
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
   }
+  if (storageCanUndoTapePass(t)) {
+    storageClearTapeUndoState();
+  }
   Track &tr = tracks[t];
   noInterrupts();
   tr.live = false;
@@ -2293,6 +2347,11 @@ FLASHMEM void clearAudioTrack(int t) {
   tr.head = tr.tail = 0;
   tr.peakL = 0.0f;
   tr.peakR = 0.0f;
+  tr.lastPlayL = 0.0f;
+  tr.lastPlayR = 0.0f;
+  tr.spliceDeltaL = 0.0f;
+  tr.spliceDeltaR = 0.0f;
+  tr.spliceRem = 0;
   memset(tr.curMix, 0, sizeof(tr.curMix));
   interrupts();
   resetAudioTrackFxState(t);
@@ -2427,6 +2486,9 @@ FLASHMEM bool storagePasteAudioClipToTrack(int dstTrack, uint32_t destStartFrame
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
   }
+  if (storageCanUndoTapePass(dstTrack)) {
+    storageClearTapeUndoState();
+  }
 
   FsFile clipFile = SD.sdfs.open(AUDIO_CLIP_PATH, O_RDONLY);
   if (!clipFile.isOpen()) return false;
@@ -2523,6 +2585,9 @@ FLASHMEM bool storageReverseAudioRegion(int t, uint32_t startFrame, uint32_t end
   Track &tr = tracks[t];
   if (tr.recordedFrames == 0 || startFrame >= tr.recordedFrames) {
     return true;
+  }
+  if (storageCanUndoTapePass(t)) {
+    storageClearTapeUndoState();
   }
   if (endFrame - startFrame <= 1u) {
     return true;
@@ -2940,6 +3005,9 @@ FLASHMEM bool storageDeleteAudioRegion(int t, uint32_t startFrame, uint32_t endF
   if (tr.recordedFrames == 0 || startFrame >= tr.recordedFrames) {
     return true;
   }
+  if (storageCanUndoTapePass(t)) {
+    storageClearTapeUndoState();
+  }
 
   uint32_t delEnd = min(endFrame, tr.recordedFrames);
   if (startFrame == 0 && delEnd >= tr.recordedFrames) {
@@ -2980,6 +3048,9 @@ FLASHMEM bool storageCropAudioRegion(int t, uint32_t startFrame, uint32_t endFra
   Track &tr = tracks[t];
   if (tr.recordedFrames == 0) {
     return true;
+  }
+  if (storageCanUndoTapePass(t)) {
+    storageClearTapeUndoState();
   }
   if (startFrame >= tr.recordedFrames) {
     clearAudioTrack(t);
@@ -3031,6 +3102,9 @@ FLASHMEM bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFra
   if (startFrame == 0 && endFrame >= tr.recordedFrames) {
     clearAudioTrack(t);
     return true;
+  }
+  if (storageCanUndoTapePass(t)) {
+    storageClearTapeUndoState();
   }
 
   bool ok = true;
@@ -3116,10 +3190,10 @@ FLASHMEM static void fillTrackRing(int t, int maxChunks) {
   Track &tr = tracks[t];
   const uint32_t bpf = audioTrackBytesPerFrame(t);
   const bool isMono = isAudioTrackMono(t);
-  const int8_t sq = transport.speedQuarter;
-  const bool rev = (sq < 0);
-  const uint32_t absQ = (uint32_t)(rev ? -sq : sq);
-  const bool scrubMode = (absQ > 8u);
+  const int32_t spFp = transport.targetSpeedFp;
+  const bool rev = (spFp < 0);
+  const uint32_t absFp = (uint32_t)(rev ? -spFp : spFp);
+  const bool scrubMode = (absFp > (uint32_t)SPEED_FP_DOUBLE);
   constexpr uint32_t SCRUB_GRAIN_FRAMES = 1024;
   const uint32_t maxBlock = scrubMode ? SCRUB_GRAIN_FRAMES : CHUNK_FRAMES;
   const int maxIters = scrubMode ? (maxChunks * 4) : maxChunks;
@@ -3176,7 +3250,7 @@ FLASHMEM static void fillTrackRing(int t, int maxChunks) {
       __asm__ volatile("" ::: "memory");
       tr.head = h + n;
 
-      const uint32_t stepFile = scrubMode ? max(n, (n * absQ) >> 3) : n;
+      const uint32_t stepFile = scrubMode ? max(n, (uint32_t)(((uint64_t)n * absFp) >> 17)) : n;
       if (loopOn && tr.fileFrame < transport.punchOutFrame &&
           tr.fileFrame + stepFile >= transport.punchOutFrame) {
         tr.fileFrame = transport.punchInFrame;
@@ -3255,7 +3329,7 @@ FLASHMEM static void fillTrackRing(int t, int maxChunks) {
       __asm__ volatile("" ::: "memory");
       tr.head = h + n;
 
-      const uint32_t stepFile = scrubMode ? max(n, (n * absQ) >> 3) : n;
+      const uint32_t stepFile = scrubMode ? max(n, (uint32_t)(((uint64_t)n * absFp) >> 17)) : n;
       if (loopOn && tr.fileFrame >= transport.punchInFrame &&
           (tr.fileFrame - transport.punchInFrame) < stepFile) {
         tr.fileFrame = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
@@ -3281,6 +3355,11 @@ FLASHMEM void prefillTrackStreams(uint32_t fromTapeFrame) {
     memset(tr.curMix, 0, sizeof(tr.curMix));
     tr.prevRingL[0] = tr.prevRingL[1] = 0;
     tr.prevRingR[0] = tr.prevRingR[1] = 0;
+    tr.lastPlayL = 0.0f;
+    tr.lastPlayR = 0.0f;
+    tr.spliceDeltaL = 0.0f;
+    tr.spliceDeltaR = 0.0f;
+    tr.spliceRem = 0;
     interrupts();
     tr.fileFrame = fromTapeFrame;
     if (tr.recordedFrames > 0 || tr.armMode != ArmMode::Off) {
@@ -3342,6 +3421,7 @@ FLASHMEM void storageSeekTape(uint32_t tapeFrame) {
   }
   if (wasRecWindow || recording.windowExited) {
     drainRecordingBuffer(true);
+    finalizeTapeUndoPass();
     int recTrk = recording.track;
     if (recTrk >= 0 && tracks[recTrk].file.isOpen() && tracks[recTrk].recordedFrames > 0) {
       writeWavHeader(tracks[recTrk].file, tracks[recTrk].recordedFrames, recTrk);
@@ -3351,15 +3431,21 @@ FLASHMEM void storageSeekTape(uint32_t tapeFrame) {
   }
 
   uint32_t safeSpb = max(1u, spbForBpm(bpm));
+  const int32_t spFp = transport.targetSpeedFp;
+  const uint32_t absFp = (uint32_t)(spFp < 0 ? -spFp : spFp);
   noInterrupts();
   transport.tapeFrame = tapeFrame;
   transport.subFrame = 0;
+  transport.subFrameFp = 0;
   transport.spb = safeSpb;
   transport.beat = (int32_t)(tapeFrame / safeSpb);
-  transport.sampleInBeat = computeSampleInBeat(tapeFrame, safeSpb, transport.speedQuarter < 0);
+  transport.sampleInBeat = computeSampleInBeat(tapeFrame, safeSpb, spFp < 0);
   transport.clockGridDirty = true;
   if (recording.track >= 0 && recording.mode != Recording::Idle) {
-    recording.reverse = (transport.speedQuarter < 0);
+    recording.reverse = (spFp < 0);
+    recording.speedRateMode = (absFp == (uint32_t)SPEED_FP_HALF) ? 1u
+                            : ((absFp == (uint32_t)SPEED_FP_DOUBLE) ? 2u : 0u);
+    recording.hasPrevPackedSample = false;
     recording.startTapeFrame = tapeFrame;
     recording.writeTapeFrame = tapeFrame;
     recording.readNow = transport.now;
@@ -3380,42 +3466,69 @@ FLASHMEM void storageSeekTape(uint32_t tapeFrame) {
   }
 }
 
-FLASHMEM void storageSetPlaybackSpeedQuarter(int8_t speedQuarter) {
-  if (speedQuarter < MIN_SPEED_QUARTER) speedQuarter = MIN_SPEED_QUARTER;
-  if (speedQuarter > MAX_SPEED_QUARTER) speedQuarter = MAX_SPEED_QUARTER;
-  int8_t oldQ = transport.speedQuarter;
-  if (speedQuarter == oldQ) return;
+FLASHMEM void storageSetPlaybackSpeedFp(int32_t speedFp) {
+  if (speedFp < -SPEED_FP_MAX) speedFp = -SPEED_FP_MAX;
+  if (speedFp > SPEED_FP_MAX) speedFp = SPEED_FP_MAX;
+  const int32_t oldFp = transport.targetSpeedFp;
+  const int8_t newQ = speedFpToNearestQuarter(speedFp);
+  if (speedFp == oldFp && transport.speedQuarter == newQ) return;
 
   if (transport.mode != TransportMode::Running) {
     noInterrupts();
-    transport.speedQuarter = speedQuarter;
+    transport.targetSpeedFp = speedFp;
+    transport.curSpeedFp = speedFp;
+    transport.speedQuarter = newQ;
+    transport.subFrameFp = 0;
     transport.subFrame = 0;
     interrupts();
     return;
   }
 
-  if ((oldQ > 0 && speedQuarter > 0) || (oldQ < 0 && speedQuarter < 0)) {
-    const bool wasScrub = (abs((int)oldQ) > 8);
-    const bool nowScrub = (abs((int)speedQuarter) > 8);
+  if ((oldFp > 0 && speedFp > 0) || (oldFp < 0 && speedFp < 0)) {
+    const uint32_t oldAbs = (uint32_t)(oldFp < 0 ? -oldFp : oldFp);
+    const uint32_t newAbs = (uint32_t)(speedFp < 0 ? -speedFp : speedFp);
+    const bool wasScrub = (oldAbs > (uint32_t)SPEED_FP_DOUBLE);
+    const bool nowScrub = (newAbs > (uint32_t)SPEED_FP_DOUBLE);
     noInterrupts();
-    transport.speedQuarter = speedQuarter;
+    transport.targetSpeedFp = speedFp;
+    transport.speedQuarter = newQ;
+    if (wasScrub != nowScrub ||
+        transport.motorMode == TapeMotorMode::Instant ||
+        recording.mode != Recording::Idle || masterExportActive) {
+      transport.curSpeedFp = speedFp;
+    }
     interrupts();
     if (wasScrub != nowScrub) {
       prefillTrackStreams(transport.tapeFrame);
     }
-  } else if (speedQuarter == 0) {
+  } else if (speedFp == 0) {
     noInterrupts();
+    transport.targetSpeedFp = 0;
     transport.speedQuarter = 0;
+    if (transport.motorMode == TapeMotorMode::Instant ||
+        recording.mode != Recording::Idle || masterExportActive) {
+      transport.curSpeedFp = 0;
+    }
+    transport.subFrameFp = 0;
     transport.subFrame = 0;
     interrupts();
     midiSeqAllNotesOff();
   } else {
     noInterrupts();
-    transport.speedQuarter = speedQuarter;
+    transport.targetSpeedFp = speedFp;
+    transport.curSpeedFp = speedFp;
+    transport.speedQuarter = newQ;
+    transport.subFrameFp = 0;
     transport.subFrame = 0;
     interrupts();
     storageSeekTape(transport.tapeFrame);
   }
+}
+
+FLASHMEM void storageSetPlaybackSpeedQuarter(int8_t speedQuarter) {
+  if (speedQuarter < MIN_SPEED_QUARTER) speedQuarter = MIN_SPEED_QUARTER;
+  if (speedQuarter > MAX_SPEED_QUARTER) speedQuarter = MAX_SPEED_QUARTER;
+  storageSetPlaybackSpeedFp(speedQuarterToFp(speedQuarter));
 }
 
 FLASHMEM static void ensureTrackWavOpen(int recTrk) {
@@ -3453,7 +3566,13 @@ FLASHMEM static void armRecordingStateForTrack(int recTrk, uint32_t tf) {
     recording.autoMute = autoMute;
     recording.prevWasMuted = (tracks[recTrk].state == TrackState::Muted);
     recording.monoInput = tracks[recTrk].monoInput;
-    recording.reverse = (transport.speedQuarter < 0);
+    const int32_t spFp = transport.targetSpeedFp;
+    const uint32_t absFp = (uint32_t)(spFp < 0 ? -spFp : spFp);
+    recording.reverse = (spFp < 0);
+    recording.speedRateMode = (absFp == (uint32_t)SPEED_FP_HALF) ? 1u
+                            : ((absFp == (uint32_t)SPEED_FP_DOUBLE) ? 2u : 0u);
+    recording.prevPackedSample = 0;
+    recording.hasPrevPackedSample = false;
     if (autoMute) {
       tracks[recTrk].state = TrackState::Muted;
     }
@@ -3508,7 +3627,12 @@ FLASHMEM void storageSyncArmedAudioTrack() {
     recording.src = newSrc;
     recording.autoMute = newAutoMute;
     recording.monoInput = tracks[newRecTrk].monoInput;
-    recording.reverse = (transport.speedQuarter < 0);
+    const int32_t spFp = transport.targetSpeedFp;
+    const uint32_t absFp = (uint32_t)(spFp < 0 ? -spFp : spFp);
+    recording.reverse = (spFp < 0);
+    recording.speedRateMode = (absFp == (uint32_t)SPEED_FP_HALF) ? 1u
+                            : ((absFp == (uint32_t)SPEED_FP_DOUBLE) ? 2u : 0u);
+    recording.hasPrevPackedSample = false;
     if (recording.mode == Recording::Idle) {
       recording.startTapeFrame = transport.tapeFrame;
       recording.writeTapeFrame = transport.tapeFrame;
@@ -3532,6 +3656,7 @@ FLASHMEM void storageSyncArmedAudioTrack() {
     }
     interrupts();
     drainRecordingBuffer(true);
+    finalizeTapeUndoPass();
     if (tracks[oldRecTrk].file.isOpen()) {
       if (tracks[oldRecTrk].recordedFrames > 0) {
         finalizeTrackWavFile(tracks[oldRecTrk].file, tracks[oldRecTrk].recordedFrames, oldRecTrk);
@@ -3581,7 +3706,7 @@ FLASHMEM void storageSyncArmedAudioTrack() {
         uint32_t curTf = transport.tapeFrame;
         transport.spb = safeSpb;
         transport.beat = (int32_t)(curTf / safeSpb);
-        transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.speedQuarter < 0);
+        transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.targetSpeedFp < 0);
         transport.clockGridDirty = true;
         transport.mode = TransportMode::Running;
         transport.running = true;
@@ -3600,7 +3725,7 @@ FLASHMEM void storageSyncLoopState() {
   transport.punchOutFrame = ps.punchOutFrame;
   if (transport.mode == TransportMode::Running) {
     if (ps.loopEnabled && ps.punchOutFrame > ps.punchInFrame) {
-      if (transport.speedQuarter < 0) {
+      if (transport.targetSpeedFp < 0) {
         if (transport.tapeFrame < ps.punchInFrame || transport.tapeFrame >= ps.punchOutFrame) {
           storageSeekTape(ps.punchOutFrame > 0 ? (ps.punchOutFrame - 1u) : 0u);
           return;
@@ -3610,6 +3735,74 @@ FLASHMEM void storageSyncLoopState() {
         return;
       }
     }
+    prefillTrackStreams(transport.tapeFrame);
+  }
+}
+
+static bool liveStutterActive = false;
+static bool liveStutterOrigLoop = false;
+static bool liveStutterOrigPunch = false;
+static uint32_t liveStutterOrigIn = 0;
+static uint32_t liveStutterOrigOut = 0;
+
+FLASHMEM bool storageEngageLiveStutter(uint32_t stutterFrames) {
+  if (transport.mode != TransportMode::Running ||
+      recording.mode != Recording::Idle ||
+      ::anyTrackArmed()) {
+    return false;
+  }
+  const uint32_t len = max(256u, min(stutterFrames, (uint32_t)STREAM_FRAMES));
+  const bool rev = (transport.targetSpeedFp < 0);
+  uint32_t tf = transport.tapeFrame;
+  uint32_t sIn = 0, sOut = len;
+  if (!rev) {
+    sIn = min(tf, (uint32_t)MAX_REC_FRAMES - 256u);
+    sOut = min((uint32_t)MAX_REC_FRAMES, sIn + len);
+    if (sOut <= sIn) return false;
+  } else {
+    sOut = max(256u, min((uint32_t)MAX_REC_FRAMES, tf + 1u));
+    sIn = (sOut > len) ? (sOut - len) : 0u;
+    if (sOut <= sIn) return false;
+  }
+
+  if (!liveStutterActive) {
+    liveStutterOrigLoop = transport.loopEnabled;
+    liveStutterOrigPunch = transport.punchEnabled;
+    liveStutterOrigIn = transport.punchInFrame;
+    liveStutterOrigOut = transport.punchOutFrame;
+    liveStutterActive = true;
+  }
+
+  const uint32_t span = sOut - sIn;
+  noInterrupts();
+  transport.loopEnabled = true;
+  transport.punchEnabled = false;
+  transport.punchInFrame = sIn;
+  transport.punchOutFrame = sOut;
+  // Trim any already pre-buffered ring frames beyond `span` so the loop wraps immediately with zero dropout
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    Track &tr = tracks[t];
+    if (!tr.live) continue;
+    uint32_t queued = tr.head - tr.tail;
+    if (queued > span) {
+      tr.head = tr.tail + span;
+      tr.fileFrame = rev ? (sOut - 1u) : sIn;
+    }
+  }
+  interrupts();
+  return true;
+}
+
+FLASHMEM void storageReleaseLiveStutter() {
+  if (!liveStutterActive) return;
+  liveStutterActive = false;
+  noInterrupts();
+  transport.loopEnabled = liveStutterOrigLoop;
+  transport.punchEnabled = liveStutterOrigPunch;
+  transport.punchInFrame = liveStutterOrigIn;
+  transport.punchOutFrame = liveStutterOrigOut;
+  interrupts();
+  if (transport.mode == TransportMode::Running) {
     prefillTrackStreams(transport.tapeFrame);
   }
 }
@@ -3630,15 +3823,13 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
     }
   }
   bool anyArmed = (recTrk >= 0) || midiArmed;
-  if (anyArmed &&
-      transport.speedQuarter != DEFAULT_SPEED_QUARTER &&
-      transport.speedQuarter != REVERSE_1X_SPEED_QUARTER) {
-    transport.speedQuarter = DEFAULT_SPEED_QUARTER;
+  if (anyArmed && !isValidRecordingSpeedFp(transport.targetSpeedFp)) {
+    ::appEnsureValidRecordingSpeed();
   }
 
   uint32_t tf = transport.tapeFrame;
   const bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
-  const bool rev = (transport.speedQuarter < 0);
+  const bool rev = (transport.targetSpeedFp < 0);
 
   if (rev) {
     if (tf >= MAX_REC_FRAMES) {
@@ -3673,6 +3864,15 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
   }
   transport.tapeFrame = tf;
   transport.subFrame = 0;
+  transport.subFrameFp = 0;
+  transport.spinDownStopping = false;
+  transport.spinDownDone = false;
+  if (transport.motorMode != TapeMotorMode::Instant && !anyArmed && !masterExportActive &&
+      transport.targetSpeedFp != 0) {
+    transport.curSpeedFp = (transport.targetSpeedFp < 0) ? -1024 : 1024;
+  } else {
+    transport.curSpeedFp = transport.targetSpeedFp;
+  }
 
   if (recTrk >= 0) {
     Track &tr = tracks[recTrk];
@@ -3727,6 +3927,420 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
   interrupts();
 }
 
+FLASHMEM static void stageRecordedChunkFromInput(
+    uint32_t rNow, uint32_t nTape, uint8_t rateMode, bool rev, bool isMono) {
+  int16_t *monoChunk = reinterpret_cast<int16_t *>(chunk);
+  if (rateMode == 0u) {
+    if (isMono) {
+      for (uint32_t i = 0; i < nTape; i++) {
+        uint32_t srcIdx = rev ? (rNow + (nTape - 1u - i)) : (rNow + i);
+        monoChunk[i] = (int16_t)(inputRing[srcIdx % INPUT_FRAMES] & 0xFFFFu);
+      }
+    } else {
+      for (uint32_t i = 0; i < nTape; i++) {
+        uint32_t srcIdx = rev ? (rNow + (nTape - 1u - i)) : (rNow + i);
+        chunk[i] = inputRing[srcIdx % INPUT_FRAMES];
+      }
+    }
+  } else if (rateMode == 1u) {
+    // +/-0.50x: 2 real-time input samples -> 1 tape frame (boxcar anti-alias average)
+    for (uint32_t k = 0; k < nTape; k++) {
+      uint32_t p0 = inputRing[(rNow + (k * 2u)) % INPUT_FRAMES];
+      uint32_t p1 = inputRing[(rNow + (k * 2u) + 1u) % INPUT_FRAMES];
+      int16_t avgL = (int16_t)(((int32_t)(int16_t)(p0 & 0xFFFFu) + (int32_t)(int16_t)(p1 & 0xFFFFu)) >> 1);
+      int16_t avgR = (int16_t)(((int32_t)(int16_t)(p0 >> 16) + (int32_t)(int16_t)(p1 >> 16)) >> 1);
+      uint32_t dst = rev ? (nTape - 1u - k) : k;
+      if (isMono) {
+        monoChunk[dst] = avgL;
+      } else {
+        chunk[dst] = (uint32_t)(uint16_t)avgL | ((uint32_t)(uint16_t)avgR << 16);
+      }
+    }
+  } else {
+    // +/-2.00x: 1 real-time input sample -> 2 tape frames (linear midpoint expansion)
+    uint32_t prev = recording.prevPackedSample;
+    bool hasPrev = recording.hasPrevPackedSample;
+    uint32_t outCount = 0u;
+    for (uint32_t k = 0; outCount < nTape; k++) {
+      uint32_t cur = inputRing[(rNow + k) % INPUT_FRAMES];
+      if (!hasPrev) {
+        prev = cur;
+        hasPrev = true;
+      }
+      int16_t mL = (int16_t)(((int32_t)(int16_t)(prev & 0xFFFFu) + (int32_t)(int16_t)(cur & 0xFFFFu)) >> 1);
+      int16_t mR = (int16_t)(((int32_t)(int16_t)(prev >> 16) + (int32_t)(int16_t)(cur >> 16)) >> 1);
+      uint32_t mid = (uint32_t)(uint16_t)mL | ((uint32_t)(uint16_t)mR << 16);
+      uint32_t d0 = rev ? (nTape - 1u - outCount) : outCount;
+      if (isMono) monoChunk[d0] = mL; else chunk[d0] = mid;
+      outCount++;
+      if (outCount < nTape) {
+        uint32_t d1 = rev ? (nTape - 1u - outCount) : outCount;
+        if (isMono) monoChunk[d1] = (int16_t)(cur & 0xFFFFu); else chunk[d1] = cur;
+        outCount++;
+      }
+      prev = cur;
+    }
+    recording.prevPackedSample = prev;
+    recording.hasPrevPackedSample = hasPrev;
+  }
+}
+
+// ============================================================================
+// Single-Level Audio Tape Pass Undo (_UNDO.TMP) & 32-Sample Disk Punch Crossfade
+// ============================================================================
+struct TapePassUndoState {
+  bool valid = false;
+  bool capturing = false;
+  bool isRedo = false;
+  bool reverseCapture = false;
+  int8_t track = -1;
+  uint32_t anchorFrame = 0;
+  uint32_t minFrame = 0;
+  uint32_t maxFrame = 0;
+  uint32_t prevRecordedFrames = 0;
+  uint32_t postRecordedFrames = 0;
+  FsFile undoFile;
+};
+static TapePassUndoState tapeUndo;
+
+FLASHMEM static void undoTmpPathByName(const char *songName, char *out, size_t sz) {
+  snprintf(out, sz, "%s/%s/AUDIO/_UNDO.TMP", SONGS_DIR, songName);
+}
+
+FLASHMEM void storageClearTapeUndoState() {
+  if (tapeUndo.undoFile.isOpen()) {
+    tapeUndo.undoFile.close();
+  }
+  if (activeSongName[0] != '\0') {
+    char uPath[80];
+    undoTmpPathByName(activeSongName, uPath, sizeof(uPath));
+    if (SD.sdfs.exists(uPath)) {
+      SD.sdfs.remove(uPath);
+    }
+  }
+  tapeUndo.valid = false;
+  tapeUndo.capturing = false;
+  tapeUndo.isRedo = false;
+  tapeUndo.reverseCapture = false;
+  tapeUndo.track = -1;
+  tapeUndo.anchorFrame = 0;
+  tapeUndo.minFrame = 0;
+  tapeUndo.maxFrame = 0;
+  tapeUndo.prevRecordedFrames = 0;
+  tapeUndo.postRecordedFrames = 0;
+}
+
+FLASHMEM bool storageCanUndoTapePass(int track) {
+  return tapeUndo.valid && !tapeUndo.capturing && tapeUndo.track == track &&
+         tapeUndo.maxFrame > tapeUndo.minFrame;
+}
+
+FLASHMEM bool storageIsTapePassRedo(int track) {
+  return storageCanUndoTapePass(track) && tapeUndo.isRedo;
+}
+
+FLASHMEM static void beginTapeUndoPass(int recTrk, uint32_t startTapeFrame, bool rev) {
+  if (recTrk < 0 || recTrk >= NUM_AUDIO_TRACKS || activeSongName[0] == '\0') return;
+  storageClearTapeUndoState();
+  ensureSongAudioDir(activeSongName);
+  char uPath[80];
+  undoTmpPathByName(activeSongName, uPath, sizeof(uPath));
+  tapeUndo.undoFile = SD.sdfs.open(uPath, O_RDWR | O_CREAT | O_TRUNC);
+  tapeUndo.track = (int8_t)recTrk;
+  tapeUndo.capturing = tapeUndo.undoFile.isOpen();
+  tapeUndo.valid = false;
+  tapeUndo.isRedo = false;
+  tapeUndo.reverseCapture = rev;
+  tapeUndo.anchorFrame = startTapeFrame;
+  const uint32_t initEdge = rev ? (startTapeFrame + 1u) : startTapeFrame;
+  tapeUndo.minFrame = initEdge;
+  tapeUndo.maxFrame = initEdge;
+  tapeUndo.prevRecordedFrames = tracks[recTrk].recordedFrames;
+  tapeUndo.postRecordedFrames = tracks[recTrk].recordedFrames;
+}
+
+FLASHMEM static void finalizeTapeUndoPass() {
+  if (!tapeUndo.capturing) return;
+  tapeUndo.capturing = false;
+  if (tapeUndo.undoFile.isOpen()) {
+    tapeUndo.undoFile.sync();
+    tapeUndo.undoFile.close();
+  }
+  if (tapeUndo.track >= 0 && tapeUndo.track < NUM_AUDIO_TRACKS && tapeUndo.maxFrame > tapeUndo.minFrame) {
+    tapeUndo.postRecordedFrames = tracks[tapeUndo.track].recordedFrames;
+    tapeUndo.valid = true;
+    tapeUndo.isRedo = false;
+  } else {
+    storageClearTapeUndoState();
+  }
+}
+
+FLASHMEM static inline void blendFrameQ5(void *dstBuf, const void *oldBuf, uint32_t idx, int32_t wNew, bool isMono) {
+  if (isMono) {
+    int16_t *dst = reinterpret_cast<int16_t *>(dstBuf);
+    const int16_t *src = reinterpret_cast<const int16_t *>(oldBuf);
+    int32_t o = (int32_t)src[idx];
+    int32_t n = (int32_t)dst[idx];
+    dst[idx] = (int16_t)(o + (((n - o) * wNew) >> 5));
+  } else {
+    uint32_t *dst = reinterpret_cast<uint32_t *>(dstBuf);
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(oldBuf);
+    uint32_t ov = src[idx], nv = dst[idx];
+    int32_t oL = (int16_t)(ov & 0xFFFFu), oR = (int16_t)(ov >> 16);
+    int32_t nL = (int16_t)(nv & 0xFFFFu), nR = (int16_t)(nv >> 16);
+    int16_t mL = (int16_t)(oL + (((nL - oL) * wNew) >> 5));
+    int16_t mR = (int16_t)(oR + (((nR - oR) * wNew) >> 5));
+    dst[idx] = (uint32_t)(uint16_t)mL | ((uint32_t)(uint16_t)mR << 16);
+  }
+}
+
+FLASHMEM static void captureUndoAndCrossfadeChunk(
+    int recTrk, uint32_t firstTapeFrame, uint32_t nTape, uint64_t bytePos,
+    uint32_t bpf, bool isMono, bool rev, bool isFinalExitChunk) {
+  Track &tr = tracks[recTrk];
+  uint8_t *oldBuf = reinterpret_cast<uint8_t *>(chunk) + 8192u; // Upper 8 KB of RAM1 chunk[]
+  const size_t bytes = (size_t)nTape * bpf;
+
+  if (firstTapeFrame < tapeUndo.prevRecordedFrames) {
+    uint32_t availOld = min(nTape, tapeUndo.prevRecordedFrames - firstTapeFrame);
+    uint32_t gotOld = 0u;
+    if (tr.file.curPosition() == bytePos || tr.file.seekSet(bytePos)) {
+      int rd = tr.file.read(oldBuf, (size_t)availOld * bpf);
+      gotOld = (rd > 0) ? ((uint32_t)rd / bpf) : 0u;
+    }
+    if (gotOld < nTape) {
+      memset(oldBuf + (size_t)gotOld * bpf, 0, (size_t)(nTape - gotOld) * bpf);
+    }
+  } else {
+    memset(oldBuf, 0, bytes);
+  }
+
+  // 32-sample (0.73 ms) linear disk punch-in & punch-out crossfade against pre-existing tape audio
+  if (tapeUndo.track == recTrk && tapeUndo.prevRecordedFrames > 0) {
+    constexpr uint32_t XFADE_LEN = 32u;
+    for (uint32_t i = 0; i < nTape; i++) {
+      uint32_t f = firstTapeFrame + i;
+      uint32_t distIn = !rev ? ((f >= tapeUndo.anchorFrame) ? (f - tapeUndo.anchorFrame) : XFADE_LEN)
+                             : ((tapeUndo.anchorFrame >= f) ? (tapeUndo.anchorFrame - f) : XFADE_LEN);
+      if (distIn < XFADE_LEN) {
+        blendFrameQ5(chunk, oldBuf, i, (int32_t)(distIn + 1u), isMono);
+      }
+    }
+    if (isFinalExitChunk && nTape > 0) {
+      uint32_t fadeLen = min(XFADE_LEN, nTape);
+      for (uint32_t j = 0; j < fadeLen; j++) {
+        uint32_t idx = !rev ? (nTape - fadeLen + j) : j;
+        int32_t wNew = !rev ? (int32_t)(((fadeLen - 1u - j) * XFADE_LEN) / fadeLen)
+                            : (int32_t)((j * XFADE_LEN) / fadeLen);
+        blendFrameQ5(chunk, oldBuf, idx, wNew, isMono);
+      }
+    }
+  }
+
+  // Append untouched pre-overwrite frames sequentially to _UNDO.TMP
+  if (tapeUndo.capturing && tapeUndo.track == recTrk && tapeUndo.undoFile.isOpen()) {
+    const bool contig = !rev ? (firstTapeFrame == tapeUndo.maxFrame)
+                             : (firstTapeFrame + nTape == tapeUndo.minFrame);
+    if (contig) {
+      if (rev) {
+        reverseAudioFramesInBuf(oldBuf, nTape, isMono);
+      }
+      if (tapeUndo.undoFile.write(oldBuf, bytes) == bytes) {
+        if (firstTapeFrame < tapeUndo.minFrame) tapeUndo.minFrame = firstTapeFrame;
+        if (firstTapeFrame + nTape > tapeUndo.maxFrame) tapeUndo.maxFrame = firstTapeFrame + nTape;
+      } else {
+        tapeUndo.capturing = false;
+      }
+    } else {
+      tapeUndo.capturing = false;
+    }
+  }
+}
+
+FLASHMEM bool storageToggleUndoLastTapePass(int track) {
+  if (!storageCanUndoTapePass(track) || recording.mode != Recording::Idle) return false;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+  if (activeSongName[0] == '\0') return false;
+
+  char uPath[80];
+  undoTmpPathByName(activeSongName, uPath, sizeof(uPath));
+  FsFile uf = SD.sdfs.open(uPath, O_RDWR);
+  if (!uf.isOpen()) {
+    storageClearTapeUndoState();
+    return false;
+  }
+
+  ensureTrackWavOpen(track);
+  Track &tr = tracks[track];
+  if (!tr.file.isOpen()) {
+    uf.close();
+    return false;
+  }
+
+  const uint32_t bpf = audioTrackBytesPerFrame(track);
+  const bool isMono = isAudioTrackMono(track);
+  const uint64_t endByte = trackWavByteOffset(track, tapeUndo.maxFrame);
+  if (tr.file.fileSize() < endByte) {
+    if (!padTrackFileToBytePos(tr.file, endByte, false, track)) {
+      uf.close();
+      return false;
+    }
+  }
+
+  uint8_t *bufA = reinterpret_cast<uint8_t *>(chunk);
+  uint8_t *bufB = reinterpret_cast<uint8_t *>(chunk) + 8192u;
+  const uint32_t halfCap = 8192u / bpf;
+  bool ok = true;
+
+  if (!tapeUndo.reverseCapture) {
+    uint32_t cur = tapeUndo.minFrame;
+    while (cur < tapeUndo.maxFrame) {
+      uint32_t n = min(halfCap, tapeUndo.maxFrame - cur);
+      size_t bytes = (size_t)n * bpf;
+      uint64_t trPos = trackWavByteOffset(track, cur);
+      uint64_t uPos = (uint64_t)(cur - tapeUndo.minFrame) * bpf;
+
+      int rdA = tr.file.seekSet(trPos) ? tr.file.read(bufA, bytes) : 0;
+      uint32_t gotA = (rdA > 0) ? ((uint32_t)rdA / bpf) : 0u;
+      if (gotA < n) memset(bufA + (size_t)gotA * bpf, 0, (size_t)(n - gotA) * bpf);
+
+      int rdB = uf.seekSet(uPos) ? uf.read(bufB, bytes) : 0;
+      uint32_t gotB = (rdB > 0) ? ((uint32_t)rdB / bpf) : 0u;
+      if (gotB < n) memset(bufB + (size_t)gotB * bpf, 0, (size_t)(n - gotB) * bpf);
+
+      if (!tr.file.seekSet(trPos) || tr.file.write(bufB, bytes) != bytes ||
+          !uf.seekSet(uPos) || uf.write(bufA, bytes) != bytes) {
+        ok = false;
+        break;
+      }
+      cur += n;
+    }
+  } else {
+    uint32_t hi = tapeUndo.maxFrame;
+    while (hi > tapeUndo.minFrame) {
+      uint32_t n = min(halfCap, hi - tapeUndo.minFrame);
+      size_t bytes = (size_t)n * bpf;
+      uint32_t lo = hi - n;
+      uint64_t trPos = trackWavByteOffset(track, lo);
+      uint64_t uPos = (uint64_t)(tapeUndo.maxFrame - hi) * bpf;
+
+      int rdA = tr.file.seekSet(trPos) ? tr.file.read(bufA, bytes) : 0;
+      uint32_t gotA = (rdA > 0) ? ((uint32_t)rdA / bpf) : 0u;
+      if (gotA < n) memset(bufA + (size_t)gotA * bpf, 0, (size_t)(n - gotA) * bpf);
+
+      int rdB = uf.seekSet(uPos) ? uf.read(bufB, bytes) : 0;
+      uint32_t gotB = (rdB > 0) ? ((uint32_t)rdB / bpf) : 0u;
+      if (gotB < n) memset(bufB + (size_t)gotB * bpf, 0, (size_t)(n - gotB) * bpf);
+
+      reverseAudioFramesInBuf(bufA, n, isMono);
+      reverseAudioFramesInBuf(bufB, n, isMono);
+
+      if (!tr.file.seekSet(trPos) || tr.file.write(bufB, bytes) != bytes ||
+          !uf.seekSet(uPos) || uf.write(bufA, bytes) != bytes) {
+        ok = false;
+        break;
+      }
+      hi = lo;
+    }
+  }
+
+  uf.sync();
+  uf.close();
+  if (!ok) return false;
+
+  tapeUndo.isRedo = !tapeUndo.isRedo;
+  tr.recordedFrames = tapeUndo.isRedo ? tapeUndo.prevRecordedFrames : tapeUndo.postRecordedFrames;
+  if (tr.recordedFrames == 0) {
+    if (tr.file.isOpen()) {
+      tr.file.close();
+    }
+    char wPath[64];
+    trackWavByName(activeSongName, track, wPath, sizeof(wPath));
+    if (SD.sdfs.exists(wPath)) {
+      SD.sdfs.remove(wPath);
+    }
+    if (tr.state != TrackState::Muted) {
+      tr.state = TrackState::Empty;
+    }
+  } else {
+    if (tr.state == TrackState::Empty) {
+      tr.state = TrackState::Playing;
+    }
+    finalizeTrackWavFile(tr.file, tr.recordedFrames, track);
+  }
+  rebuildTrackOverviewFromFile(track);
+  prefillTrackStreams(transport.tapeFrame);
+  songDirty = true;
+  syncSdCard();
+  return true;
+}
+
+FLASHMEM static bool computeDrainBatchCounts(uint32_t limitNow, bool flushAll, bool rev,
+                                             uint8_t rateMode, uint32_t batchCap,
+                                             uint32_t &outNIn, uint32_t &outNTape) {
+  int32_t avail = (int32_t)(limitNow - recording.readNow);
+  if (avail <= 0) return false;
+  if (rev && recording.writeTapeFrame == 0xFFFFFFFFu) {
+    recording.readNow = limitNow;
+    return false;
+  }
+  if (avail > (int32_t)INPUT_FRAMES) {
+    uint32_t dropIn = (uint32_t)avail - INPUT_FRAMES;
+    if (rateMode == 1u) dropIn = (dropIn + 1u) & ~1u;
+    uint32_t dropTape = (rateMode == 1u) ? (dropIn >> 1) : ((rateMode == 2u) ? (dropIn << 1) : dropIn);
+    recording.readNow += dropIn;
+    recording.hasPrevPackedSample = false;
+    if (rev) {
+      if (recording.writeTapeFrame == 0xFFFFFFFFu || recording.writeTapeFrame < dropTape) {
+        recording.writeTapeFrame = 0xFFFFFFFFu;
+        recording.readNow = limitNow;
+        return false;
+      }
+      recording.writeTapeFrame -= dropTape;
+    } else {
+      recording.writeTapeFrame += dropTape;
+    }
+    avail = (int32_t)(limitNow - recording.readNow);
+    if (avail <= 0) return false;
+  }
+
+  uint32_t nIn = 0u, nTape = 0u;
+  if (rateMode == 1u) {
+    uint32_t maxTape = min(batchCap, (uint32_t)(INPUT_FRAMES / 4u));
+    if (!flushAll && (uint32_t)avail < maxTape * 2u) return false;
+    nTape = min((uint32_t)avail >> 1, maxTape);
+    if (nTape == 0u) {
+      if (flushAll) recording.readNow = limitNow;
+      return false;
+    }
+    if (rev && nTape > recording.writeTapeFrame + 1u) nTape = recording.writeTapeFrame + 1u;
+    nIn = nTape * 2u;
+  } else if (rateMode == 2u) {
+    uint32_t maxIn = batchCap >> 1;
+    if (!flushAll && (uint32_t)avail < maxIn) return false;
+    nIn = min((uint32_t)avail, maxIn);
+    nTape = nIn * 2u;
+    if (rev && nTape > recording.writeTapeFrame + 1u) {
+      nTape = recording.writeTapeFrame + 1u;
+      nIn = (nTape + 1u) >> 1;
+    }
+  } else {
+    if (!flushAll && (uint32_t)avail < batchCap) return false;
+    nTape = min((uint32_t)avail, batchCap);
+    if (rev && nTape > recording.writeTapeFrame + 1u) nTape = recording.writeTapeFrame + 1u;
+    nIn = nTape;
+  }
+  if (nTape == 0u) {
+    recording.readNow += (uint32_t)avail;
+    return false;
+  }
+  outNIn = nIn;
+  outNTape = nTape;
+  return true;
+}
+
 FLASHMEM static void drainRecordingBuffer(bool flushAll) {
   int recTrk = recording.track;
   if (recTrk < 0 || recTrk >= NUM_AUDIO_TRACKS) return;
@@ -3742,54 +4356,25 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
     interrupts();
     recording.readNow = sNow;
     recording.writeTapeFrame = sTape;
+    recording.hasPrevPackedSample = false;
     recording.firstOverviewCol = 32767;
     recording.lastOverviewCol = -1;
+    if (!tapeUndo.capturing) {
+      beginTapeUndoPass(recTrk, sTape, recording.reverse);
+    }
   }
 
   const bool rev = recording.reverse;
-  const uint32_t batchCap = flushAll ? CHUNK_FRAMES : (CHUNK_FRAMES / 2u);
+  const uint8_t rateMode = recording.speedRateMode;
+  const uint32_t batchCap = CHUNK_FRAMES / 2u; // 2048 frames = 8 KB so upper half of chunk[] is free for undo/crossfade staging
   for (;;) {
     uint32_t limitNow = recording.activeInWindow ? transport.now : recording.endNow;
-    int32_t avail = (int32_t)(limitNow - recording.readNow);
-    if (avail <= 0) break;
-    if (rev && recording.writeTapeFrame == 0xFFFFFFFFu) {
-      recording.readNow = limitNow;
-      break;
-    }
-    if (avail > (int32_t)INPUT_FRAMES) {
-      uint32_t drop = (uint32_t)avail - INPUT_FRAMES;
-      recording.readNow += drop;
-      if (rev) {
-        if (recording.writeTapeFrame == 0xFFFFFFFFu || recording.writeTapeFrame < drop) {
-          recording.writeTapeFrame = 0xFFFFFFFFu;
-          recording.readNow = limitNow;
-          break;
-        }
-        recording.writeTapeFrame -= drop;
-      } else {
-        recording.writeTapeFrame += drop;
-      }
-      avail = (int32_t)INPUT_FRAMES;
-    }
-    if (!flushAll && (uint32_t)avail < batchCap) break;
+    uint32_t nIn = 0u, nTape = 0u;
+    if (!computeDrainBatchCounts(limitNow, flushAll, rev, rateMode, batchCap, nIn, nTape)) break;
 
     const uint32_t bpf = audioTrackBytesPerFrame(recTrk);
     const bool isMono = isAudioTrackMono(recTrk);
-    uint32_t n = min((uint32_t)avail, batchCap);
-    if (rev) {
-      if (recording.writeTapeFrame == 0xFFFFFFFFu) {
-        recording.readNow = limitNow;
-        break;
-      }
-      uint32_t maxRev = recording.writeTapeFrame + 1u;
-      if (n > maxRev) n = maxRev;
-      if (n == 0) {
-        recording.readNow += (uint32_t)avail;
-        break;
-      }
-    }
-
-    uint32_t firstTapeFrame = rev ? (recording.writeTapeFrame + 1u - n) : recording.writeTapeFrame;
+    uint32_t firstTapeFrame = rev ? (recording.writeTapeFrame + 1u - nTape) : recording.writeTapeFrame;
     uint64_t bytePos = trackWavByteOffset(recTrk, firstTapeFrame);
 
     if (tr.file.fileSize() < bytePos) {
@@ -3797,36 +4382,31 @@ FLASHMEM static void drainRecordingBuffer(bool flushAll) {
       continue;
     }
 
-    uint32_t rNow = recording.readNow;
-    if (isMono) {
-      int16_t *monoChunk = reinterpret_cast<int16_t *>(chunk);
-      for (uint32_t i = 0; i < n; i++) {
-        uint32_t srcIdx = rev ? (rNow + (n - 1u - i)) : (rNow + i);
-        monoChunk[i] = (int16_t)(inputRing[srcIdx % INPUT_FRAMES] & 0xFFFF);
-      }
-    } else {
-      for (uint32_t i = 0; i < n; i++) {
-        uint32_t srcIdx = rev ? (rNow + (n - 1u - i)) : (rNow + i);
-        chunk[i] = inputRing[srcIdx % INPUT_FRAMES];
-      }
-    }
+    stageRecordedChunkFromInput(recording.readNow, nTape, rateMode, rev, isMono);
+
+    const uint32_t minStepIn = (rateMode == 1u) ? 2u : 1u;
+    const bool isFinalExitChunk =
+        flushAll && !recording.activeInWindow &&
+        (((int32_t)(limitNow - (recording.readNow + nIn)) < (int32_t)minStepIn) ||
+         (rev && recording.writeTapeFrame + 1u == nTape));
+    captureUndoAndCrossfadeChunk(recTrk, firstTapeFrame, nTape, bytePos, bpf, isMono, rev, isFinalExitChunk);
 
     bool wroteOk = false;
     if (tr.file.curPosition() == bytePos || tr.file.seekSet(bytePos)) {
-      wroteOk = (tr.file.write(chunk, n * bpf) == (size_t)(n * bpf));
+      wroteOk = (tr.file.write(chunk, nTape * bpf) == (size_t)(nTape * bpf));
     }
 
-    updateTrackOverviewChunk(recTrk, firstTapeFrame, chunk, n);
+    updateTrackOverviewChunk(recTrk, firstTapeFrame, chunk, nTape);
 
-    recording.readNow += n;
+    recording.readNow += nIn;
     if (rev) {
-      recording.writeTapeFrame = (recording.writeTapeFrame >= n) ? (recording.writeTapeFrame - n) : 0xFFFFFFFFu;
+      recording.writeTapeFrame = (recording.writeTapeFrame >= nTape) ? (recording.writeTapeFrame - nTape) : 0xFFFFFFFFu;
     } else {
-      recording.writeTapeFrame += n;
+      recording.writeTapeFrame += nTape;
     }
     if (wroteOk) {
-      recording.writtenFrames += n;
-      uint32_t endFrame = firstTapeFrame + n;
+      recording.writtenFrames += nTape;
+      uint32_t endFrame = firstTapeFrame + nTape;
       if (endFrame > tr.recordedFrames) {
         tr.recordedFrames = endFrame;
       }
@@ -3855,8 +4435,20 @@ FLASHMEM void storageStopTransport() {
   bool wasActive = recording.activeInWindow;
   uint32_t stopNow = transport.now;
   noInterrupts();
+  if (liveStutterActive) {
+    liveStutterActive = false;
+    transport.loopEnabled = liveStutterOrigLoop;
+    transport.punchEnabled = liveStutterOrigPunch;
+    transport.punchInFrame = liveStutterOrigIn;
+    transport.punchOutFrame = liveStutterOrigOut;
+  }
   transport.mode = TransportMode::Stopped;
   transport.running = false;
+  transport.spinDownStopping = false;
+  transport.spinDownDone = false;
+  transport.tapeBrakeHeld = false;
+  transport.tapeBrakeFastOverride = false;
+  transport.curSpeedFp = transport.targetSpeedFp;
   if (recording.activeInWindow) {
     recording.activeInWindow = false;
     recording.mode = Recording::Finishing;
@@ -3873,6 +4465,7 @@ FLASHMEM void storageStopTransport() {
   int recTrk = recording.track;
   if (wasActive || recording.windowExited || recording.mode == Recording::Finishing) {
     drainRecordingBuffer(true);
+    finalizeTapeUndoPass();
     if (recTrk >= 0 && tracks[recTrk].file.isOpen() && tracks[recTrk].recordedFrames > 0) {
       finalizeTrackWavFile(tracks[recTrk].file, tracks[recTrk].recordedFrames, recTrk);
       songDirty = true;
@@ -3924,7 +4517,7 @@ static bool smpRecOpen = false;
 
 FLASHMEM void storageKeepTracksStreaming() {
   if (transport.mode == TransportMode::Running) {
-    int chunks = (abs((int)transport.speedQuarter) > DEFAULT_SPEED_QUARTER) ? 2 : 1;
+    int chunks = (abs(transport.targetSpeedFp) > SPEED_FP_ONE) ? 2 : 1;
     for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
       if (tracks[t].live) fillTrackRing(t, chunks);
     }
@@ -3939,7 +4532,7 @@ FLASHMEM void keepStreaming(bool topUp) {
   inKeepStreaming = true;
   midiSeqFastService();
   if (transport.mode == TransportMode::Running) {
-    int chunks = (abs((int)transport.speedQuarter) > DEFAULT_SPEED_QUARTER) ? 2 : 1;
+    int chunks = (abs(transport.targetSpeedFp) > SPEED_FP_ONE) ? 2 : 1;
     for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
       if (tracks[t].live) fillTrackRing(t, chunks);
     }
@@ -4325,6 +4918,17 @@ FLASHMEM void serviceStorage() {
     return;
   }
 
+  // 0. Finish non-blocking motor spin-down stop cleanly once capstan reaches 0.00x
+  if (transport.spinDownDone) {
+    noInterrupts();
+    transport.spinDownDone = false;
+    transport.spinDownStopping = false;
+    interrupts();
+    storageStopTransport();
+    uiForceRedraw();
+    return;
+  }
+
   // 1. Handle entry into active audio recording window (start or punch-in)
   if (recording.windowEntered) {
     noInterrupts();
@@ -4334,8 +4938,12 @@ FLASHMEM void serviceStorage() {
     interrupts();
     recording.readNow = sNow;
     recording.writeTapeFrame = sTape;
+    recording.hasPrevPackedSample = false;
     recording.firstOverviewCol = 32767;
     recording.lastOverviewCol = -1;
+    if (!tapeUndo.capturing) {
+      beginTapeUndoPass(recording.track, sTape, recording.reverse);
+    }
   }
 
   // 2. Top up all playing audio track and sampler ring buffers
@@ -4346,7 +4954,7 @@ FLASHMEM void serviceStorage() {
   if (recBusy) sf2ServiceStreams(true); else sf2ServiceStreams();
   samplerServiceStreams();
   if (transport.mode == TransportMode::Running) {
-    int chunks = (abs((int)transport.speedQuarter) > DEFAULT_SPEED_QUARTER) ? 2 : 1;
+    int chunks = (abs(transport.targetSpeedFp) > SPEED_FP_ONE) ? 2 : 1;
     for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
       if (tracks[t].live) {
         fillTrackRing(t, chunks);
@@ -4356,7 +4964,7 @@ FLASHMEM void serviceStorage() {
       uint32_t wrapCnt = transport.loopWrapCount;
       if (wrapCnt != lastAudioScrubWrapCount) {
         lastAudioScrubWrapCount = wrapCnt;
-        if (abs((int)transport.speedQuarter) > 8 &&
+        if (abs(transport.targetSpeedFp) > SPEED_FP_DOUBLE &&
             recording.mode != Recording::Active &&
             recording.mode != Recording::Finishing &&
             !recording.windowExited) {
@@ -4371,7 +4979,7 @@ FLASHMEM void serviceStorage() {
       !recording.activeInWindow && transport.punchEnabled && recording.track >= 0) {
     int recTrk = recording.track;
     Track &tr = tracks[recTrk];
-    uint32_t targetFrame = (transport.speedQuarter < 0) ? transport.punchOutFrame : transport.punchInFrame;
+    uint32_t targetFrame = (transport.targetSpeedFp < 0) ? transport.punchOutFrame : transport.punchInFrame;
     uint64_t targetPos = trackWavByteOffset(recTrk, targetFrame);
     if (tr.file.isOpen() && tr.file.fileSize() < targetPos) {
       uint64_t curSz = tr.file.fileSize();
@@ -4386,6 +4994,7 @@ FLASHMEM void serviceStorage() {
     drainRecordingBuffer(exited);
     if (exited && (int32_t)(recording.endNow - recording.readNow) <= 0) {
       recording.windowExited = false;
+      finalizeTapeUndoPass();
       int recTrk = recording.track;
       if (recTrk >= 0 && tracks[recTrk].file.isOpen()) {
         finalizeTrackWavFile(tracks[recTrk].file, tracks[recTrk].recordedFrames, recTrk);
@@ -4493,15 +5102,15 @@ FLASHMEM int storageLastExportedStemCount() {
 FLASHMEM static MasterExportResult runRealtimeWavBounce(const char *wavPath,
                                                         const char *overlayTitle,
                                                         uint32_t targetMaxFrame,
-                                                        int8_t exportSpeedQ,
+                                                        int32_t exportSpeedFp,
                                                         bool masterFxBypassed) {
   if (!wavPath || !wavPath[0] || targetMaxFrame == 0) {
     return MasterExportResult::Empty;
   }
-  if (exportSpeedQ == 0) {
-    exportSpeedQ = DEFAULT_SPEED_QUARTER;
+  if (exportSpeedFp == 0) {
+    exportSpeedFp = SPEED_FP_ONE;
   } else {
-    exportSpeedQ = (int8_t)constrain((int)exportSpeedQ, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
+    exportSpeedFp = constrain(exportSpeedFp, -SPEED_FP_MAX, SPEED_FP_MAX);
   }
 
   FsFile outFile = SD.sdfs.open(wavPath, O_RDWR | O_CREAT | O_TRUNC);
@@ -4520,9 +5129,11 @@ FLASHMEM static MasterExportResult runRealtimeWavBounce(const char *wavPath,
   resetAudioInputFxState();
   resetPostFxLimiter();
 
-  const bool revExport = (exportSpeedQ < 0);
+  const bool revExport = (exportSpeedFp < 0);
   const uint32_t startTf = revExport ? ((targetMaxFrame > 0u) ? (targetMaxFrame - 1u) : 0u) : 0u;
-  transport.speedQuarter = exportSpeedQ;
+  transport.targetSpeedFp = exportSpeedFp;
+  transport.curSpeedFp = exportSpeedFp;
+  transport.speedQuarter = speedFpToNearestQuarter(exportSpeedFp);
   transport.loopEnabled = false;
   transport.punchEnabled = false;
   metronomeOn = false;
@@ -4680,7 +5291,7 @@ FLASHMEM static MasterExportResult runRealtimeWavBounce(const char *wavPath,
   return MasterExportResult::Ok;
 }
 
-FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarter) {
+FLASHMEM MasterExportResult storageExportMasterAudioWav(int32_t exportSpeedFp) {
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
   }
@@ -4700,6 +5311,7 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarte
 
   // Save pre-export transport & arm state
   const uint32_t prevTapeFrame = transport.tapeFrame;
+  const int32_t prevTargetSpeedFp = transport.targetSpeedFp;
   const int8_t prevSpeedQuarter = transport.speedQuarter;
   const bool prevLoop = transport.loopEnabled;
   const bool prevPunch = transport.punchEnabled;
@@ -4718,7 +5330,7 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarte
   midiInResetClockState();
 
   MasterExportResult res = runRealtimeWavBounce(wavPath, "EXPORTING MASTER AUDIO",
-                                                maxDataFrame, exportSpeedQuarter, false);
+                                                maxDataFrame, exportSpeedFp, false);
 
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     tracks[t].armMode = prevAudioArm[t];
@@ -4728,6 +5340,8 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarte
   }
   transport.loopEnabled = prevLoop;
   transport.punchEnabled = prevPunch;
+  transport.targetSpeedFp = prevTargetSpeedFp;
+  transport.curSpeedFp = prevTargetSpeedFp;
   transport.speedQuarter = prevSpeedQuarter;
   storageSeekTape(prevTapeFrame);
   updateMetronomeState();
@@ -4744,7 +5358,7 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarte
   return res;
 }
 
-FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter) {
+FLASHMEM MasterExportResult storageExportSongStemsWav(int32_t exportSpeedFp) {
   lastExportStemCount = 0;
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
@@ -4795,6 +5409,7 @@ FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter)
 
   // Snapshot full song mixer, transport, arm, and Master Bus FX/EQ state
   const uint32_t prevTapeFrame = transport.tapeFrame;
+  const int32_t prevTargetSpeedFp = transport.targetSpeedFp;
   const int8_t prevSpeedQuarter = transport.speedQuarter;
   const bool prevLoop = transport.loopEnabled;
   const bool prevPunch = transport.punchEnabled;
@@ -4854,7 +5469,7 @@ FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter)
     snprintf(title, sizeof(title), "STEM %d/%d: %c%u",
              k + 1, numJobs, job.isMidi ? 'M' : 'A', (unsigned)(job.trackIdx + 1u));
 
-    MasterExportResult r = runRealtimeWavBounce(wavPath, title, job.maxFrame, exportSpeedQuarter, true);
+    MasterExportResult r = runRealtimeWavBounce(wavPath, title, job.maxFrame, exportSpeedFp, true);
     if (r != MasterExportResult::Ok) {
       finalRes = r;
       break;
@@ -4888,6 +5503,8 @@ FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter)
 
   transport.loopEnabled = prevLoop;
   transport.punchEnabled = prevPunch;
+  transport.targetSpeedFp = prevTargetSpeedFp;
+  transport.curSpeedFp = prevTargetSpeedFp;
   transport.speedQuarter = prevSpeedQuarter;
   storageSeekTape(prevTapeFrame);
   updateMetronomeState();
@@ -4904,6 +5521,506 @@ FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter)
   return finalRes;
 }
 
+// ============================================================================
+// Direct "Bounce Loop to Sampler Key" & 4/8/16 Auto-Chopper (P4.3)
+// ============================================================================
+FLASHMEM static MasterExportResult runRealtimeRegionWavBounce(
+    const char *wavPath, const char *overlayTitle,
+    uint32_t startFrame, uint32_t endFrame) {
+  if (!wavPath || !wavPath[0] || endFrame <= startFrame) {
+    return MasterExportResult::Empty;
+  }
+  const uint32_t regionFrames = min(endFrame - startFrame, (uint32_t)MAX_REC_FRAMES);
+  FsFile outFile = SD.sdfs.open(wavPath, O_RDWR | O_CREAT | O_TRUNC);
+  if (!outFile.isOpen() || !writeWavHeader(outFile, 0, 0)) {
+    if (outFile.isOpen()) outFile.close();
+    return MasterExportResult::Error;
+  }
+
+  drawMasterExportOverlay(overlayTitle);
+
+  fmSynthSetExportTailPhase(false);
+  fmSynthAllNotesOff();
+  resetMasterFxState();
+  resetInstFxState();
+  resetAllAudioTrackFxState();
+  resetAudioInputFxState();
+  resetPostFxLimiter();
+
+  transport.targetSpeedFp = SPEED_FP_ONE;
+  transport.curSpeedFp = SPEED_FP_ONE;
+  transport.speedQuarter = DEFAULT_SPEED_QUARTER;
+  transport.loopEnabled = false;
+  transport.punchEnabled = false;
+  metronomeOn = false;
+  storageSeekTape(startFrame);
+
+  {
+    const bool anySoloSnap = anyTrackSolo();
+    noInterrupts();
+    for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+      Track &tr = tracks[t];
+      bool audible = (tr.state == TrackState::Playing) && (!anySoloSnap || tr.solo);
+      if (audible) {
+        tr.curMix[0] = tr.mixLL;
+        tr.curMix[1] = tr.mixLR;
+        tr.curMix[2] = tr.mixRL;
+        tr.curMix[3] = tr.mixRR;
+      } else {
+        tr.curMix[0] = tr.curMix[1] = tr.curMix[2] = tr.curMix[3] = 0.0f;
+      }
+    }
+    metronomeOn = false;
+    masterExportActive = true;
+    interrupts();
+  }
+
+  storageStartTransport(false, false, false);
+  noInterrupts();
+  metronomeOn = false;
+  uint32_t startNow = transport.now;
+  interrupts();
+  midiSeqFastService();
+  uint32_t exportReadNow = startNow + LookaheadMonitorLimiter::LOOKAHEAD;
+
+  uint8_t prevKeys = board.keys();
+  uint32_t writtenFrames = 0;
+  bool cancelled = false;
+  bool writeErr = false;
+  bool dropoutErr = false;
+
+  while (writtenFrames < regionFrames) {
+    if (usbDriveTick) usbDriveTick();
+    uint8_t curKeys = board.keys();
+    if ((curKeys & ~prevKeys) != 0) {
+      cancelled = true;
+      break;
+    }
+    prevKeys = curKeys;
+
+    keepStreaming();
+    midiSeqService(bpm, -1, false);
+
+    uint32_t curNow = transport.now;
+    int32_t availSigned = (int32_t)(curNow - exportReadNow);
+    if (availSigned > (int32_t)INPUT_FRAMES) {
+      dropoutErr = true;
+      break;
+    }
+    uint32_t avail = (availSigned > 0) ? (uint32_t)availSigned : 0u;
+    uint32_t rem = regionFrames - writtenFrames;
+    if (avail >= 512u || avail >= rem) {
+      uint32_t n = min(avail, min((uint32_t)CHUNK_FRAMES, rem));
+      for (uint32_t i = 0; i < n; i++) {
+        chunk[i] = inputRing[(exportReadNow + i) % INPUT_FRAMES];
+      }
+      exportReadNow += n;
+      size_t wrBytes = (size_t)n * sizeof(uint32_t);
+      if (outFile.write(chunk, wrBytes) != wrBytes) {
+        writeErr = true;
+        break;
+      }
+      writtenFrames += n;
+    }
+  }
+
+  fmSynthSetExportTailPhase(false);
+  storageStopTransport();
+  noInterrupts();
+  masterExportActive = false;
+  interrupts();
+  fmSynthAllNotesOff();
+  resetMasterFxState();
+  resetInstFxState();
+  resetAllAudioTrackFxState();
+  resetAudioInputFxState();
+  resetPostFxLimiter();
+
+  if (cancelled || writeErr || dropoutErr) {
+    outFile.close();
+    if (SD.sdfs.exists(wavPath)) SD.sdfs.remove(wavPath);
+  } else {
+    outFile.truncate();
+    writeWavHeader(outFile, writtenFrames, 0);
+    outFile.sync();
+    outFile.close();
+  }
+
+  if (cancelled) return MasterExportResult::Cancelled;
+  if (dropoutErr) return MasterExportResult::Dropout;
+  if (writeErr) return MasterExportResult::Error;
+  return MasterExportResult::Ok;
+}
+
+FLASHMEM static bool copyDryAudioRegionToBounceWav(int srcTrack, uint32_t startFrame,
+                                                   uint32_t endFrame, const char *wavPath) {
+  Track &tr = tracks[srcTrack];
+  if (tr.recordedFrames == 0) return false;
+  ensureTrackWavOpen(srcTrack);
+  if (!tr.file.isOpen()) return false;
+
+  FsFile outFile = SD.sdfs.open(wavPath, O_RDWR | O_CREAT | O_TRUNC);
+  if (!outFile.isOpen() || !writeWavHeader(outFile, 0, 0)) {
+    if (outFile.isOpen()) outFile.close();
+    return false;
+  }
+
+  const uint32_t bpf = audioTrackBytesPerFrame(srcTrack);
+  const bool isMono = isAudioTrackMono(srcTrack);
+  const uint32_t regionFrames = endFrame - startFrame;
+  uint32_t cur = startFrame;
+  bool ok = true;
+  while (cur < endFrame) {
+    uint32_t n = min((uint32_t)CHUNK_FRAMES, endFrame - cur);
+    if (cur < tr.recordedFrames) {
+      uint32_t availFile = min(n, tr.recordedFrames - cur);
+      uint64_t bytePos = trackWavByteOffset(srcTrack, cur);
+      uint32_t got = 0u;
+      if (tr.file.seekSet(bytePos)) {
+        int rd = tr.file.read(chunk, (size_t)availFile * bpf);
+        got = (rd > 0) ? ((uint32_t)rd / bpf) : 0u;
+      }
+      if (got < n) {
+        memset(reinterpret_cast<uint8_t *>(chunk) + (size_t)got * bpf, 0, (size_t)(n - got) * bpf);
+      }
+      if (isMono) {
+        const int16_t *mono = reinterpret_cast<const int16_t *>(chunk);
+        for (int i = (int)n - 1; i >= 0; i--) {
+          uint16_t s = (uint16_t)mono[i];
+          chunk[i] = (uint32_t)s | ((uint32_t)s << 16);
+        }
+      }
+    } else {
+      memset(chunk, 0, (size_t)n * sizeof(uint32_t));
+    }
+    size_t wrBytes = (size_t)n * sizeof(uint32_t);
+    if (outFile.write(chunk, wrBytes) != wrBytes) {
+      ok = false;
+      break;
+    }
+    cur += n;
+  }
+
+  if (ok) {
+    outFile.truncate();
+    ok = writeWavHeader(outFile, regionFrames, 0);
+    outFile.sync();
+  }
+  outFile.close();
+  if (!ok && SD.sdfs.exists(wavPath)) SD.sdfs.remove(wavPath);
+  return ok;
+}
+
+FLASHMEM static bool sliceBounceWavToSampler(const char *tempPath, const char *samplesDir,
+                                             const char *prefix, uint32_t regionFrames,
+                                             int destInstIdx, int sliceCount, int startKeyIdx) {
+  FsFile src = SD.sdfs.open(tempPath, O_RDONLY);
+  if (!src.isOpen()) return false;
+
+  // Pick next free bounce index B01..B99 so repeated bounces never overwrite earlier slices
+  int bIdx = 1;
+  char testPath[SAMPLER_PATH_MAX];
+  for (; bIdx <= 99; bIdx++) {
+    if (sliceCount == 1) {
+      snprintf(testPath, sizeof(testPath), "%s/%s_B%02d.wav", samplesDir, prefix, bIdx);
+    } else {
+      snprintf(testPath, sizeof(testPath), "%s/%s_B%02d_S01.wav", samplesDir, prefix, bIdx);
+    }
+    if (!SD.sdfs.exists(testPath)) break;
+  }
+  if (bIdx > 99) bIdx = 99;
+
+  uint32_t bounds[17];
+  bounds[0] = 0u;
+  bounds[sliceCount] = regionFrames;
+  for (int s = 1; s < sliceCount; s++) {
+    uint32_t nom = (uint32_t)(((uint64_t)regionFrames * (uint64_t)s) / (uint64_t)sliceCount);
+    uint32_t lo = (nom > 64u) ? (nom - 64u) : 0u;
+    uint32_t hi = min(regionFrames - 1u, nom + 64u);
+    uint32_t minBound = bounds[s - 1] + 64u;
+    uint32_t maxBound = (regionFrames > 64u) ? (regionFrames - 64u) : (regionFrames - 1u);
+    if (lo < minBound) lo = minBound;
+    if (hi > maxBound) hi = maxBound;
+    if (hi > lo) {
+      uint32_t cnt = min(129u, hi - lo + 1u);
+      uint64_t seekPos = (uint64_t)WAV_DATA_OFFSET + (uint64_t)lo * sizeof(uint32_t);
+      int rd = src.seekSet(seekPos) ? src.read(chunk, (size_t)cnt * sizeof(uint32_t)) : 0;
+      uint32_t got = (rd > 0) ? ((uint32_t)rd / sizeof(uint32_t)) : 0u;
+      if (got > 1u) {
+        uint32_t bestIdx = min(got - 1u, nom - lo);
+        int32_t bestScore = 0x7FFFFFFF;
+        int16_t prevL = (int16_t)(chunk[0] & 0xFFFFu);
+        int16_t prevR = (int16_t)(chunk[0] >> 16);
+        for (uint32_t k = 0; k < got; k++) {
+          int16_t sL = (int16_t)(chunk[k] & 0xFFFFu);
+          int16_t sR = (int16_t)(chunk[k] >> 16);
+          int32_t energy = abs((int32_t)sL) + abs((int32_t)sR);
+          bool zc = (k > 0u) && (((prevL < 0) != (sL < 0)) || ((prevR < 0) != (sR < 0)));
+          int32_t score = zc ? (energy >> 1) : energy;
+          if (score < bestScore) {
+            bestScore = score;
+            bestIdx = k;
+          }
+          prevL = sL;
+          prevR = sR;
+        }
+        bounds[s] = lo + bestIdx;
+      } else {
+        bounds[s] = nom;
+      }
+    } else {
+      bounds[s] = nom;
+    }
+  }
+
+  samplerStopAllStreams();
+  bool allOk = true;
+  for (int s = 0; s < sliceCount; s++) {
+    uint32_t sStart = bounds[s];
+    uint32_t sEnd = bounds[s + 1];
+    uint32_t sLen = (sEnd > sStart) ? (sEnd - sStart) : 1u;
+
+    char slicePath[SAMPLER_PATH_MAX];
+    if (sliceCount == 1) {
+      snprintf(slicePath, sizeof(slicePath), "%s/%s_B%02d.wav", samplesDir, prefix, bIdx);
+    } else {
+      snprintf(slicePath, sizeof(slicePath), "%s/%s_B%02d_S%02d.wav", samplesDir, prefix, bIdx, s + 1);
+    }
+
+    FsFile dst = SD.sdfs.open(slicePath, O_RDWR | O_CREAT | O_TRUNC);
+    if (!dst.isOpen() || !writeWavHeader(dst, 0, 0)) {
+      if (dst.isOpen()) dst.close();
+      allOk = false;
+      break;
+    }
+
+    uint32_t pos = 0u;
+    bool ok = true;
+    while (pos < sLen) {
+      uint32_t n = min((uint32_t)CHUNK_FRAMES, sLen - pos);
+      uint64_t rPos = (uint64_t)WAV_DATA_OFFSET + (uint64_t)(sStart + pos) * sizeof(uint32_t);
+      int rd = src.seekSet(rPos) ? src.read(chunk, (size_t)n * sizeof(uint32_t)) : 0;
+      uint32_t got = (rd > 0) ? ((uint32_t)rd / sizeof(uint32_t)) : 0u;
+      if (got < n) memset(chunk + got, 0, (size_t)(n - got) * sizeof(uint32_t));
+
+      // Apply 32-sample (0.73 ms) linear edge micro-fades to eliminate slice start/end clicks
+      constexpr uint32_t EDGE_FADE = 32u;
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t gIdx = pos + i;
+        uint32_t distStart = gIdx;
+        uint32_t distEnd = (sLen - 1u) - gIdx;
+        if (distStart < EDGE_FADE || distEnd < EDGE_FADE) {
+          uint32_t g = min(distStart, distEnd);
+          uint32_t pk = chunk[i];
+          int16_t sL = (int16_t)(((int32_t)(int16_t)(pk & 0xFFFFu) * (int32_t)g) >> 5);
+          int16_t sR = (int16_t)(((int32_t)(int16_t)(pk >> 16) * (int32_t)g) >> 5);
+          chunk[i] = (uint32_t)(uint16_t)sL | ((uint32_t)(uint16_t)sR << 16);
+        }
+      }
+
+      size_t wrBytes = (size_t)n * sizeof(uint32_t);
+      if (dst.write(chunk, wrBytes) != wrBytes) {
+        ok = false;
+        break;
+      }
+      pos += n;
+    }
+
+    if (ok) {
+      dst.truncate();
+      ok = writeWavHeader(dst, sLen, 0);
+      dst.sync();
+    }
+    dst.close();
+    if (!ok) {
+      if (SD.sdfs.exists(slicePath)) SD.sdfs.remove(slicePath);
+      allOk = false;
+      break;
+    }
+    samplerAssignSample(destInstIdx, startKeyIdx + s, slicePath);
+  }
+
+  src.close();
+  return allOk;
+}
+
+FLASHMEM MasterExportResult storageBounceRegionToSampler(
+    bool srcIsMidi, int srcTrack, uint32_t startFrame, uint32_t endFrame,
+    int destInstIdx, int sliceCount, int startKeyIdx, SamplerBounceSrc srcMode) {
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+  if (srcTrack < 0 || srcTrack >= NUM_AUDIO_TRACKS ||
+      destInstIdx < 0 || destInstIdx >= NUM_INSTRUMENTS ||
+      endFrame <= startFrame) {
+    return MasterExportResult::Empty;
+  }
+  endFrame = min(endFrame, (uint32_t)MAX_REC_FRAMES);
+  if (endFrame <= startFrame) return MasterExportResult::Empty;
+  if (sliceCount != 1 && sliceCount != 4 && sliceCount != 8 && sliceCount != 16) {
+    sliceCount = 1;
+  }
+  startKeyIdx = constrain(startKeyIdx, 0, SAMPLER_NUM_KEYS - sliceCount);
+  if (srcIsMidi && srcMode == SamplerBounceSrc::TrackDry) {
+    srcMode = SamplerBounceSrc::TrackWet;
+  }
+  const uint32_t regionFrames = endFrame - startFrame;
+
+  const char *songName = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
+  char dirPath[64], samplesDir[80], tempPath[96];
+  songDirByName(songName, dirPath, sizeof(dirPath));
+  ensureSongsRootDir();
+  if (!SD.sdfs.exists(dirPath)) SD.sdfs.mkdir(dirPath);
+  snprintf(samplesDir, sizeof(samplesDir), "%s/SAMPLES", dirPath);
+  if (!SD.sdfs.exists(samplesDir) && !SD.sdfs.mkdir(samplesDir)) {
+    return MasterExportResult::Error;
+  }
+  snprintf(tempPath, sizeof(tempPath), "%s/_BNC.TMP", samplesDir);
+
+  MasterExportResult bounceRes = MasterExportResult::Ok;
+  bool usedRealtime = false;
+
+  if (!srcIsMidi && srcMode == SamplerBounceSrc::TrackDry) {
+    if (tracks[srcTrack].recordedFrames == 0) {
+      return MasterExportResult::Empty;
+    }
+    drawMasterExportOverlay("BOUNCING TO SAMPLER");
+    if (!copyDryAudioRegionToBounceWav(srcTrack, startFrame, endFrame, tempPath)) {
+      bounceRes = MasterExportResult::Error;
+    }
+  } else {
+    usedRealtime = true;
+    const uint32_t prevTapeFrame = transport.tapeFrame;
+    const int32_t prevTargetSpeedFp = transport.targetSpeedFp;
+    const int8_t prevSpeedQuarter = transport.speedQuarter;
+    const bool prevLoop = transport.loopEnabled;
+    const bool prevPunch = transport.punchEnabled;
+    TrackState prevAudioState[NUM_AUDIO_TRACKS];
+    bool prevAudioSolo[NUM_AUDIO_TRACKS];
+    ArmMode prevAudioArm[NUM_AUDIO_TRACKS];
+    bool prevMidiMuted[NUM_MIDI_TRACKS];
+    bool prevMidiSolo[NUM_MIDI_TRACKS];
+    ArmMode prevMidiArm[NUM_MIDI_TRACKS];
+    for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+      prevAudioState[t] = tracks[t].state;
+      prevAudioSolo[t]  = tracks[t].solo;
+      prevAudioArm[t]   = tracks[t].armMode;
+      tracks[t].armMode = ArmMode::Off;
+    }
+    for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+      prevMidiMuted[m] = midiTracks[m].muted;
+      prevMidiSolo[m]  = midiTracks[m].solo;
+      prevMidiArm[m]   = midiTracks[m].armMode;
+      midiTracks[m].armMode = ArmMode::Off;
+    }
+    const SongSettings &ps = songSettings();
+    const MasterEqParams origEq = masterEqParams();
+
+    midiInSuspend(true);
+    midiInResetClockState();
+
+    if (srcMode == SamplerBounceSrc::TrackWet) {
+      for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+        tracks[t].solo = false;
+        tracks[t].state = (tracks[t].recordedFrames > 0) ? TrackState::Muted : TrackState::Empty;
+      }
+      for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+        midiTracks[m].solo = false;
+        midiTracks[m].muted = true;
+      }
+      if (!srcIsMidi) {
+        if (tracks[srcTrack].recordedFrames == 0) {
+          bounceRes = MasterExportResult::Empty;
+        } else {
+          tracks[srcTrack].state = TrackState::Playing;
+        }
+      } else {
+        midiTracks[srcTrack].muted = false;
+      }
+      setMasterChorus(0);
+      setMasterDelay(0);
+      setMasterDelayFeedback(0);
+      setMasterReverb(0);
+      setMasterTape(0);
+      setMasterComp(0);
+      setMasterEqParams(MasterEqParams{}, true);
+    }
+
+    if (bounceRes == MasterExportResult::Ok) {
+      bounceRes = runRealtimeRegionWavBounce(tempPath, "BOUNCING TO SAMPLER", startFrame, endFrame);
+    }
+
+    for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+      tracks[t].state   = prevAudioState[t];
+      tracks[t].solo    = prevAudioSolo[t];
+      tracks[t].armMode = prevAudioArm[t];
+    }
+    for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+      midiTracks[m].muted   = prevMidiMuted[m];
+      midiTracks[m].solo    = prevMidiSolo[m];
+      midiTracks[m].armMode = prevMidiArm[m];
+    }
+    if (srcMode == SamplerBounceSrc::TrackWet) {
+      setMasterChorus(ps.masterChorus);
+      setMasterDelay(ps.masterDelay);
+      setMasterDelayFeedback(ps.masterDelayFeedback);
+      setMasterReverb(ps.masterReverb);
+      setMasterTape(ps.masterTape);
+      setMasterComp(ps.masterComp);
+      setMasterEqParams(origEq, true);
+    }
+    resetMasterFxState();
+    resetInstFxState();
+    resetAllAudioTrackFxState();
+    resetAudioInputFxState();
+    resetPostFxLimiter();
+
+    transport.loopEnabled = prevLoop;
+    transport.punchEnabled = prevPunch;
+    transport.targetSpeedFp = prevTargetSpeedFp;
+    transport.curSpeedFp = prevTargetSpeedFp;
+    transport.speedQuarter = prevSpeedQuarter;
+    storageSeekTape(prevTapeFrame);
+    updateMetronomeState();
+    midiInResetClockState();
+    midiInSuspend(false);
+  }
+
+  if (bounceRes == MasterExportResult::Ok) {
+    if (fmSynthIsSlotEmpty(destInstIdx) ||
+        (InstType)fmSynthPatch(destInstIdx).type != InstType::Sampler) {
+      fmSynthCreateInSlot(destInstIdx, InstType::Sampler);
+    }
+    char prefix[8];
+    if (srcMode == SamplerBounceSrc::FullMix) {
+      snprintf(prefix, sizeof(prefix), "MIX");
+    } else {
+      snprintf(prefix, sizeof(prefix), "%c%d", srcIsMidi ? 'M' : 'A', srcTrack + 1);
+    }
+    if (!sliceBounceWavToSampler(tempPath, samplesDir, prefix, regionFrames,
+                                 destInstIdx, sliceCount, startKeyIdx)) {
+      bounceRes = MasterExportResult::Error;
+    } else {
+      samplerRefreshDirRandomVariants(samplesDir);
+      markSongDirty();
+    }
+  }
+
+  if (SD.sdfs.exists(tempPath)) {
+    SD.sdfs.remove(tempPath);
+  }
+  syncSdCard();
+  (void)usedRealtime;
+
+  noteUserActivity();
+  inputSwallowModalKeys();
+  inputClearRepeat();
+  board.tft().fillRect(SX(32), SY(80), SX(256), SY(48), BG);
+  invalidateAllPagesCache();
+  uiForceRedraw();
+  return bounceRes;
+}
+
 static bool lastSessionWasSaved = true;
 
 FLASHMEM void flushHeaders() {
@@ -4917,6 +6034,7 @@ FLASHMEM void flushHeaders() {
   storageCancelSamplerKeyRecord();
   storageDiscardPendingSamplerKeyRecord();
   storageStopTransport();
+  storageClearTapeUndoState();
   trackEditReset(false);
   samplerStopAllStreams();
   samplerRemoveClipboardFile();

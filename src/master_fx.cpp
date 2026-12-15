@@ -548,6 +548,12 @@ static uint8_t inDlyPct = 0;
 static uint8_t inDfbPct = 0;
 static float masterDlyAuxBoostL = 0.0f;
 static float masterDlyAuxBoostR = 0.0f;
+static uint8_t dubDlyHoldPct = 0;
+static uint8_t dubDlyHoldFbPct = 0;
+static uint8_t dubDlyTailPct = 0;
+static uint8_t dubDlyTailFbPct = 0;
+static volatile uint16_t dubDlyTailBlocks = 0;
+static volatile bool dubDlyTailExpired = false;
 
 static inline uint8_t effMasterDlyForArb() {
   return (inputSmpRecActive && inDlyPct > 0) ? 0u : masterDlyPct;
@@ -555,6 +561,24 @@ static inline uint8_t effMasterDlyForArb() {
 
 static inline uint8_t effMasterDfbForArb() {
   return (inputSmpRecActive && inDlyPct > 0) ? 0u : masterDfbPct;
+}
+
+static inline uint8_t effMasterDlySendForArb() {
+  uint8_t base = effMasterDlyForArb();
+  return (dubDlyHoldPct > base) ? dubDlyHoldPct : base;
+}
+
+static inline uint8_t effMasterDlyTankPct() {
+  uint8_t send = effMasterDlySendForArb();
+  uint8_t tail = (dubDlyTailBlocks > 0) ? dubDlyTailPct : 0u;
+  return (tail > send) ? tail : send;
+}
+
+static inline uint8_t effMasterDlyTankFbPct() {
+  uint8_t base = effMasterDfbForArb();
+  uint8_t hold = (dubDlyHoldFbPct > base) ? dubDlyHoldFbPct : base;
+  uint8_t tail = (dubDlyTailBlocks > 0) ? dubDlyTailFbPct : 0u;
+  return (tail > hold) ? tail : hold;
 }
 
 static inline float warmDelaySaturate(float x, float drive, float invDrive, float asym) {
@@ -946,11 +970,11 @@ static inline void stepDelayTank(DelayState &u, float srcL, float srcR, float &w
 }
 
 static bool isDelayEnabled() {
-  return effMasterDlyForArb() > 0 && dly.enabled;
+  return effMasterDlyTankPct() > 0 && dly.enabled;
 }
 
 static bool isDelayFeedbackActive() {
-  return masterDfbPct > 0;
+  return masterDfbPct > 0 || dubDlyHoldFbPct > 0;
 }
 
 FLASHMEM static void resetDelayState() {
@@ -959,7 +983,7 @@ FLASHMEM static void resetDelayState() {
 
 FLASHMEM void setMasterDelay(uint8_t pct) {
   masterDlyPct = (uint8_t)constrain((int)pct, 0, 100);
-  uint8_t eff = max(max(effMasterDlyForArb(), instDlyPct), max(trackDlyPct, inDlyPct));
+  uint8_t eff = max(max(effMasterDlyTankPct(), instDlyPct), max(trackDlyPct, inDlyPct));
   if (eff != dly.wetPct || eff == 0) {
     configureDelayUnit(dly, eff);
   }
@@ -968,7 +992,7 @@ FLASHMEM void setMasterDelay(uint8_t pct) {
 
 FLASHMEM void setMasterDelayFeedback(uint8_t pct) {
   masterDfbPct = (uint8_t)constrain((int)pct, 0, 100);
-  uint8_t eff = max(max(effMasterDfbForArb(), instDfbPct), max(trackDfbPct, inDfbPct));
+  uint8_t eff = max(max(effMasterDlyTankFbPct(), instDfbPct), max(trackDfbPct, inDfbPct));
   if (eff != dly.fbPct || eff == 0) {
     updateDelayUnitFeedback(dly, eff);
   }
@@ -1039,13 +1063,25 @@ static uint8_t inVerbPct = 0;
 static volatile uint8_t verbOwner = VERB_OWNER_MASTER;
 static float masterVerbAuxBoostL = 0.0f;
 static float masterVerbAuxBoostR = 0.0f;
+static uint8_t dubVerbHoldPct = 0;
+static float dubVerbHoldMix = 0.0f;
+static uint8_t dubVerbTailPct = 0;
+static volatile uint16_t dubVerbTailBlocks = 0;
+static volatile bool dubVerbTailExpired = false;
 
 static inline uint8_t effMasterVerbForArb() {
   return (inputSmpRecActive && inVerbPct > 0) ? 0u : masterVerbPct;
 }
 
+static inline uint8_t effMasterVerbTankPct() {
+  uint8_t base = effMasterVerbForArb();
+  uint8_t hold = (dubVerbHoldPct > base) ? dubVerbHoldPct : base;
+  uint8_t tail = (dubVerbTailBlocks > 0) ? dubVerbTailPct : 0u;
+  return (tail > hold) ? tail : hold;
+}
+
 static inline void refreshVerbOwner() {
-  const uint8_t effMV = effMasterVerbForArb();
+  const uint8_t effMV = effMasterVerbTankPct();
   if (effMV > 0)                                   verbOwner = VERB_OWNER_MASTER;
   else if (trackVerbPct > 0)                       verbOwner = VERB_OWNER_TRACK;
   else if (instVerbPct > 0 && inVerbPct > 0)       verbOwner = VERB_OWNER_TRACK;
@@ -1054,19 +1090,19 @@ static inline void refreshVerbOwner() {
 }
 
 static inline bool isMasterReverbBusActive() {
-  const uint8_t effMV = effMasterVerbForArb();
+  const uint8_t effMV = effMasterVerbTankPct();
   return verb.enabled &&
          (effMV > 0 ||
           (verbOwner == VERB_OWNER_MASTER && instVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0));
 }
 
 static inline bool isInstReverbBusActive() {
-  return verb.enabled && effMasterVerbForArb() == 0 && trackVerbPct == 0 && inVerbPct == 0 &&
+  return verb.enabled && effMasterVerbTankPct() == 0 && trackVerbPct == 0 && inVerbPct == 0 &&
          (instVerbPct > 0 || verbOwner == VERB_OWNER_INST);
 }
 
 static inline bool isInputReverbInlineActive() {
-  return verb.enabled && effMasterVerbForArb() == 0 && trackVerbPct == 0 && instVerbPct == 0 &&
+  return verb.enabled && effMasterVerbTankPct() == 0 && trackVerbPct == 0 && instVerbPct == 0 &&
          (inVerbPct > 0 || verbOwner == VERB_OWNER_INPUT);
 }
 
@@ -1401,7 +1437,7 @@ FLASHMEM void setMasterReverb(uint8_t pct) {
   masterVerbPct = (uint8_t)constrain((int)pct, 0, 100);
   masterVerbTargetMix = computeReverbMix(masterVerbPct);
   refreshVerbOwner();
-  uint8_t eff = max(max(effMasterVerbForArb(), instVerbPct), max(trackVerbPct, inVerbPct));
+  uint8_t eff = max(max(effMasterVerbTankPct(), instVerbPct), max(trackVerbPct, inVerbPct));
   if (eff != verb.curPct || eff == 0) {
     configureReverbUnit(verb, eff);
   }
@@ -1508,6 +1544,7 @@ struct TapeUnit {
   int16_t wowIdx = 0;
   int16_t flutIdx = 0;
   uint8_t modSubPhase = 0;
+  uint8_t curPct = 0;
   volatile bool enabled = false;
   float wowPhase = 0.0f;
   float flutPhase = 0.0f;
@@ -1610,11 +1647,39 @@ FLASHMEM static void resetTapeUnit(TapeUnit &u) {
   clearTapeUnitBuffers(u);
 }
 
+PROGMEM static const char *const TAPE_OXIDE_BOX_LABELS[TAPE_OXIDE_COUNT] = {
+  "TAPE", "WORN", "STUD"
+};
+PROGMEM static const char *const TAPE_OXIDE_COMPACT_LABELS[TAPE_OXIDE_COUNT] = {
+  "TAP", "WRN", "STD"
+};
+PROGMEM static const char *const TAPE_OXIDE_TOAST_LABELS[TAPE_OXIDE_COUNT] = {
+  "TAPE: CHROME (BALANCED)",
+  "TAPE: WORN 4-TRK",
+  "TAPE: STUDIO REEL"
+};
+static uint8_t curTapeOxideMode = TAPE_OXIDE_CHROME;
+
+FLASHMEM TapeOxideMode getTapeOxideMode() {
+  return (TapeOxideMode)curTapeOxideMode;
+}
+
+FLASHMEM const char *tapeBoxLabel(bool compact) {
+  uint8_t idx = (curTapeOxideMode < TAPE_OXIDE_COUNT) ? curTapeOxideMode : 0u;
+  return compact ? TAPE_OXIDE_COMPACT_LABELS[idx] : TAPE_OXIDE_BOX_LABELS[idx];
+}
+
+FLASHMEM const char *tapeOxideToastLabel() {
+  uint8_t idx = (curTapeOxideMode < TAPE_OXIDE_COUNT) ? curTapeOxideMode : 0u;
+  return TAPE_OXIDE_TOAST_LABELS[idx];
+}
+
 FLASHMEM static void configureTapeUnit(TapeUnit &u, uint8_t pct) {
   pct = (uint8_t)constrain((int)pct, 0, 100);
   if (pct == 0) {
     bool wasEnabled = u.enabled;
     uint32_t irq = saveIrq();
+    u.curPct = 0;
     u.enabled = false;
     u.irMix = 0.0f;
     u.satMix = 0.0f;
@@ -1642,32 +1707,53 @@ FLASHMEM static void configureTapeUnit(TapeUnit &u, uint8_t pct) {
   float t = (float)pct * 0.01f;
   float satMix = min(1.0f, 1.8f * t);
   float irMix = 0.65f * sqrtf(t);
-  float bumpGain = 0.40f * t; // +1.5..+3.3 dB warm low-end head bump around 60..130 Hz
+  float bumpGain = 0.40f * t;
 
-  // Progressive, musical wow & flutter excursion that increases clearly with Tape %
-  float wowTgt = 0.0f, flutTgt = 0.0f;
+  float curve = 0.0f;
   if (t > 0.05f) {
     float s = (t - 0.05f) * 1.05263158f;
-    float curve = s * (0.42f + 0.58f * s);
-    wowTgt = 85.0f * curve;  // up to ~1.93 ms slow capstan drift at 100%
-    flutTgt = 36.0f * curve; // up to ~0.82 ms smoothed flutter at 100%
+    curve = s * (0.42f + 0.58f * s);
   }
-
+  float wowTgt = 85.0f * curve;
+  float flutTgt = 36.0f * curve;
   float nPole = 0.998f + 0.0015f * t;
   float nMod = 0.012f * t;
   float dropDepth = 0.14f * t;
-
-  // Post-saturation 2-pole tape head loss LPF: rolls off highs from 14 kHz (low %) down to 5.5 kHz (100%)
   float fcBase = 14000.0f - 8500.0f * sqrtf(t * sqrtf(t));
-  float baseAlpha = 1.0f - expf(-6.28318531f * fcBase / (float)SAMPLE_RATE_HZ);
-
-  // Smooth non-folding oxide saturation drive (1.0x up to 2.50x = +8.0 dB) + warm 2nd-harmonic asymmetry
   float drive = 1.0f + 1.50f * t * (0.50f + 0.50f * t);
   float asym = 0.16f * t;
+
+  if (curTapeOxideMode == TAPE_OXIDE_WORN) {
+    // Worn 4-Track cassette: stronger head color, faster wow/flutter onset, deeper dropouts, darker 3.8 kHz ceiling
+    irMix = min(0.90f, 0.85f * sqrtf(t));
+    bumpGain = 0.52f * t;
+    float wornCurve = (curve > 0.0f) ? sqrtf(curve) : 0.0f;
+    wowTgt = min(85.0f, 85.0f * wornCurve);
+    flutTgt = min(36.0f, 36.0f * wornCurve);
+    nMod = 0.022f * t;
+    dropDepth = 0.28f * t;
+    fcBase = 10500.0f - 6700.0f * sqrtf(t * sqrtf(t));
+    drive = 1.0f + 2.15f * t * (0.55f + 0.45f * t);
+    asym = 0.24f * t;
+  } else if (curTapeOxideMode == TAPE_OXIDE_STUDIO) {
+    // Clean 15-ips Studio Reel: open 18..12 kHz bandwidth, tight transport, gentle warm saturation
+    irMix = 0.35f * sqrtf(t);
+    bumpGain = 0.24f * t;
+    wowTgt = 22.0f * curve;
+    flutTgt = 9.0f * curve;
+    nMod = 0.004f * t;
+    dropDepth = 0.03f * t;
+    fcBase = 18000.0f - 6000.0f * t * t;
+    drive = 1.0f + 0.95f * t * (0.50f + 0.50f * t);
+    asym = 0.09f * t;
+  }
+
+  float baseAlpha = 1.0f - expf(-6.28318531f * fcBase / (float)SAMPLE_RATE_HZ);
   float refOut = softTanhRational(drive * 0.55f) / 0.55f;
   float invNorm = (refOut > 0.01f) ? (1.0f / refOut) : 1.0f;
 
   uint32_t irq = saveIrq();
+  u.curPct = pct;
   u.irMix = irMix;
   u.satMix = satMix;
   u.headBumpGain = bumpGain;
@@ -2623,6 +2709,9 @@ FLASHMEM const char *masterFxLabel(int slot) {
   if (slot == MASTER_FX_DFB) {
     return delayFbBoxLabel(false);
   }
+  if (slot == MASTER_FX_TAPE) {
+    return tapeBoxLabel(false);
+  }
   return masterFxOpsFor(slot).shortLabel;
 }
 
@@ -2634,17 +2723,28 @@ FLASHMEM void setMasterFxSlot(int slot, uint8_t pct) {
 }
 
 FLASHMEM void resetMasterFxState() {
+  uint32_t irq = saveIrq();
+  dubDlyHoldPct = 0;
+  dubDlyHoldFbPct = 0;
+  dubDlyTailPct = 0;
+  dubDlyTailFbPct = 0;
+  dubDlyTailBlocks = 0;
+  dubDlyTailExpired = false;
+  dubVerbHoldPct = 0;
+  dubVerbHoldMix = 0.0f;
+  dubVerbTailPct = 0;
+  dubVerbTailBlocks = 0;
+  dubVerbTailExpired = false;
+  masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
+  masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
+  masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
+  restoreIrq(irq);
   if (instChorPct == 0 && trackChorPct == 0 && inChorPct == 0) resetChorusState();
   if (instDlyPct  == 0 && trackDlyPct  == 0 && inDlyPct  == 0) resetDelayState();
   if (instVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0) resetReverbState();
   resetTapeState();
   resetCompState();
   resetMasterEqState();
-  uint32_t irq = saveIrq();
-  masterChorAuxBoostL = masterChorAuxBoostR = 0.0f;
-  masterDlyAuxBoostL = masterDlyAuxBoostR = 0.0f;
-  masterVerbAuxBoostL = masterVerbAuxBoostR = 0.0f;
-  restoreIrq(irq);
 }
 
 // ============================================================================
@@ -2750,9 +2850,9 @@ FLASHMEM static void refreshPureInstAuxCache() {
 FLASHMEM static void syncSharedAuxTanksSlow() {
   refreshVerbOwner();
   uint8_t effChor = max(max(effMasterChorForArb(), instChorPct), max(trackChorPct, inChorPct));
-  uint8_t effDfb  = max(max(effMasterDfbForArb(),  instDfbPct),  max(trackDfbPct,  inDfbPct));
-  uint8_t effDly  = max(max(effMasterDlyForArb(),  instDlyPct),  max(trackDlyPct,  inDlyPct));
-  uint8_t effVerb = max(max(effMasterVerbForArb(), instVerbPct), max(trackVerbPct, inVerbPct));
+  uint8_t effDfb  = max(max(effMasterDlyTankFbPct(), instDfbPct), max(trackDfbPct, inDfbPct));
+  uint8_t effDly  = max(max(effMasterDlyTankPct(),   instDlyPct), max(trackDlyPct, inDlyPct));
+  uint8_t effVerb = max(max(effMasterVerbTankPct(),  instVerbPct), max(trackVerbPct, inVerbPct));
 
   if (effChor != chor.curPct || effChor == 0) {
     configureChorusUnit(chor, effChor, effChor == 0);
@@ -2767,6 +2867,68 @@ FLASHMEM static void syncSharedAuxTanksSlow() {
     configureReverbUnit(verb, effVerb, effVerb == 0);
   }
   refreshPureInstAuxCache();
+}
+
+FLASHMEM void setMasterDubDelayThrow(bool active, uint8_t wetPct, uint8_t fbPct) {
+  uint32_t irq = saveIrq();
+  if (active) {
+    dubDlyHoldPct = (uint8_t)constrain((int)wetPct, 0, 100);
+    dubDlyHoldFbPct = (uint8_t)constrain((int)fbPct, 0, 100);
+    dubDlyTailPct = 0;
+    dubDlyTailFbPct = 0;
+    dubDlyTailBlocks = 0;
+    dubDlyTailExpired = false;
+  } else {
+    if (dubDlyHoldPct > masterDlyPct) {
+      dubDlyTailPct = dubDlyHoldPct;
+      dubDlyTailFbPct = dubDlyHoldFbPct;
+      dubDlyTailBlocks = 2000u; // ~5.8 s natural echo tail with muted new Master dry input
+      dubDlyTailExpired = false;
+    }
+    dubDlyHoldPct = 0;
+    dubDlyHoldFbPct = 0;
+  }
+  restoreIrq(irq);
+  syncSharedAuxTanksSlow();
+}
+
+FLASHMEM void setMasterDubReverbThrow(bool active, uint8_t wetPct) {
+  uint8_t clamped = (uint8_t)constrain((int)wetPct, 0, 100);
+  float holdMix = active ? computeReverbMix(clamped) : 0.0f;
+  uint32_t irq = saveIrq();
+  if (active) {
+    dubVerbHoldPct = clamped;
+    dubVerbHoldMix = holdMix;
+    dubVerbTailPct = 0;
+    dubVerbTailBlocks = 0;
+    dubVerbTailExpired = false;
+  } else {
+    if (dubVerbHoldPct > masterVerbPct) {
+      dubVerbTailPct = dubVerbHoldPct;
+      dubVerbTailBlocks = 2400u; // ~7.0 s natural reverberant wash decay
+      dubVerbTailExpired = false;
+    }
+    dubVerbHoldPct = 0;
+    dubVerbHoldMix = 0.0f;
+  }
+  restoreIrq(irq);
+  syncSharedAuxTanksSlow();
+}
+
+FLASHMEM void serviceMasterDubFxTails() {
+  if (!dubDlyTailExpired && !dubVerbTailExpired) return;
+  uint32_t irq = saveIrq();
+  if (dubDlyTailExpired) {
+    dubDlyTailExpired = false;
+    dubDlyTailPct = 0;
+    dubDlyTailFbPct = 0;
+  }
+  if (dubVerbTailExpired) {
+    dubVerbTailExpired = false;
+    dubVerbTailPct = 0;
+  }
+  restoreIrq(irq);
+  syncSharedAuxTanksSlow();
 }
 
 // Per-Instrument dedicated Tape (4 stereo slots RAM1 + 4 stereo slots DMAMEM) & Comp (8 stereo slots RAM1)
@@ -3259,6 +3421,28 @@ static CompUnit inputComp[2] = {
   { &inputCompChanPool[0], 2 },
   { &inputCompChanPool[2], 2 }
 };
+
+FLASHMEM void setTapeOxideMode(uint8_t mode) {
+  uint8_t next = (mode < TAPE_OXIDE_COUNT) ? mode : (uint8_t)TAPE_OXIDE_CHROME;
+  if (next == curTapeOxideMode) return;
+  curTapeOxideMode = next;
+  if (masterTape.curPct > 0) configureTapeUnit(masterTape, masterTape.curPct);
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    if (trackTape[t].curPct > 0) configureTapeUnit(trackTape[t], trackTape[t].curPct);
+  }
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if (instTape[i].curPct > 0) configureTapeUnit(instTape[i], instTape[i].curPct);
+  }
+  for (int s = 0; s < 2; s++) {
+    if (inputTape[s].curPct > 0) configureTapeUnit(inputTape[s], inputTape[s].curPct);
+  }
+}
+
+FLASHMEM TapeOxideMode cycleTapeOxideMode() {
+  uint8_t next = (uint8_t)((curTapeOxideMode + 1u) % TAPE_OXIDE_COUNT);
+  setTapeOxideMode(next);
+  return (TapeOxideMode)curTapeOxideMode;
+}
 
 static int32_t usbInputTailSamples = 0;
 static uint16_t usbInputSilentBlocks = 0;
@@ -3853,8 +4037,8 @@ FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
   }
 
   const uint8_t mChor = effMasterChorForArb();
-  const uint8_t mDly  = effMasterDlyForArb();
-  const uint8_t mVerb = effMasterVerbForArb();
+  const uint8_t mDly  = effMasterDlyTankPct();
+  const uint8_t mVerb = effMasterVerbTankPct();
 
   bool inSharedChor = false, inSharedDly = false, inSharedVerb = false;
   if (inCtx) {
@@ -4131,10 +4315,34 @@ void processMasterFxBlock(float *mixL, float *mixR, int numFrames,
                           const float *dlyAuxL,  const float *dlyAuxR,
                           const float *verbAuxL, const float *verbAuxR) {
   if (numFrames <= 0) return;
+
+  // Step post-release Dub Delay / Reverb send-throw decay counters (ISR-safe, zero FLASHMEM calls)
+  if (dubDlyTailBlocks > 0) {
+    uint16_t rem = dubDlyTailBlocks - 1u;
+    dubDlyTailBlocks = rem;
+    if (rem < 64u && effMasterDlyForArb() == 0 && instDlyPct == 0 && trackDlyPct == 0 && inDlyPct == 0) {
+      dly.wetMix = ((float)dubDlyTailPct * 0.01f) * ((float)rem * (1.0f / 64.0f));
+    }
+    if (rem == 0) {
+      dubDlyTailExpired = true;
+    }
+  }
+  if (dubVerbTailBlocks > 0) {
+    uint16_t rem = dubVerbTailBlocks - 1u;
+    dubVerbTailBlocks = rem;
+    if (rem == 0) {
+      dubVerbTailExpired = true;
+      if (effMasterVerbForArb() == 0 && instVerbPct == 0 && trackVerbPct == 0 && inVerbPct == 0) {
+        verb.mix = 0.0f;
+      }
+    }
+  }
+
   const uint8_t mChor = effMasterChorForArb();
-  const uint8_t mDly  = effMasterDlyForArb();
+  const uint8_t mDlySend = effMasterDlySendForArb();
+  const uint8_t mDlyTank = effMasterDlyTankPct();
   const bool doChor = (mChor > 0) && chor.enabled;
-  const bool doDlay = (mDly  > 0) && dly.enabled;
+  const bool doDlay = (mDlyTank > 0) && dly.enabled;
   const bool doVerb = isMasterReverbBusActive();
   const bool doTape = masterTape.enabled;
   const bool doComp = masterComp.enabled;
@@ -4156,11 +4364,12 @@ void processMasterFxBlock(float *mixL, float *mixR, int numFrames,
                        chorAuxL, chorAuxR, false);
   }
   if (doDlay) {
-    processDelayBlock(dly, mixL, mixR, numFrames, (float)mDly * 0.01f,
+    processDelayBlock(dly, mixL, mixR, numFrames, (float)mDlySend * 0.01f,
                       dlyAuxL, dlyAuxR, false);
   }
   if (doVerb) {
-    processReverbBlock(verb, mixL, mixR, numFrames, masterVerbTargetMix,
+    const float mVerbSendMix = (dubVerbHoldPct > masterVerbPct) ? dubVerbHoldMix : masterVerbTargetMix;
+    processReverbBlock(verb, mixL, mixR, numFrames, mVerbSendMix,
                        verbAuxL, verbAuxR, false);
   }
   if (doTape) processTapeBlock(masterTape, mixL, mixR, numFrames, true);

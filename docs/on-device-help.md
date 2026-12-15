@@ -27,10 +27,11 @@ TRANSPORT
 - SHIFT+EDIT - on record button toggles punch in
 - OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point
 - SHIFT+EDIT - on << and >> buttons to seek playhead to punch/loop in and out points
-- EDIT+U/D - on play button will toggle between fwrd and rev 1.0x playback speeds
-- EDIT+L/R - on play button will change playback speed
+- SHIFT+EDIT - on play button cycles speed mode (RATIO 0.25x, SEMI +/-12st, FINE +/-50c)
+- EDIT+U/D - on play button flips forward and reverse direction
+- EDIT+L/R - on play button changes speed/pitch (armed rec supports +/-0.5x, +/-1.0x, +/-2.0x)
 - OPT+EDIT - on play button resets to 1.0x fwrd playback
-- Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE in Song Settings)
+- Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE, VARISPEED LINK, and TAPE MOTOR in Song Settings)
 
 AUDIO
 - [see also pg1 GLOBAL help]
@@ -38,7 +39,8 @@ AUDIO
 - 2xOPT - change timeline zoom (except when noted)
 - 2xOPT - on VOL/BAL cycles through track FX
   - tap EDIT - on DFB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)
-- 2xSHIFT - invoke CHORD/NOTE input tool
+  - tap EDIT - on TAP cycles tape oxide mode (CHROME, WORN 4-TRK, STUDIO)
+- 2xSHIFT - invoke CHORD/NOTE input tool (defaults to 6-DUB tape dub macros)
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
 - on VOL box:
   - EDIT - toggle track SOLO on/off
@@ -46,6 +48,7 @@ AUDIO
 - on track waveform box:
   - EDIT - toggle arm recording on/off
   - SHIFT+EDIT - toggle punch+arm recording on/off
+  - OPT+EDIT - undo/redo last audio pass or clear track
   - SHIFT+OPT - start track editor selection. then:
     - OPT - toggle between defining start/end points
     - when selecting start/end - use cursor in top timeline bar to define point
@@ -54,6 +57,7 @@ AUDIO
     - then SHIFT+OPT to confirm region and open track edit options
     - OPT - at any point after this cancels operation
     - QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)
+    - BOUNCE TO SAMPLER - bounces/slices region (1, 4, 8, 16 keys) directly to Sampler
     - if COPY/CUT chosen:
       - use EDIT to select destination track
       - then define start point
@@ -80,6 +84,7 @@ MIDI
     - then SHIFT+OPT to confirm region and open track edit options
     - OPT - at any point after this cancels operation
     - QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)
+    - -> SMPLR - bounces/slices MIDI region (1, 4, 8, 16 keys) directly to Sampler
     - if COPY/CUT chosen:
       - use EDIT to select destination track
       - then define start point
@@ -105,6 +110,7 @@ CHORD/NOTE INPUT
 - 6-CHORD mode: maps keys to chord degrees
 - 6-NOTE mode: maps keys to scale notes
 - 6-SMPLR mode: maps keys to sampler instr
+- 6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake; SHIFT:intense)
 - COMPASS, 6-CHORD play modes:
   - hold SHIFT - common borrowed chords from parallel keys
   - PLAY+U/D - changes chord voicings
@@ -143,3 +149,5 @@ MASTER
 - EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed
 - 2xOPT - in bottom FX/EQ row will toggle between FX/EQ
 - tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE
+- tap EDIT - on TAPE cycles oxide mode (CHROME, WORN 4-TRK, STUDIO); OPT+EDIT resets % then CHROME
+- 2xSHIFT - invoke 6-DUB momentary tape dub macros

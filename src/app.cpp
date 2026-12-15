@@ -838,7 +838,7 @@ FLASHMEM int clearTrackModalTrack() {
 }
 
 FLASHMEM static int clearTrackModalRowCols(int row, Page pg) {
-  if (row == 0) return (pg == Page::Midi) ? 3 : 1;
+  if (row == 0) return (pg == Page::Midi) ? 3 : 2;
   if (row == 1) return 3;
   return 4;
 }
@@ -849,7 +849,9 @@ FLASHMEM void openClearTrackModal(Page page, int track) {
   clearTrackModalPageVal = page;
   clearTrackModalTrackIdx = constrain(track, 0, TRACK_ROWS - 1);
   clearTrackModalRowIdx = 0;
-  clearTrackModalCursorIdx = 0; // Audio: 0 = YES; MIDI: 0 = ALL, 1 = NOTES, 2 = CC/PB
+  clearTrackModalCursorIdx = (page == Page::Audio)
+                                 ? (looper::storageCanUndoTapePass(clearTrackModalTrackIdx) ? 0 : 1)
+                                 : 0; // Audio: 0 = UNDO/REDO PASS, 1 = CLEAR; MIDI: 0 = ALL, 1 = NOTES, 2 = CC/PB
   clearTrackConfirmCol = -1;
   clearTrackModalReveal = false;
   clearTrackModalActive = true;
@@ -916,6 +918,30 @@ FLASHMEM void clearTrackModalConfirm() {
   int trk = clearTrackModalTrackIdx;
 
   if (row == 0) {
+    if (pg == Page::Audio && choice == 0) {
+      if (!looper::storageCanUndoTapePass(trk)) {
+        uiShowToast("NO PASS TO UNDO");
+        uiForceRedraw();
+        return;
+      }
+      if (looper::recording.mode != looper::Recording::Idle) {
+        uiShowToast("FINISH REC FIRST");
+        uiForceRedraw();
+        return;
+      }
+      clearTrackConfirmCol = -1;
+      clearTrackModalActive = false;
+      clearTrackModalReveal = false;
+      inputSwallowModalKeys();
+      bool ok = looper::storageToggleUndoLastTapePass(trk);
+      if (!ok) {
+        uiShowToast("UNDO FAILED");
+      } else {
+        uiShowToast(looper::storageIsTapePassRedo(trk) ? "PASS UNDONE" : "PASS REDONE");
+      }
+      uiForceRedraw();
+      return;
+    }
     if (looper::transport.mode != looper::TransportMode::Stopped) {
       clearTrackConfirmCol = -1;
       clearTrackModalActive = false;
@@ -1722,49 +1748,240 @@ FLASHMEM void toggleCursorOrLastArmedTrack() {
   }
 }
 
+static VarispeedUiMode gVarispeedUiMode = VarispeedUiMode::Ratio;
+static int8_t gVarispeedSemi = 0;   // -12 .. +12 st
+static int8_t gVarispeedCents = 0;  // -50 .. +50 c
+static bool gVarispeedRev = false;
+
+FLASHMEM VarispeedUiMode appVarispeedUiMode() {
+  return gVarispeedUiMode;
+}
+
+FLASHMEM void appResetVarispeedUiState() {
+  gVarispeedUiMode = VarispeedUiMode::Ratio;
+  gVarispeedSemi = 0;
+  gVarispeedCents = 0;
+  gVarispeedRev = false;
+}
+
+FLASHMEM const char *appTapeMotorModeLabel(TapeMotorMode mode) {
+  switch (mode) {
+    case TapeMotorMode::Cassette65ms: return "CASSETTE 65MS";
+    case TapeMotorMode::Reel220ms:    return "REEL 220MS";
+    case TapeMotorMode::Brake450ms:   return "BRAKE 450MS";
+    case TapeMotorMode::Instant:
+    default:                          return "INSTANT";
+  }
+}
+
+FLASHMEM static void syncChromaticCacheFromFp(int32_t fp) {
+  gVarispeedRev = (fp < 0);
+  int32_t absFp = gVarispeedRev ? -fp : fp;
+  if (absFp <= 0) {
+    gVarispeedSemi = 0;
+    gVarispeedCents = 0;
+    return;
+  }
+  float ratio = constrain((float)absFp * (1.0f / 65536.0f), 0.5f, 2.0f);
+  int totalCents = (int)lroundf(1200.0f * log2f(ratio));
+  totalCents = constrain(totalCents, MIN_VARISPEED_SEMI * 100, MAX_VARISPEED_SEMI * 100);
+  int semi = (totalCents >= 0) ? ((totalCents + 50) / 100) : ((totalCents - 50) / 100);
+  semi = constrain(semi, MIN_VARISPEED_SEMI, MAX_VARISPEED_SEMI);
+  int cents = constrain(totalCents - semi * 100, MIN_VARISPEED_CENTS, MAX_VARISPEED_CENTS);
+  gVarispeedSemi = (int8_t)semi;
+  gVarispeedCents = (int8_t)cents;
+}
+
 FLASHMEM void appStartTransport(bool useCountInAndThresh) {
+  if (transport.mode == TransportMode::Running && transport.spinDownStopping) {
+    transport.spinDownStopping = false;
+    transport.spinDownDone = false;
+    uiForceRedraw();
+    return;
+  }
   startTransportConfirmed(useCountInAndThresh);
 }
 
 FLASHMEM void appStopTransport() {
+  if (transport.mode == TransportMode::Running &&
+      !transport.spinDownStopping &&
+      transport.motorMode != TapeMotorMode::Instant &&
+      !anyTrackArmed() &&
+      recording.mode == Recording::Idle &&
+      !masterExportActive) {
+    transport.spinDownStopping = true;
+    transport.spinDownDone = false;
+    uiForceRedraw();
+    return;
+  }
   storageStopTransport();
 }
 
 FLASHMEM void appToggleTransport() {
   if (transport.mode == TransportMode::Stopped) {
     appStartTransport(true);
+  } else if (transport.mode == TransportMode::Running && transport.spinDownStopping) {
+    // Re-pressing PLAY during spin-down catches the capstan and spins back up!
+    transport.spinDownStopping = false;
+    transport.spinDownDone = false;
+    uiForceRedraw();
   } else {
     appStopTransport();
   }
 }
 
-FLASHMEM void appSetPlaybackSpeedQuarter(int speedQuarter) {
-  int clamped = constrain(speedQuarter, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
-  if (anyTrackArmed() && clamped != DEFAULT_SPEED_QUARTER && clamped != REVERSE_1X_SPEED_QUARTER) {
-    clamped = (clamped < 0) ? REVERSE_1X_SPEED_QUARTER : DEFAULT_SPEED_QUARTER;
+FLASHMEM void appSetPlaybackSpeedFp(int32_t speedFp) {
+  int32_t clamped = constrain(speedFp, -SPEED_FP_MAX, SPEED_FP_MAX);
+  if (anyTrackArmed() && !isValidRecordingSpeedFp(clamped)) {
+    clamped = (clamped < 0) ? -SPEED_FP_ONE : SPEED_FP_ONE;
   }
-  storageSetPlaybackSpeedQuarter((int8_t)clamped);
+  storageSetPlaybackSpeedFp(clamped);
+  syncChromaticCacheFromFp(transport.targetSpeedFp);
   updateMetronomeState();
 }
 
+FLASHMEM void appSetPlaybackSpeedQuarter(int speedQuarter) {
+  int clamped = constrain(speedQuarter, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
+  appSetPlaybackSpeedFp(speedQuarterToFp(clamped));
+}
+
 FLASHMEM void appEnsureValidRecordingSpeed() {
-  int sq = (int)transport.speedQuarter;
-  if (sq != DEFAULT_SPEED_QUARTER && sq != REVERSE_1X_SPEED_QUARTER) {
-    appSetPlaybackSpeedQuarter(DEFAULT_SPEED_QUARTER);
-    uiShowToast("SPEED: 1.00X");
+  if (!isValidRecordingSpeedFp(transport.targetSpeedFp)) {
+    int32_t snap = (transport.targetSpeedFp < 0) ? -SPEED_FP_ONE : SPEED_FP_ONE;
+    appSetPlaybackSpeedFp(snap);
+    uiShowToast((snap < 0) ? "SPEED: -1.00X" : "SPEED: 1.00X");
   }
+}
+
+FLASHMEM void appCycleVarispeedUiMode() {
+  int next = ((int)gVarispeedUiMode + 1) % (int)VarispeedUiMode::Count;
+  gVarispeedUiMode = (VarispeedUiMode)next;
+  if (gVarispeedUiMode != VarispeedUiMode::Ratio) {
+    syncChromaticCacheFromFp(transport.targetSpeedFp);
+    if (gVarispeedUiMode == VarispeedUiMode::Semitone) {
+      gVarispeedCents = 0;
+    }
+    int32_t nextFp = semitoneCentsToSpeedFp((int)gVarispeedSemi, (int)gVarispeedCents, gVarispeedRev);
+    if (!anyTrackArmed() || isValidRecordingSpeedFp(nextFp)) {
+      storageSetPlaybackSpeedFp(nextFp);
+    }
+    uiShowToast((gVarispeedUiMode == VarispeedUiMode::Semitone) ? "SPEED MODE: SEMI" : "SPEED MODE: FINE");
+  } else {
+    uiShowToast("SPEED MODE: RATIO");
+  }
+  uiForceRedraw();
+}
+
+FLASHMEM void appFlipPlaybackDirection(bool reverse) {
+  if (gVarispeedUiMode == VarispeedUiMode::Ratio) {
+    appSetPlaybackSpeedQuarter(reverse ? REVERSE_1X_SPEED_QUARTER : DEFAULT_SPEED_QUARTER);
+    return;
+  }
+  gVarispeedRev = reverse;
+  int32_t nextFp = semitoneCentsToSpeedFp((int)gVarispeedSemi, (int)gVarispeedCents, gVarispeedRev);
+  appSetPlaybackSpeedFp(nextFp);
+  char msg[28];
+  snprintf(msg, sizeof(msg), "SPEED: %s%+dST %+dC", gVarispeedRev ? "REV " : "", (int)gVarispeedSemi, (int)gVarispeedCents);
+  uiShowToast(msg);
 }
 
 FLASHMEM void appStepPlaybackSpeed(int deltaSteps) {
   if (deltaSteps == 0) return;
   if (anyTrackArmed()) {
-    int nextSq = (deltaSteps < 0) ? REVERSE_1X_SPEED_QUARTER : DEFAULT_SPEED_QUARTER;
+    // Valid armed recording speeds: -2.00x, -1.00x, -0.50x, +0.50x, +1.00x, +2.00x
+    PROGMEM static const int32_t REC_SPEEDS[6] = {
+      -SPEED_FP_DOUBLE, -SPEED_FP_ONE, -SPEED_FP_HALF,
+       SPEED_FP_HALF,    SPEED_FP_ONE,  SPEED_FP_DOUBLE
+    };
+    int curIdx = 4; // +1.00x default
+    int32_t curFp = transport.targetSpeedFp;
+    for (int i = 0; i < 6; i++) {
+      if (REC_SPEEDS[i] == curFp) {
+        curIdx = i;
+        break;
+      }
+    }
+    int nextIdx = constrain(curIdx + ((deltaSteps > 0) ? 1 : -1), 0, 5);
+    appSetPlaybackSpeedFp(REC_SPEEDS[nextIdx]);
+    int32_t fp = transport.targetSpeedFp;
+    int pct = (int)((abs(fp) * 100LL + 32768LL) / 65536LL);
+    char msg[28];
+    snprintf(msg, sizeof(msg), "REC SPEED: %s%d.%02dX", (fp < 0) ? "-" : "", pct / 100, pct % 100);
+    uiShowToast(msg);
+    return;
+  }
+
+  if (gVarispeedUiMode == VarispeedUiMode::Ratio) {
+    int curSq = (int)transport.speedQuarter;
+    int nextSq = constrain(curSq + deltaSteps, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
     appSetPlaybackSpeedQuarter(nextSq);
     return;
   }
-  int curSq = (int)transport.speedQuarter;
-  int nextSq = constrain(curSq + deltaSteps, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
-  appSetPlaybackSpeedQuarter(nextSq);
+
+  if (gVarispeedUiMode == VarispeedUiMode::Semitone) {
+    int nextSemi = constrain((int)gVarispeedSemi + deltaSteps, MIN_VARISPEED_SEMI, MAX_VARISPEED_SEMI);
+    gVarispeedSemi = (int8_t)nextSemi;
+    int32_t nextFp = semitoneCentsToSpeedFp((int)gVarispeedSemi, (int)gVarispeedCents, gVarispeedRev);
+    storageSetPlaybackSpeedFp(nextFp);
+    updateMetronomeState();
+    int pct = (int)((abs(nextFp) * 100LL + 32768LL) / 65536LL);
+    char msg[32];
+    if (gVarispeedCents != 0) {
+      snprintf(msg, sizeof(msg), "SPD:%s%+dST%+dC %d.%02dX",
+               gVarispeedRev ? "R" : "", (int)gVarispeedSemi, (int)gVarispeedCents, pct / 100, pct % 100);
+    } else {
+      snprintf(msg, sizeof(msg), "SPEED: %s%+d ST (%d.%02dX)",
+               gVarispeedRev ? "REV " : "", (int)gVarispeedSemi, pct / 100, pct % 100);
+    }
+    uiShowToast(msg);
+    return;
+  }
+
+  // VarispeedUiMode::FineCents
+  int totalCents = (int)gVarispeedSemi * 100 + (int)gVarispeedCents + deltaSteps;
+  totalCents = constrain(totalCents, MIN_VARISPEED_SEMI * 100, MAX_VARISPEED_SEMI * 100);
+  int semi = (totalCents >= 0) ? ((totalCents + 50) / 100) : ((totalCents - 50) / 100);
+  semi = constrain(semi, MIN_VARISPEED_SEMI, MAX_VARISPEED_SEMI);
+  int cents = constrain(totalCents - semi * 100, MIN_VARISPEED_CENTS, MAX_VARISPEED_CENTS);
+  gVarispeedSemi = (int8_t)semi;
+  gVarispeedCents = (int8_t)cents;
+  int32_t nextFp = semitoneCentsToSpeedFp(semi, cents, gVarispeedRev);
+  storageSetPlaybackSpeedFp(nextFp);
+  updateMetronomeState();
+  char msg[32];
+  snprintf(msg, sizeof(msg), "FINE: %s%+d ST %+dC", gVarispeedRev ? "REV " : "", semi, cents);
+  uiShowToast(msg);
+}
+
+FLASHMEM void appFormatPlaybackSpeedLabel(char *out, size_t outSz, bool includeStoppedPrefix) {
+  if (!out || outSz == 0) return;
+  int32_t fp = transport.targetSpeedFp;
+  bool rev = (fp < 0);
+  if (transport.mode == TransportMode::Running && transport.spinDownStopping) {
+    snprintf(out, outSz, "STOP..");
+    return;
+  }
+  if (gVarispeedUiMode == VarispeedUiMode::Ratio ||
+      (gVarispeedSemi == 0 && gVarispeedCents == 0)) {
+    int absPct = (int)((abs(fp) * 100LL + 32768LL) / 65536LL);
+    if (includeStoppedPrefix) {
+      snprintf(out, outSz, "%c %s%d.%02dX", rev ? '<' : '>', rev ? "-" : "", absPct / 100, absPct % 100);
+    } else {
+      snprintf(out, outSz, "%s%d.%02dX", rev ? "-" : "", absPct / 100, absPct % 100);
+    }
+    return;
+  }
+  char core[12];
+  if (gVarispeedUiMode == VarispeedUiMode::FineCents || gVarispeedCents != 0) {
+    snprintf(core, sizeof(core), "%s%+d%+03d", rev ? "R" : "", (int)gVarispeedSemi, (int)gVarispeedCents);
+  } else {
+    snprintf(core, sizeof(core), "%s%+dST", rev ? "R" : "", (int)gVarispeedSemi);
+  }
+  if (includeStoppedPrefix) {
+    snprintf(out, outSz, "%c %s", rev ? '<' : '>', core);
+  } else {
+    snprintf(out, outSz, "%s", core);
+  }
 }
 
 static uint8_t lastShiftPlayStage = 0;

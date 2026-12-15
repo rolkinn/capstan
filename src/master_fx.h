@@ -92,6 +92,9 @@ enum DelaySubdiv : uint8_t {
 void setMasterChorus(uint8_t pct);
 void setMasterDelay(uint8_t pct);
 void setMasterDelayFeedback(uint8_t pct);
+void setMasterDubDelayThrow(bool active, uint8_t wetPct, uint8_t fbPct);
+void setMasterDubReverbThrow(bool active, uint8_t wetPct);
+void serviceMasterDubFxTails();
 DelaySubdiv getDelaySubdiv();
 void setDelaySubdiv(uint8_t subdiv, float bpmVal, bool snap = false);
 DelaySubdiv cycleDelaySubdiv(float bpmVal);
@@ -99,8 +102,20 @@ void syncDelayTempoBpm(float bpmVal);
 const char *delayFbBoxLabel(bool compact = false);
 const char *delaySubdivToastLabel();
 uint16_t delayMinGateBlocks();
+enum TapeOxideMode : uint8_t {
+  TAPE_OXIDE_CHROME = 0, // Balanced Type II Chrome cassette (v2.3 default)
+  TAPE_OXIDE_WORN   = 1, // Worn 4-Track cassette (heavier wow/flutter, warmth, dropouts)
+  TAPE_OXIDE_STUDIO = 2, // Clean 15-ips Studio Reel (open highs, tight transport, gentle sat)
+  TAPE_OXIDE_COUNT  = 3
+};
+
 void setMasterReverb(uint8_t pct);
 void setMasterTape(uint8_t pct);
+TapeOxideMode getTapeOxideMode();
+void setTapeOxideMode(uint8_t mode);
+TapeOxideMode cycleTapeOxideMode();
+const char *tapeBoxLabel(bool compact = false);
+const char *tapeOxideToastLabel();
 void setMasterComp(uint8_t pct);
 const MasterEqParams &masterEqParams();
 void setMasterEqParams(const MasterEqParams &eq, bool snap = false);

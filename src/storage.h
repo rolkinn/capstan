@@ -122,9 +122,16 @@ void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi);
 void storageStopTransport();
 void storageSeekTape(uint32_t tapeFrame);
 void storageSetPlaybackSpeedQuarter(int8_t speedQuarter);
+void storageSetPlaybackSpeedFp(int32_t speedFp);
 void storageSyncArmedAudioTrack();
 void storageSyncLoopState();
+bool storageEngageLiveStutter(uint32_t stutterFrames);
+void storageReleaseLiveStutter();
 void clearAudioTrack(int t);
+bool storageCanUndoTapePass(int track);
+bool storageIsTapePassRedo(int track);
+bool storageToggleUndoLastTapePass(int track);
+void storageClearTapeUndoState();
 enum class MasterExportResult : uint8_t {
   Ok        = 0,
   Empty     = 1,
@@ -144,9 +151,18 @@ bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
 void storageRemoveClipboardFiles();
 uint32_t storageSongMaxAudibleFrame();
 bool storageAnyTailFxActive();
-MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarter = DEFAULT_SPEED_QUARTER);
-MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter = DEFAULT_SPEED_QUARTER);
+MasterExportResult storageExportMasterAudioWav(int32_t exportSpeedFp = SPEED_FP_ONE);
+MasterExportResult storageExportSongStemsWav(int32_t exportSpeedFp = SPEED_FP_ONE);
 int storageLastExportedStemCount();
+enum class SamplerBounceSrc : uint8_t {
+  TrackDry = 0,
+  TrackWet = 1,
+  FullMix  = 2
+};
+MasterExportResult storageBounceRegionToSampler(bool srcIsMidi, int srcTrack,
+                                                uint32_t startFrame, uint32_t endFrame,
+                                                int destInstIdx, int sliceCount,
+                                                int startKeyIdx, SamplerBounceSrc srcMode);
 enum class SamplerRecMode : uint8_t {
   ThreshAutoStartStop  = 0,
   ThreshAutoManualStop = 1,

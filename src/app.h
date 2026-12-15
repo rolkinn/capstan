@@ -108,15 +108,17 @@ enum SongSettingItem : int {
   PSET_MONITOR        = 4,
   PSET_TUNER          = 5,
   PSET_TIME_SIG       = 6,
-  PSET_CLOCK_OUT      = 7,
-  PSET_CLOCK          = 8,
-  PSET_TRANSPORT_IN   = 9,
-  PSET_MIDI_THRU      = 10,
-  PSET_SAVED_INST     = 11,
-  PSET_EXPORT_MIDI    = 12,
-  PSET_EXPORT_AUDIO   = 13,
-  PSET_EXPORT_STEMS   = 14,
-  PSET_COUNT          = 15
+  PSET_VARISPEED_LINK = 7,
+  PSET_TAPE_MOTOR     = 8,
+  PSET_CLOCK_OUT      = 9,
+  PSET_CLOCK          = 10,
+  PSET_TRANSPORT_IN   = 11,
+  PSET_MIDI_THRU      = 12,
+  PSET_SAVED_INST     = 13,
+  PSET_EXPORT_MIDI    = 14,
+  PSET_EXPORT_AUDIO   = 15,
+  PSET_EXPORT_STEMS   = 16,
+  PSET_COUNT          = 17
 };
 
 enum SysSettingItem : int {
@@ -411,7 +413,14 @@ void appStartTransport(bool useCountInAndThresh = true);
 void appStopTransport();
 void appToggleTransport();
 void appSetPlaybackSpeedQuarter(int speedQuarter);
+void appSetPlaybackSpeedFp(int32_t speedFp);
 void appStepPlaybackSpeed(int deltaSteps);
+void appFlipPlaybackDirection(bool reverse);
+void appCycleVarispeedUiMode();
+VarispeedUiMode appVarispeedUiMode();
+void appResetVarispeedUiState();
+void appFormatPlaybackSpeedLabel(char *out, size_t outSz, bool includeStoppedPrefix);
+const char *appTapeMotorModeLabel(TapeMotorMode mode);
 void appEnsureValidRecordingSpeed();
 void appSeekTape(uint32_t frame);
 void appResetShiftPlayCycle();

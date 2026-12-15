@@ -31,7 +31,7 @@ FLASHMEM static bool audioParamCellFxSlot(AudioParamMode mode, int cell,
       return false;
     case AUD_PMODE_RVB_TAPE:
       if (cell == AUD_CELL_VOL) { outSlot = AUD_FX_RVRB;  outLbl = "RVB"; return true; }
-      if (cell == AUD_CELL_PAN) { outSlot = AUD_FX_TAPE;  outLbl = "TAP"; return true; }
+      if (cell == AUD_CELL_PAN) { outSlot = AUD_FX_TAPE;  outLbl = tapeBoxLabel(true); return true; }
       return false;
     case AUD_PMODE_COMP:
       if (cell == AUD_CELL_VOL || cell == AUD_CELL_PAN) {
@@ -359,7 +359,9 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       uint8_t pctR = getAudioTrackFx(t, slotR);
       char rStr[8];
       formatAudioFxVal(pctR, rStr, sizeof(rStr));
-      bool activeR = (pctR > 0) || (slotR == AUD_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE);
+      bool activeR = (pctR > 0) ||
+                     (slotR == AUD_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE) ||
+                     (slotR == AUD_FX_TAPE && getTapeOxideMode() != TAPE_OXIDE_CHROME);
       drawTwoLineParamBox(SX(286), y, SX(32), h, lblR, rStr,
                           selC == AUD_CELL_PAN, activeR, ACCENT,
                           SY(7), SY(21), prevAudioTrackKey[visSlot][AUD_CELL_PAN], full);
@@ -683,6 +685,12 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
     audioInvalidateCache();
     uiShowToast(delaySubdivToastLabel());
     uiForceRedraw();
+  } else if (!shiftHeld && audioParamMode() == AUD_PMODE_RVB_TAPE && audioCell == AUD_CELL_PAN) {
+    cycleTapeOxideMode();
+    saveSessionWhenIdle();
+    audioInvalidateCache();
+    uiShowToast(tapeOxideToastLabel());
+    uiForceRedraw();
   }
 }
 
@@ -719,6 +727,11 @@ FLASHMEM static void audioOnResetParam() {
           saveSessionWhenIdle();
           audioInvalidateCache();
           uiShowToast(delaySubdivToastLabel());
+        } else if (fxSlot == AUD_FX_TAPE && getTapeOxideMode() != TAPE_OXIDE_CHROME) {
+          setTapeOxideMode(TAPE_OXIDE_CHROME);
+          saveSessionWhenIdle();
+          audioInvalidateCache();
+          uiShowToast(tapeOxideToastLabel());
         }
       } else if (audioCell == AUD_CELL_VOL) {
         setTrackMix(t, VOLUME_UNITY, tracks[t].balance);

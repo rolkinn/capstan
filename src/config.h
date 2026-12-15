@@ -87,6 +87,31 @@ constexpr int MAX_SPEED_QUARTER = 20;
 constexpr int DEFAULT_SPEED_QUARTER = 4;
 constexpr int REVERSE_1X_SPEED_QUARTER = -4;
 
+// Signed 16.16 fixed-point continuous varispeed (65536 = +1.00x, range -5.00x .. +5.00x)
+constexpr int32_t SPEED_FP_ONE    = 65536;
+constexpr int32_t SPEED_FP_HALF   = 32768;
+constexpr int32_t SPEED_FP_DOUBLE = 131072;
+constexpr int32_t SPEED_FP_MAX    = 5 * SPEED_FP_ONE;
+constexpr int MIN_VARISPEED_SEMI  = -12;
+constexpr int MAX_VARISPEED_SEMI  = 12;
+constexpr int MIN_VARISPEED_CENTS = -50;
+constexpr int MAX_VARISPEED_CENTS = 50;
+
+enum class VarispeedUiMode : uint8_t {
+  Ratio     = 0, // Classic 0.25x steps (-5.00x .. +5.00x)
+  Semitone  = 1, // 12-TET chromatic semitones (-12 .. +12 st = 0.50x .. 2.00x)
+  FineCents = 2, // Fine cents (-50 .. +50 c around active semitone)
+  Count     = 3
+};
+
+enum class TapeMotorMode : uint8_t {
+  Instant      = 0, // 0 ms instant start/stop (legacy default)
+  Cassette65ms = 1, // ~65 ms cassette deck spin-up / spin-down
+  Reel220ms    = 2, // ~220 ms reel-to-reel inertia
+  Brake450ms   = 3, // ~450 ms heavy turntable/capstan brake
+  Count        = 4
+};
+
 // MIDI hardware flags
 constexpr bool MIDI_OUT_ENABLED = true;
 constexpr bool MIDI_IN_ENABLED = true;

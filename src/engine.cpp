@@ -29,6 +29,7 @@ volatile AudioInputSource audioInputSource = AudioInputSource::All;
 volatile bool metronomeOn = false;
 volatile bool masterExportActive = false;
 volatile bool samplerRecActive = false;
+volatile float instVarispeedPitchRatio = 1.0f;
 volatile float inputMeterL = 0.0f, inputMeterR = 0.0f;
 volatile float outputMeterL = 0.0f, outputMeterR = 0.0f;
 
@@ -1084,10 +1085,10 @@ __attribute__((noinline)) static uint32_t packRecordingInputSample(
 }
 
 __attribute__((noinline)) static bool evaluateRecordingWindowSample(
-    int recTrk, int8_t sq, bool rev, bool loopOn, uint32_t tf, uint32_t at) {
+    int recTrk, int32_t spFp, bool rev, bool loopOn, uint32_t tf, uint32_t at) {
   bool wantRecHere = false;
   if (recTrk >= 0 && recTrk < NUM_AUDIO_TRACKS &&
-      (sq == DEFAULT_SPEED_QUARTER || sq == REVERSE_1X_SPEED_QUARTER) &&
+      isValidRecordingSpeedFp(spFp) &&
       (recording.mode == Recording::Armed || recording.mode == Recording::Active)) {
     if (transport.punchEnabled) {
       wantRecHere = (tf >= transport.punchInFrame && tf < transport.punchOutFrame);
@@ -1100,9 +1101,12 @@ __attribute__((noinline)) static bool evaluateRecordingWindowSample(
     }
   }
   if (wantRecHere && !recording.activeInWindow) {
+    uint32_t absFp = (uint32_t)(spFp < 0 ? -spFp : spFp);
     recording.activeInWindow = true;
     recording.mode = Recording::Active;
     recording.reverse = rev;
+    recording.speedRateMode = (absFp == (uint32_t)SPEED_FP_HALF) ? 1u
+                            : ((absFp == (uint32_t)SPEED_FP_DOUBLE) ? 2u : 0u);
     recording.startNow = at;
     recording.startTapeFrame = tf;
     recording.windowEntered = true;
@@ -1137,7 +1141,7 @@ void LooperEngine::onBeat() {
 __attribute__((noinline)) static void evalVarispeedTrackSample(
     bool trMono, const uint32_t *ring32, const int16_t *ring16,
     uint32_t rIdx, uint32_t avail, uint32_t tf, uint32_t recFrames,
-    bool revNow, bool loopOn, uint8_t fracQ, float decimW,
+    bool revNow, bool loopOn, uint16_t fracFp, float decimW,
     int16_t pL0, int16_t pL1, int16_t pR0, int16_t pR1,
     float &outL, float &outR) {
   float sL[6], sR[6];
@@ -1182,15 +1186,17 @@ __attribute__((noinline)) static void evalVarispeedTrackSample(
     fR[0] = sR[1]; fR[1] = sR[2]; fR[2] = sR[3]; fR[3] = sR[4];
   }
 
-  if (fracQ == 0u) {
+  if (fracFp == 0u) {
     outL = fL[1];
     outR = fR[1];
   } else {
-    const float t = (float)fracQ * 0.25f;
+    const float t = (float)fracFp * (1.0f / 65536.0f);
     outL = hermite4(fL[0], fL[1], fL[2], fL[3], t);
     outR = trMono ? outL : hermite4(fR[0], fR[1], fR[2], fR[3], t);
   }
 }
+
+static bool pendingLoopSplice = false;
 
 void LooperEngine::update() {
 #if defined(ARM_DWT_CYCCNT)
@@ -1321,7 +1327,19 @@ void LooperEngine::update() {
     ringReadIdx[t] = tracks[t].tail % RING_FRAMES;
   }
 
-  // Sync Input FX & Audio Track Aux targets BEFORE fmSynthRenderBlock so shared tanks arbitrate with zero 1-block lag
+  // Sync Input FX, Audio Track Aux, & TAPE+SYNTH varispeed pitch-link BEFORE fmSynthRenderBlock
+  const bool bypassMotorBlock = masterExportActive || (recording.mode != Recording::Idle);
+  if (bypassMotorBlock && tMode == TransportMode::Running) {
+    transport.curSpeedFp = transport.targetSpeedFp;
+  }
+  if (!transport.varispeedPitchLink) {
+    instVarispeedPitchRatio = 1.0f;
+  } else {
+    int32_t refFp = (tMode == TransportMode::Running) ? transport.curSpeedFp : transport.targetSpeedFp;
+    uint32_t absRef = (uint32_t)(refFp < 0 ? -refFp : refFp);
+    instVarispeedPitchRatio = (absRef == 0u) ? 0.001f
+                                             : constrain((float)absRef * (1.0f / 65536.0f), 0.001f, 5.0f);
+  }
   const uint32_t countInPulseSpb = max(1u, (uint32_t)(((uint64_t)max(1u, spb) * max((uint8_t)1u, (uint8_t)transport.metroPulseEighths)) / 2ULL));
   const bool willRunThisBlock =
       (tMode == TransportMode::Running) ||
@@ -1470,8 +1488,9 @@ void LooperEngine::update() {
   {
     uint32_t tfSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t stepSeq[AUDIO_BLOCK_SAMPLES];
-    uint8_t fracSeq[AUDIO_BLOCK_SAMPLES];
+    uint16_t fracSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t recActSeq[AUDIO_BLOCK_SAMPLES];
+    uint8_t spliceSeq[AUDIO_BLOCK_SAMPLES];
     float recTrackBufL[AUDIO_BLOCK_SAMPLES];
     float recTrackBufR[AUDIO_BLOCK_SAMPLES];
     float srcAudioBufL[AUDIO_BLOCK_SAMPLES];
@@ -1481,9 +1500,24 @@ void LooperEngine::update() {
     const bool expOut = expOutBlock;
     const int recTrkNow = recording.track;
     const bool overdubNow = recording.overdub;
-    const int8_t sqNow = transport.speedQuarter;
-    const bool revNow = (sqNow < 0);
-    const uint32_t absQNow = (uint32_t)(revNow ? -sqNow : sqNow);
+    const int32_t targetFpNow = transport.targetSpeedFp;
+    const bool revNow = (targetFpNow < 0);
+    const bool motorBypass = bypassMotorBlock || (recTrkNow >= 0);
+    const bool brakeNow = !motorBypass && transport.tapeBrakeHeld;
+    const bool spinStopNow = !motorBypass && transport.spinDownStopping;
+    const int32_t goalFpNow = (brakeNow || spinStopNow) ? 0 : targetFpNow;
+    uint8_t effMotorMode = (uint8_t)transport.motorMode;
+    if (motorBypass) {
+      effMotorMode = (uint8_t)TapeMotorMode::Instant;
+    } else if (brakeNow && transport.tapeBrakeFastOverride) {
+      effMotorMode = (uint8_t)TapeMotorMode::Cassette65ms;
+    } else if (brakeNow && effMotorMode == (uint8_t)TapeMotorMode::Instant) {
+      effMotorMode = (uint8_t)TapeMotorMode::Brake450ms;
+    }
+    const int32_t motorStepFp = motorSlewStepPerSample(effMotorMode);
+    int32_t curFp = motorBypass ? targetFpNow : transport.curSpeedFp;
+    uint32_t minAbsFpBlock = 0xFFFFFFFFu;
+    uint32_t maxAbsFpBlock = 0u;
     bool anySampleRan = false;
 
     for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
@@ -1549,6 +1583,7 @@ void LooperEngine::update() {
       if (tunerAudioTrk >= 0) {
         tunerAudioMono[i] = 0;
       }
+      spliceSeq[i] = 0u;
 
       // Handle Count-In mode: click metronome for countInRemainingBeats before starting tape
       if (tMode == TransportMode::CountIn) {
@@ -1561,15 +1596,30 @@ void LooperEngine::update() {
         fracSeq[i] = 0u;
         recActSeq[i] = 0u;
       } else {
+        const int32_t prevFp = curFp;
+        curFp = stepMotorSpeedFp(curFp, goalFpNow, motorStepFp);
+        if (spinStopNow && curFp == 0) {
+          transport.spinDownDone = true;
+        }
+        const uint32_t absFpNow = (uint32_t)(curFp < 0 ? -curFp : curFp);
+        if (absFpNow < minAbsFpBlock) minAbsFpBlock = absFpNow;
+        if (absFpNow > maxAbsFpBlock) maxAbsFpBlock = absFpNow;
+        if ((prevFp != 0 && curFp == 0) || pendingLoopSplice) {
+          spliceSeq[i] |= 1u;
+          pendingLoopSplice = false;
+        }
+
         uint32_t tf = transport.tapeFrame;
         const bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
         if (loopOn) {
           if (!revNow && tf >= transport.punchOutFrame) {
             tf = transport.punchInFrame;
             transport.tapeFrame = tf;
+            spliceSeq[i] |= 1u;
           } else if (revNow && (tf < transport.punchInFrame || tf >= transport.punchOutFrame)) {
             tf = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
             transport.tapeFrame = tf;
+            spliceSeq[i] |= 1u;
           }
         }
         if (__builtin_expect(!revNow && tf >= MAX_REC_FRAMES, 0)) {
@@ -1581,12 +1631,13 @@ void LooperEngine::update() {
           recActSeq[i] = 0u;
         } else {
           uint32_t stepFrames = 0;
-          uint8_t curFrac = 0u;
-          if (absQNow > 0) {
-            curFrac = (absQNow <= 8u) ? transport.subFrame : 0u;
-            uint32_t sub = (uint32_t)transport.subFrame + absQNow;
-            stepFrames = sub >> 2;
-            transport.subFrame = (uint8_t)(sub & 3u);
+          uint16_t curFrac = 0u;
+          if (absFpNow > 0u) {
+            curFrac = (absFpNow <= (uint32_t)SPEED_FP_DOUBLE) ? (uint16_t)transport.subFrameFp : 0u;
+            uint32_t sub = transport.subFrameFp + absFpNow;
+            stepFrames = sub >> 16;
+            transport.subFrameFp = sub & 0xFFFFu;
+            transport.subFrame = (uint8_t)(transport.subFrameFp >> 14);
             if (!revNow) {
               uint32_t maxStep = (loopOn && tf < transport.punchOutFrame)
                                      ? (transport.punchOutFrame - tf)
@@ -1599,7 +1650,8 @@ void LooperEngine::update() {
               if (stepFrames > maxStep) stepFrames = maxStep;
             }
           } else {
-            transport.subFrame = 0;
+            transport.subFrameFp = 0u;
+            transport.subFrame = 0u;
           }
 
           if (stepFrames > 0) {
@@ -1616,19 +1668,24 @@ void LooperEngine::update() {
             }
           }
 
-          // Determine whether audio recording is active at this exact tapeFrame (allowed at +1.00x or -1.00x)
-          const bool recHere = evaluateRecordingWindowSample(recTrkNow, sqNow, revNow, loopOn, tf, at);
+          // Determine whether audio recording is active at this exact tapeFrame (+/-0.50x, +/-1.00x, +/-2.00x)
+          const bool prevRecHere = (recTrkNow >= 0 && recording.activeInWindow);
+          const bool recHere = evaluateRecordingWindowSample(recTrkNow, curFp, revNow, loopOn, tf, at);
+          if (!overdubNow && recHere != prevRecHere) {
+            spliceSeq[i] |= 2u;
+          }
           tfSeq[i] = tf;
-          stepSeq[i] = (uint8_t)stepFrames;
+          stepSeq[i] = (absFpNow == 0u) ? 0xFEu : (uint8_t)stepFrames;
           fracSeq[i] = curFrac;
           recActSeq[i] = recHere ? 1u : 0u;
           anySampleRan = true;
 
-          if (absQNow > 0 && stepFrames > 0) {
+          if (absFpNow > 0u && stepFrames > 0u) {
             if (!revNow) {
               uint32_t nextTf = tf + stepFrames;
               if (__builtin_expect(loopOn && nextTf >= transport.punchOutFrame, 0)) {
                 handleForwardLoopWrapSlow(at, spb, tickInBeat_, nextTickAt_);
+                pendingLoopSplice = true;
               } else {
                 transport.tapeFrame = nextTf;
                 uint32_t nextSib = transport.sampleInBeat + stepFrames;
@@ -1649,6 +1706,7 @@ void LooperEngine::update() {
               bool hitZero = !loopOn && (tf < stepFrames);
               if (__builtin_expect(wrapLoop || hitZero, 0)) {
                 handleReverseWrapOrStopSlow(wrapLoop, at, spb, tMode, tickInBeat_, nextTickAt_);
+                if (wrapLoop) pendingLoopSplice = true;
               } else {
                 uint32_t nextTf = tf - stepFrames;
                 transport.tapeFrame = nextTf;
@@ -1671,12 +1729,16 @@ void LooperEngine::update() {
       clickBuf[i] = clickSample();
       transport.now = at + 1;
     }
+    transport.curSpeedFp = curFp;
 
     if (anySampleRan) {
       float trL[AUDIO_BLOCK_SAMPLES];
       float trR[AUDIO_BLOCK_SAMPLES];
-      const bool continuousVarispeed = (absQNow > 0u && absQNow <= 8u && absQNow != 4u);
-      const float decimW = varispeedDecimWeight(absQNow);
+      const bool continuousVarispeed =
+          (maxAbsFpBlock > 0u && maxAbsFpBlock <= (uint32_t)SPEED_FP_DOUBLE &&
+           (minAbsFpBlock != (uint32_t)SPEED_FP_ONE || maxAbsFpBlock != (uint32_t)SPEED_FP_ONE));
+      const bool scrubCap = (maxAbsFpBlock > (uint32_t)SPEED_FP_DOUBLE);
+      const float decimW = varispeedDecimWeightFp(maxAbsFpBlock);
       const bool loopOnBlock = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
       for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
         const int t = activeTracks[aIdx];
@@ -1689,6 +1751,9 @@ void LooperEngine::update() {
         uint32_t rIdx = ringReadIdx[t];
         int16_t pL0 = tr.prevRingL[0], pL1 = tr.prevRingL[1];
         int16_t pR0 = tr.prevRingR[0], pR1 = tr.prevRingR[1];
+        int16_t lastPL = tr.lastPlayL, lastPR = tr.lastPlayR;
+        int16_t spDL = tr.spliceDeltaL, spDR = tr.spliceDeltaR;
+        uint8_t spRem = tr.spliceRem;
         const uint32_t *ring32 = tr.ring;
         const int16_t *ring16 = reinterpret_cast<const int16_t *>(ring32);
 
@@ -1697,11 +1762,13 @@ void LooperEngine::update() {
           if (stp == 0xFFu) {
             trL[i] = 0.0f;
             trR[i] = 0.0f;
+            lastPL = lastPR = 0;
+            spRem = 0u;
             continue;
           }
           float sl = 0.0f, sr = 0.0f;
           const uint32_t tf = tfSeq[i];
-          if (trLive && absQNow > 0 && tf < recFrames) {
+          if (stp != 0xFEu && trLive && tf < recFrames) {
             int32_t avail = (int32_t)(head - tail);
             if (avail >= 1) {
               int16_t raw0L = 0, raw0R = 0;
@@ -1721,7 +1788,7 @@ void LooperEngine::update() {
                                          pL0, pL1, pR0, pR1, sl, sr);
               }
               if (stp > 0) {
-                uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
+                uint32_t ringStep = scrubCap ? min((uint32_t)stp, 2u) : (uint32_t)stp;
                 uint32_t adv = min((uint32_t)avail, ringStep);
                 if (adv == 1u) {
                   pL1 = pL0; pR1 = pR0;
@@ -1746,10 +1813,10 @@ void LooperEngine::update() {
                 if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
               }
             }
-          } else if (trLive && stp > 0) {
+          } else if (stp != 0xFEu && trLive && stp > 0) {
             int32_t avail = (int32_t)(head - tail);
             if (avail >= 1) {
-              uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
+              uint32_t ringStep = scrubCap ? min((uint32_t)stp, 2u) : (uint32_t)stp;
               uint32_t adv = min((uint32_t)avail, ringStep);
               if (adv == 1u) {
                 pL1 = pL0; pR1 = pR0;
@@ -1780,12 +1847,33 @@ void LooperEngine::update() {
             sl = 0.0f;
             sr = 0.0f;
           }
+
+          // 32-sample (0.73 ms) micro-splice step-residual declicker on loop wraps, brake stalls, & Replace boundaries
+          const uint8_t sTrig = spliceSeq[i];
+          if (__builtin_expect(sTrig != 0u, 0)) {
+            if ((sTrig & 1u) != 0u || ((sTrig & 2u) != 0u && t == recTrkNow)) {
+              spDL = (int16_t)constrain((int32_t)lastPL - (int32_t)sl, -32767, 32767);
+              spDR = (int16_t)constrain((int32_t)lastPR - (int32_t)sr, -32767, 32767);
+              spRem = 32u;
+            }
+          }
+          if (__builtin_expect(spRem > 0u, 0)) {
+            sl += (float)applySpliceDeclickResidual((int32_t)spDL, spRem);
+            sr += (float)applySpliceDeclickResidual((int32_t)spDR, spRem);
+            spRem--;
+          }
+          lastPL = (int16_t)constrain((int32_t)sl, -32768, 32767);
+          lastPR = (int16_t)constrain((int32_t)sr, -32768, 32767);
+
           trL[i] = sl;
           trR[i] = sr;
         }
         tr.tail = tail;
         tr.prevRingL[0] = pL0; tr.prevRingL[1] = pL1;
         tr.prevRingR[0] = pR0; tr.prevRingR[1] = pR1;
+        tr.lastPlayL = lastPL; tr.lastPlayR = lastPR;
+        tr.spliceDeltaL = spDL; tr.spliceDeltaR = spDR;
+        tr.spliceRem = spRem;
         ringReadIdx[t] = rIdx;
 
         const uint8_t trBit = (uint8_t)(1u << t);

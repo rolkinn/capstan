@@ -1148,9 +1148,11 @@ def verify_dma_and_storage_source_invariants():
         and "processAudioTrackAuxSample(" in engine_cpp
         and "AUD_PMODE_COUNT    = 5" in app_h
         and "cycleAudioParamMode()" in input_cpp
-        and all(lbl in page_audio_cpp for lbl in ('"DRV"', '"CHR"', '"DLY"', '"RVB"', '"TAP"', '"COMP"'))
+        and all(lbl in page_audio_cpp for lbl in ('"DRV"', '"CHR"', '"DLY"', '"RVB"', '"COMP"'))
         and "delayFbBoxLabel(true)" in page_audio_cpp
+        and "tapeBoxLabel(true)" in page_audio_cpp
         and '"DFB"' in master_fx_cpp
+        and '"TAP"' in master_fx_cpp
         and "overview[2] == 0xF1" in storage_cpp
         and "anyAudioTrackDelayOrReverbActive()" in storage_cpp
         and "MIDI_TGT_AUD_FX_BASE" in midi_map_h
@@ -1276,6 +1278,45 @@ def verify_dma_and_storage_source_invariants():
         and "chokedVoiceMask" in instruments_h
         and "chokedVoiceMask" in instruments_cpp,
         "Phase 3 invariants (P3.1 Scientific Pitch C4=60, P3.2-P3.4 harmony/modal fixes, P3.5 per-song time signatures + SMF 0xFF 0x58, P3.6 triplet grids & QUANTIZE modal, P3.7a BPM bar-loop rescale, P3.7b tempo-synced BBD delay, P3.7c Sampler choke groups) are enforced",
+    )
+
+    # 1ae. Phase 4 Portable Character Features (P4.1-P4.6)
+    dsp_math_h = (SRC_DIR / "dsp_math.h").read_text(encoding="utf-8")
+    track_edit_h = (SRC_DIR / "track_edit.h").read_text(encoding="utf-8")
+    track_edit_cpp = (SRC_DIR / "track_edit.cpp").read_text(encoding="utf-8")
+    midi_perf_h = (SRC_DIR / "midi_perf.h").read_text(encoding="utf-8")
+    check(
+        "enum class VarispeedUiMode" in config_h
+        and "enum class TapeMotorMode" in config_h
+        and "semitoneCentsToSpeedFp(" in dsp_math_h
+        and "isValidRecordingSpeedFp(" in dsp_math_h
+        and "stepMotorSpeedFp(" in dsp_math_h
+        and "applySpliceDeclickResidual(" in dsp_math_h
+        and "instVarispeedPitchRatio" in engine_cpp
+        and "instVarispeedPitchRatio" in inst_fm2op_cpp
+        and "instVarispeedPitchRatio" in inst_pd_cpp
+        and "instVarispeedPitchRatio" in inst_nd_cpp
+        and "instVarispeedPitchRatio" in inst_sf2_cpp
+        and "instVarispeedPitchRatio" in inst_smp_cpp
+        and "MIDI_TGT_TAPE_BRAKE" in midi_map_h
+        and '"TAPE BRAKE"' in midi_map_cpp
+        and "PSET_VARISPEED_LINK" in app_h
+        and "PSET_TAPE_MOTOR" in app_h
+        and "PSET_VARISPEED_LINK" in page_song_cpp
+        and "PSET_TAPE_MOTOR" in page_song_cpp
+        and "enum TapeOxideMode : uint8_t" in master_fx_h
+        and "tapeBoxLabel(" in master_fx_h
+        and "setMasterDubDelayThrow(" in master_fx_cpp
+        and "setMasterDubReverbThrow(" in master_fx_cpp
+        and '"_UNDO.TMP"' in storage_cpp
+        and "storageToggleUndoLastTapePass(" in storage_cpp
+        and "storageBounceRegionToSampler(" in storage_cpp
+        and "storageEngageLiveStutter(" in storage_cpp
+        and "TE_OP_BOUNCE_SAMPLER" in track_edit_h
+        and "drawBounceSamplerModal(" in track_edit_cpp
+        and "PERF_MODE_TAPE_DUB" in midi_perf_h
+        and '"6-DUB"' in midi_perf_cpp,
+        "Phase 4 invariants (P4.1 chromatic varispeed/TAPE+SYNTH/0.5x-2x rec, P4.2 motor inertia & MIDI brake, P4.3 bounce-to-sampler chopper, P4.4 _UNDO.TMP pass undo, P4.5 micro-splice declicker & oxide modes, P4.6 6-DUB tape dub macros) are enforced",
     )
 
 

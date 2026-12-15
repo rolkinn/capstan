@@ -129,6 +129,9 @@ struct Track {
   float curMix[4] = {};
   int16_t prevRingL[2] = {};                       // [0] = s[-1], [1] = s[-2] for Hermite/decim varispeed
   int16_t prevRingR[2] = {};
+  int16_t lastPlayL = 0, lastPlayR = 0;            // Last rendered track sample for 32-sample splice declicker
+  int16_t spliceDeltaL = 0, spliceDeltaR = 0;
+  uint8_t spliceRem = 0;
 
   // Producer side (loop() only)
   FsFile file;
@@ -139,7 +142,16 @@ struct Transport {
   volatile TransportMode mode = TransportMode::Stopped;
   volatile bool running = false;                   // true when mode == Running
   volatile int8_t speedQuarter = DEFAULT_SPEED_QUARTER; // -20 (-5.00x) .. 0 (0.00x) .. +4 (+1.00x) .. +20 (+5.00x)
-  volatile uint8_t subFrame = 0;                   // 0..3 quarter-frame accumulator
+  volatile uint8_t subFrame = 0;                   // 0..3 top 2 bits of subFrameFp (compat)
+  volatile int32_t targetSpeedFp = SPEED_FP_ONE;   // Signed 16.16 target varispeed (-5.00x..+5.00x)
+  volatile int32_t curSpeedFp = SPEED_FP_ONE;      // Signed 16.16 live speed after motor inertia/brake slew
+  volatile uint32_t subFrameFp = 0;                // 0..65535 16.16 fractional tape-frame accumulator
+  volatile TapeMotorMode motorMode = TapeMotorMode::Instant;
+  volatile bool varispeedPitchLink = false;        // false = TAPE ONLY (default), true = TAPE+SYNTH
+  volatile bool tapeBrakeHeld = false;             // Momentary capstan motor brake (MIDI CC / 6-DUB)
+  volatile bool tapeBrakeFastOverride = false;     // true = fast 65 ms cassette brake grab (SHIFT+EDIT in 6-DUB)
+  volatile bool spinDownStopping = false;          // true during non-blocking PLAY stop motor spin-down
+  volatile bool spinDownDone = false;              // ISR -> loop(): spin-down reached 0, finalize stop
   volatile uint32_t tapeFrame = 0;                 // linear playhead: 0 .. MAX_REC_FRAMES (666 s)
   volatile uint32_t spb = 22050;                   // samples per quarter-note beat (~120 BPM)
   volatile uint32_t pendingSpb = 0;
@@ -175,7 +187,8 @@ struct Recording {
   volatile bool overdub = false;                   // true = Sound-on-Sound mix; false = Replace
   volatile AudioRecSrc src = AudioRecSrc::Off;     // per-track audio recording source
   volatile bool autoMute = false;                  // true = temporarily mute track while recording (M01..PST)
-  volatile bool reverse = false;                   // true = recording in reverse (-1.00x)
+  volatile bool reverse = false;                   // true = recording in reverse (-0.50x/-1.00x/-2.00x)
+  volatile uint8_t speedRateMode = 0;              // 0 = 1.00x, 1 = 0.50x (2:1 decim), 2 = 2.00x (1:2 interp)
   volatile MonoInput monoInput = MonoInput::Left;  // for mono tracks (4..7): Left (T), Right (R), or SumLR
   volatile bool activeInWindow = false;            // ISR: currently inside record/punch window
   volatile bool windowEntered = false;             // ISR -> loop(): entered record window
@@ -185,6 +198,8 @@ struct Recording {
   volatile uint32_t startTapeFrame = 0;            // `transport.tapeFrame` where writing starts
   uint32_t readNow = 0;                            // `loop()` consumer cursor in `inputRing`
   uint32_t writeTapeFrame = 0;                     // `loop()` SD write cursor in tape frames
+  uint32_t prevPackedSample = 0;                   // Carried across 2.00x batches for linear midpoint interp
+  bool hasPrevPackedSample = false;
   bool prevWasMuted = false;
   uint32_t writtenFrames = 0;
   int16_t firstOverviewCol = 32767;                // first overview column cleared in Replace mode
@@ -255,6 +270,7 @@ inline void takeEngineLoad(float &avg, float &most) { avg = most = 0.0f; }
 extern volatile bool metronomeOn;
 extern volatile bool masterExportActive;
 extern volatile bool samplerRecActive;
+extern volatile float instVarispeedPitchRatio;
 
 // Interrupt-safe critical section helpers (preserves nested ISR PRIMASK state)
 static inline uint32_t saveIrq() {

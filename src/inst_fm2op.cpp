@@ -141,7 +141,7 @@ static inline uint32_t cyclesToPhase32(float cycles) {
 static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
                              int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
-  const float pitchMul = rt.pitchBendRatio * tunerRefRatio();
+  const float pitchMul = rt.pitchBendRatio * tunerRefRatio() * instVarispeedPitchRatio;
   float aRatio = fmSynthRatioFloat(p.op[0].ratioX100) * pitchMul;
   float bRatio = fmSynthRatioFloat(p.op[1].ratioX100) * pitchMul;
   uint32_t aStep = (uint32_t)((float)v.baseStep * aRatio);

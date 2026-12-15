@@ -138,6 +138,9 @@ static inline void stopMidiScrubIfTarget(int targetId) {
   } else if (targetId == MIDI_TGT_NAV_SHIFT) {
     midiShiftIsDown = false;
     inputClearMidiModifierHeld(m8::BTN_SHIFT);
+  } else if (targetId == MIDI_TGT_TAPE_BRAKE) {
+    transport.tapeBrakeHeld = false;
+    transport.tapeBrakeFastOverride = false;
   }
 }
 
@@ -155,7 +158,7 @@ PROGMEM static const char *const TRANSPORT_TARGET_NAMES[11] = {
   "PLAYBACK SPEED"
 };
 
-static constexpr int TRANSPORT_CAT_ROW_COUNT = 14;
+static constexpr int TRANSPORT_CAT_ROW_COUNT = 15;
 PROGMEM static const uint8_t TRANSPORT_ROW_TARGETS[TRANSPORT_CAT_ROW_COUNT] = {
   MIDI_TGT_PLAY_TOGGLE,
   MIDI_TGT_PLAY,
@@ -170,6 +173,7 @@ PROGMEM static const uint8_t TRANSPORT_ROW_TARGETS[TRANSPORT_CAT_ROW_COUNT] = {
   MIDI_TGT_REW,
   MIDI_TGT_FF,
   MIDI_TGT_PLAY_SPEED,
+  MIDI_TGT_TAPE_BRAKE,
   MIDI_TGT_ZOOM
 };
 
@@ -295,6 +299,8 @@ FLASHMEM void midiMapResetGlobal() {
   midiEditHoldStarted = false;
   midiOptIsDown = false;
   midiShiftIsDown = false;
+  transport.tapeBrakeHeld = false;
+  transport.tapeBrakeFastOverride = false;
   inputSetMidiNavDirHeld(0);
   inputClearMidiModifierHeld(m8::BTN_OPT | m8::BTN_SHIFT);
   inputFinishMidiEditHold();
@@ -461,6 +467,10 @@ FLASHMEM void midiMapFormatTargetName(int targetId, char *out, int outSz) {
   if (!out || outSz <= 0) return;
   if (targetId < 0 || targetId >= MIDI_TARGET_COUNT) {
     out[0] = '\0';
+    return;
+  }
+  if (targetId == MIDI_TGT_TAPE_BRAKE) {
+    snprintf(out, (size_t)outSz, "TAPE BRAKE");
     return;
   }
   if (targetId >= MIDI_TGT_MASTER_EQ_BASE) {
@@ -781,18 +791,24 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
         }
         break;
       case MIDI_TGT_PLAY_SPEED: {
-        int nextSq = DEFAULT_SPEED_QUARTER;
+        int32_t prevFp = transport.targetSpeedFp;
         if (transport.mode != TransportMode::Stopped && anyTrackArmed()) {
-          nextSq = (val < 64) ? REVERSE_1X_SPEED_QUARTER : DEFAULT_SPEED_QUARTER;
-        } else if (val >= 62 && val <= 65) {
-          nextSq = DEFAULT_SPEED_QUARTER; // Center detent snaps to +1.00x
+          int nextSq = (val < 64) ? REVERSE_1X_SPEED_QUARTER : DEFAULT_SPEED_QUARTER;
+          appSetPlaybackSpeedQuarter(nextSq);
+        } else if (appVarispeedUiMode() != VarispeedUiMode::Ratio) {
+          int semi = (val >= 62 && val <= 65)
+                         ? 0
+                         : ((((int)val * (MAX_VARISPEED_SEMI - MIN_VARISPEED_SEMI) + 63) / 127) + MIN_VARISPEED_SEMI);
+          int32_t nextFp = semitoneCentsToSpeedFp(semi, 0, transport.targetSpeedFp < 0);
+          appSetPlaybackSpeedFp(nextFp);
         } else {
-          nextSq = ((int)val * (MAX_SPEED_QUARTER - MIN_SPEED_QUARTER) + 63) / 127 + MIN_SPEED_QUARTER;
+          int nextSq = (val >= 62 && val <= 65)
+                           ? DEFAULT_SPEED_QUARTER
+                           : ((((int)val * (MAX_SPEED_QUARTER - MIN_SPEED_QUARTER) + 63) / 127) + MIN_SPEED_QUARTER);
+          appSetPlaybackSpeedQuarter(nextSq);
         }
-        int prevSq = (int)transport.speedQuarter;
-        appSetPlaybackSpeedQuarter(nextSq);
         sysPlaylistPlayOnSpeedChanged((int8_t)transport.speedQuarter);
-        if ((int)transport.speedQuarter != prevSq) {
+        if (transport.targetSpeedFp != prevFp) {
           requestContinuousCcUiRedraw();
         }
         return;
@@ -1209,6 +1225,18 @@ FLASHMEM bool midiMapHandleCc(uint8_t inCh1To16, uint8_t cc, uint8_t val) {
           lastTrigMs[i] = nowMs;
           isDown = true;
           inputSetMidiModifierHeld(keyBit, true);
+        }
+      }
+      continue;
+    }
+
+    if (i == MIDI_TGT_TAPE_BRAKE) {
+      if (!isSysPlaylistPlayLocked()) {
+        bool hold = (val >= 64) && !anyTrackArmed();
+        if (transport.tapeBrakeHeld != hold) {
+          transport.tapeBrakeFastOverride = false;
+          transport.tapeBrakeHeld = hold;
+          uiForceRedraw();
         }
       }
       continue;

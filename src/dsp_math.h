@@ -26,6 +26,88 @@ constexpr float varispeedDecimWeight(uint32_t absQ) {
   return (absQ > 4u) ? (0.0625f * (float)((absQ <= 8u) ? (absQ - 4u) : 4u)) : 0.0f;
 }
 
+// Continuous 16.16 fixed-point pre-decimation weight for |speedFp| in (65536 .. 131072]
+constexpr float varispeedDecimWeightFp(uint32_t absFp) {
+  if (absFp <= 65536u) return 0.0f;
+  uint32_t excess = (absFp <= 131072u) ? (absFp - 65536u) : 65536u;
+  return 0.25f * ((float)excess * (1.0f / 65536.0f));
+}
+
+constexpr int32_t speedQuarterToFp(int speedQuarter) {
+  return (int32_t)speedQuarter * 16384;
+}
+
+constexpr int8_t speedFpToNearestQuarter(int32_t speedFp) {
+  if (speedFp == 0) return 0;
+  bool neg = (speedFp < 0);
+  uint32_t absFp = (uint32_t)(neg ? -speedFp : speedFp);
+  uint32_t q = (absFp + 8192u) >> 14;
+  if (q == 0u) q = 1u;
+  if (q > 20u) q = 20u;
+  return neg ? (int8_t)(-(int)q) : (int8_t)q;
+}
+
+// Armed Audio/MIDI recording is permitted at +/-0.50x (-12 st), +/-1.00x (0 st), and +/-2.00x (+12 st)
+constexpr bool isValidRecordingSpeedFp(int32_t speedFp) {
+  int32_t a = (speedFp < 0) ? -speedFp : speedFp;
+  return (a == 65536) || (a == 32768) || (a == 131072);
+}
+
+// Constexpr 2^x for x in [-1.05, +1.05] (7th-order minimax/Taylor series, < 2e-7 relative error)
+constexpr double constexprExp2Unit(double x) {
+  // Split integer part so |f| <= 0.5
+  int k = 0;
+  while (x > 0.5)  { x -= 1.0; k++; }
+  while (x < -0.5) { x += 1.0; k--; }
+  const double ln2 = 0.69314718055994530942;
+  const double u = x * ln2;
+  const double u2 = u * u;
+  double p = 1.0 + u + u2 * (0.5 + u * (1.0 / 6.0 + u * (1.0 / 24.0 + u * (1.0 / 120.0 + u * (1.0 / 720.0 + u / 5040.0)))));
+  while (k > 0) { p *= 2.0; k--; }
+  while (k < 0) { p *= 0.5; k++; }
+  return p;
+}
+
+// Exact 12-TET semitone (-12..+12) + fine cents (-50..+50) -> signed 16.16 fixed-point speed
+constexpr int32_t semitoneCentsToSpeedFp(int semitones, int cents, bool reverse) {
+  int totalCents = semitones * 100 + cents;
+  if (totalCents < -1250) totalCents = -1250;
+  if (totalCents >  1250) totalCents =  1250;
+  int32_t mag = 65536;
+  if (totalCents == -1200) {
+    mag = 32768;
+  } else if (totalCents == 0) {
+    mag = 65536;
+  } else if (totalCents == 1200) {
+    mag = 131072;
+  } else {
+    double r = constexprExp2Unit((double)totalCents / 1200.0);
+    mag = (int32_t)(r * 65536.0 + 0.5);
+    if (mag < 16384) mag = 16384;
+    if (mag > 147456) mag = 147456;
+  }
+  return reverse ? -mag : mag;
+}
+
+// Capstan motor slew step in 16.16 fp units per 44.1 kHz sample (0 = instant)
+// mode: 0 = Instant, 1 = Cassette 65ms (~2867 samp), 2 = Reel 220ms (~9702 samp), 3 = Brake 450ms (~19845 samp)
+constexpr int32_t motorSlewStepPerSample(uint8_t mode) {
+  return (mode == 1u) ? 23 : (mode == 2u) ? 7 : (mode == 3u) ? 4 : 0;
+}
+
+constexpr int32_t stepMotorSpeedFp(int32_t curFp, int32_t goalFp, int32_t maxStep) {
+  if (maxStep <= 0) return goalFp;
+  int32_t diff = goalFp - curFp;
+  if (diff > maxStep)  return curFp + maxStep;
+  if (diff < -maxStep) return curFp - maxStep;
+  return goalFp;
+}
+
+// 32-sample (0.73 ms) linear step-residual micro-splice declicker
+constexpr int32_t applySpliceDeclickResidual(int32_t delta, uint8_t rem) {
+  return (delta * (int32_t)rem) >> 5;
+}
+
 constexpr float preDecim3Tap(float a, float b, float c, float w) {
   return b + w * (a + c - (b + b));
 }

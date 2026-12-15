@@ -45,10 +45,11 @@ PROGMEM static const char HELP_BODY_TRANSPORT[] =
     "0|SHIFT+EDIT - on record button toggles punch in\n"
     "0|OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point\n"
     "0|SHIFT+EDIT - on << and >> buttons to seek playhead to punch/loop in and out points\n"
-    "0|EDIT+U/D - on play button will toggle between fwrd and rev 1.0x playback speeds\n"
-    "0|EDIT+L/R - on play button will change playback speed\n"
+    "0|SHIFT+EDIT - on play button cycles speed mode (RATIO 0.25x, SEMI +/-12st, FINE +/-50c)\n"
+    "0|EDIT+U/D - on play button flips forward and reverse direction\n"
+    "0|EDIT+L/R - on play button changes speed/pitch (armed rec supports +/-0.5x, +/-1.0x, +/-2.0x)\n"
     "0|OPT+EDIT - on play button resets to 1.0x fwrd playback\n"
-    "0|Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE in Song Settings)\n";
+    "0|Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE, VARISPEED LINK, and TAPE MOTOR in Song Settings)\n";
 
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
@@ -57,7 +58,8 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xOPT - on VOL/BAL cycles through track FX\n"
     "1|tap EDIT - on DFB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n"
-    "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
+    "1|tap EDIT - on TAP cycles tape oxide mode (CHROME, WORN 4-TRK, STUDIO)\n"
+    "0|2xSHIFT - invoke CHORD/NOTE input tool (defaults to 6-DUB tape dub macros)\n"
     "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
     "0|on VOL box:\n"
     "1|EDIT - toggle track SOLO on/off\n"
@@ -65,6 +67,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "0|on track waveform box:\n"
     "1|EDIT - toggle arm recording on/off\n"
     "1|SHIFT+EDIT - toggle punch+arm recording on/off\n"
+    "1|OPT+EDIT - undo/redo last audio pass or clear track\n"
     "1|SHIFT+OPT - start track editor selection. then:\n"
     "2|OPT - toggle between defining start/end points\n"
     "2|when selecting start/end - use cursor in top timeline bar to define point\n"
@@ -73,6 +76,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "2|then SHIFT+OPT to confirm region and open track edit options\n"
     "2|OPT - at any point after this cancels operation\n"
     "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
+    "2|BOUNCE TO SAMPLER - bounces/slices region (1, 4, 8, 16 keys) directly to Sampler\n"
     "2|if COPY/CUT chosen:\n"
     "3|use EDIT to select destination track\n"
     "3|then define start point\n"
@@ -100,6 +104,7 @@ PROGMEM static const char HELP_BODY_MIDI[] =
     "2|then SHIFT+OPT to confirm region and open track edit options\n"
     "2|OPT - at any point after this cancels operation\n"
     "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
+    "2|-> SMPLR - bounces/slices MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"
     "2|if COPY/CUT chosen:\n"
     "3|use EDIT to select destination track\n"
     "3|then define start point\n"
@@ -127,6 +132,7 @@ PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
     "0|6-CHORD mode: maps keys to chord degrees\n"
     "0|6-NOTE mode: maps keys to scale notes\n"
     "0|6-SMPLR mode: maps keys to sampler instr\n"
+    "0|6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake; SHIFT:intense)\n"
     "0|COMPASS, 6-CHORD play modes:\n"
     "1|hold SHIFT - common borrowed chords from parallel keys\n"
     "1|PLAY+U/D - changes chord voicings\n"
@@ -166,7 +172,9 @@ PROGMEM static const char HELP_BODY_MASTER[] =
     "1|SHIFT+EDIT - toggle track MUTED on/off\n"
     "0|EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed\n"
     "0|2xOPT - in bottom FX/EQ row will toggle between FX/EQ\n"
-    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE\n";
+    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE\n"
+    "0|tap EDIT - on TAPE cycles oxide mode (CHROME, WORN 4-TRK, STUDIO); OPT+EDIT resets % then CHROME\n"
+    "0|2xSHIFT - invoke 6-DUB momentary tape dub macros\n";
 
 struct HelpPageDef {
   const char *title;

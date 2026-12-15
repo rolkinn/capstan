@@ -321,7 +321,7 @@ static inline float pdFastExp2f(float x) {
 static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
                                  int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
-  const float pitchMul = rt.pitchBendRatio * tunerRefRatio();
+  const float pitchMul = rt.pitchBendRatio * tunerRefRatio() * instVarispeedPitchRatio;
   uint32_t step1 = (uint32_t)((float)v.baseStep * pitchMul);
   float tuneSt = pdSynthTuneSemitones(p.op[1].ratioX100);
   float ratio2 = pdFastExp2f(tuneSt * (1.0f / 12.0f)) * pitchMul;

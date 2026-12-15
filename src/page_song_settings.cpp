@@ -66,6 +66,8 @@ PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
   "MONITOR LINE/USB",
   "CHROMATIC TUNER",
   "TIME SIGNATURE",
+  "VARISPEED LINK",
+  "TAPE MOTOR",
   "MIDI CLOCK OUT",
   "MIDI CLOCK SOURCE",
   "MIDI TRANSPORT IN",
@@ -102,17 +104,17 @@ FLASHMEM void closeSongExportSpeedModal() {
 }
 
 FLASHMEM static void drawSongExportSpeedModal(bool full) {
-  const int8_t curQ = transport.speedQuarter;
-  const int absQ = abs((int)curQ);
-  const int whole = absQ / 4;
-  const int frac = (absQ % 4) * 25;
+  const int32_t curFp = transport.targetSpeedFp;
+  char spdTxt[16];
+  appFormatPlaybackSpeedLabel(spdTxt, sizeof(spdTxt), false);
   char curLbl[20];
-  snprintf(curLbl, sizeof(curLbl), "CUR %s%d.%02dX", (curQ < 0) ? "-" : "", whole, frac);
+  snprintf(curLbl, sizeof(curLbl), "CUR %s", spdTxt);
 
   uint64_t key = hashInit();
   key = hashMix(key, songExportSpeedStems ? 1ULL : 0ULL);
   key = hashMix(key, (uint64_t)(uint8_t)songExportSpeedCol);
-  key = hashMix(key, (uint64_t)(uint8_t)curQ);
+  key = hashMix(key, (uint64_t)(uint32_t)curFp);
+  key = hashStr(key, curLbl);
   if (!full && key == prevExportSpeedKey) return;
   prevExportSpeedKey = key;
 
@@ -171,9 +173,9 @@ FLASHMEM static void drawSongExportSpeedModal(bool full) {
   keepStreaming();
 }
 
-FLASHMEM static void runSongAudioExport(bool stems, int8_t exportSpeedQ) {
-  MasterExportResult res = stems ? storageExportSongStemsWav(exportSpeedQ)
-                                 : storageExportMasterAudioWav(exportSpeedQ);
+FLASHMEM static void runSongAudioExport(bool stems, int32_t exportSpeedFp) {
+  MasterExportResult res = stems ? storageExportSongStemsWav(exportSpeedFp)
+                                 : storageExportMasterAudioWav(exportSpeedFp);
   if (res == MasterExportResult::Ok) {
     if (stems) {
       int cnt = storageLastExportedStemCount();
@@ -906,6 +908,14 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
       case PSET_TIME_SIG:
         snprintf(val, sizeof(val), "%s", songTimeSigLabel());
         break;
+      case PSET_VARISPEED_LINK:
+        isOff = !transport.varispeedPitchLink;
+        snprintf(val, sizeof(val), transport.varispeedPitchLink ? "TAPE+SYNTH" : "TAPE ONLY");
+        break;
+      case PSET_TAPE_MOTOR:
+        isOff = (transport.motorMode == TapeMotorMode::Instant);
+        snprintf(val, sizeof(val), "%s", appTapeMotorModeLabel(transport.motorMode));
+        break;
       case PSET_CLOCK_OUT:
         switch (ps.midiClockOut) {
           case MidiClockOut::Off:
@@ -1158,6 +1168,17 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
       midiSeqRebuildAllOverviews(bpm, songMaxFrames());
       break;
     }
+    case PSET_VARISPEED_LINK:
+      transport.varispeedPitchLink = !transport.varispeedPitchLink;
+      saveSessionWhenIdle();
+      break;
+    case PSET_TAPE_MOTOR: {
+      int step = (dx != 0) ? dx : (dy != 0 ? dy : delta);
+      int next = ((int)transport.motorMode + step + (int)TapeMotorMode::Count) % (int)TapeMotorMode::Count;
+      transport.motorMode = (TapeMotorMode)next;
+      saveSessionWhenIdle();
+      break;
+    }
     case PSET_CLOCK_OUT: {
       int next = ((int)ps.midiClockOut + delta + 4) % 4;
       ps.midiClockOut = (MidiClockOut)next;
@@ -1271,10 +1292,10 @@ FLASHMEM static void songSettingsOnCursorMove(int dx, int dy, uint8_t dir) {
 FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
   if (songExportSpeedOpen) {
     if (!shiftHeld) {
-      int8_t chosenQ = (songExportSpeedCol == 0) ? transport.speedQuarter : DEFAULT_SPEED_QUARTER;
+      int32_t chosenFp = (songExportSpeedCol == 0) ? transport.targetSpeedFp : SPEED_FP_ONE;
       bool stems = songExportSpeedStems;
       closeSongExportSpeedModal();
-      runSongAudioExport(stems, chosenQ);
+      runSongAudioExport(stems, chosenFp);
     }
     return;
   }
@@ -1340,8 +1361,8 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
       return;
     }
     const bool stems = (songSetRow == PSET_EXPORT_STEMS);
-    if (transport.speedQuarter == DEFAULT_SPEED_QUARTER || transport.speedQuarter == 0) {
-      runSongAudioExport(stems, DEFAULT_SPEED_QUARTER);
+    if (transport.targetSpeedFp == SPEED_FP_ONE || transport.targetSpeedFp == 0) {
+      runSongAudioExport(stems, SPEED_FP_ONE);
     } else {
       songExportSpeedStems = stems;
       songExportSpeedCol = 0;
@@ -1351,7 +1372,8 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
       uiForceRedraw();
     }
   } else if (songSetRow == PSET_REC_SRC || songSetRow == PSET_MONITOR ||
-             songSetRow == PSET_MIDI_THRU || songSetRow == PSET_TIME_SIG) {
+             songSetRow == PSET_MIDI_THRU || songSetRow == PSET_TIME_SIG ||
+             songSetRow == PSET_VARISPEED_LINK || songSetRow == PSET_TAPE_MOTOR) {
     songSettingsOnOptAdjust(0, 0, 1);
   }
 }
@@ -1453,6 +1475,12 @@ FLASHMEM static void songSettingsOnResetParam() {
     case PSET_TIME_SIG:
       setSongTimeSigIndex(DEFAULT_TIME_SIG_IDX, true);
       midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+      break;
+    case PSET_VARISPEED_LINK:
+      transport.varispeedPitchLink = false;
+      break;
+    case PSET_TAPE_MOTOR:
+      transport.motorMode = TapeMotorMode::Instant;
       break;
     case PSET_CLOCK_OUT:
       ps.midiClockOut = MidiClockOut::Off;

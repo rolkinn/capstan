@@ -96,7 +96,10 @@ enum MidiTargetId : uint8_t {
   MIDI_TGT_MASTER_EQ_HFRQ  = MIDI_TGT_MASTER_EQ_BASE + 5,
   MIDI_TGT_MASTER_EQ_COUNT = 6,
 
-  MIDI_TARGET_COUNT       = MIDI_TGT_MASTER_EQ_BASE + MIDI_TGT_MASTER_EQ_COUNT // 164
+  // Extended Tape Brake Momentary Hold Target (appended at 164 to preserve stable IDs 0..163; shown in CAT: TRANSPORT)
+  MIDI_TGT_TAPE_BRAKE      = MIDI_TGT_MASTER_EQ_BASE + MIDI_TGT_MASTER_EQ_COUNT, // 164
+
+  MIDI_TARGET_COUNT        = MIDI_TGT_TAPE_BRAKE + 1 // 165
 };
 
 static constexpr int MIDI_NAV_TARGET_COUNT = 7;

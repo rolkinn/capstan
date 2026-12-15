@@ -9,6 +9,8 @@
 
 namespace looper {
 
+extern volatile float instVarispeedPitchRatio;
+
 struct InstAuxCascadeSums;
 
 constexpr int NUM_INST_TYPES = 5;  // 0: 2-Op FM, 1: Phase Dist, 2: Sampler, 3: Noise Texture Drone, 4: SoundFont (.sf2)
