@@ -218,7 +218,6 @@ bool anyAudioTrackDelayOrReverbActive();
 void syncAudioTrackAuxTargets(uint8_t audibleTrackMask);
 void prepareAudioTrackFxBlock(AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask, uint8_t audibleTrackMask,
                               bool instAuxAvailable, AudioInputFxBlockCtx *inCtx = nullptr);
-void processAudioTrackInsertSample(int trackIdx, bool stereo, float &sl, float &sr);
 void processAudioTrackInsertBlock(int trackIdx, bool stereo, float *sl, float *sr, int numFrames);
 void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPackedSample,
                                 float chorInL, float chorInR,

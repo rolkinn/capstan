@@ -42,23 +42,23 @@ AudioControlSGTL5000 codec;
 static volatile uint32_t loopCount = 0;
 #if CAPSTAN_DEBUG
 static IntervalTimer freezeTimer;
+static uint32_t freezeLastLoop = 0, freezeLastNow = 0, freezeLoopStill = 0, freezeAudioStill = 0;
 
 FLASHMEM static void freezeCheck() {
-  static uint32_t lastLoop = 0, lastNow = 0, loopStill = 0, audioStill = 0;
   uint32_t lc = loopCount, now = transport.now;
-  if (lc == lastLoop) {
-    if (++loopStill == 15) Serial.printf("FREEZE: loop() stuck for 1.5 s in: %s\n", (const char *)debugStage);
+  if (lc == freezeLastLoop) {
+    if (++freezeLoopStill == 15) Serial.printf("FREEZE: loop() stuck for 1.5 s in: %s\n", (const char *)debugStage);
   } else {
-    if (loopStill >= 15) Serial.printf("loop() resumed after %lu ms\n", loopStill * 100);
-    loopStill = 0;
-    lastLoop = lc;
+    if (freezeLoopStill >= 15) Serial.printf("loop() resumed after %lu ms\n", freezeLoopStill * 100);
+    freezeLoopStill = 0;
+    freezeLastLoop = lc;
   }
-  if (now == lastNow) {
-    if (++audioStill == 15) Serial.printf("FREEZE: audio interrupt stopped (loop in: %s)\n", (const char *)debugStage);
+  if (now == freezeLastNow) {
+    if (++freezeAudioStill == 15) Serial.printf("FREEZE: audio interrupt stopped (loop in: %s)\n", (const char *)debugStage);
   } else {
-    if (audioStill >= 15) Serial.printf("audio resumed after %lu ms\n", audioStill * 100);
-    audioStill = 0;
-    lastNow = now;
+    if (freezeAudioStill >= 15) Serial.printf("audio resumed after %lu ms\n", freezeAudioStill * 100);
+    freezeAudioStill = 0;
+    freezeLastNow = now;
   }
 }
 #endif

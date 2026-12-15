@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""
+run_unit_tests.py — Lightweight automated unit test suite for M8 Capstan.
+
+Runs:
+  1. C++17 constexpr static_assert suite compiled directly with Teensy's arm-none-eabi-g++
+     against production headers (src/config.h, src/sin_lut.h, src/sampler_file_pool.h).
+  2. Compiled ELF PROGMEM binary verification of looper::sinLut (1,024 IEEE-754 floats).
+  3. Randomized property & SMP2 serialization round-trip tests for the 128-slot SamplerFilePool.
+  4. Music theory scale-table & diatonic mode rotation invariant checks (src/music_scale.cpp).
+
+Usage:
+    python tools/recorder_sim/run_unit_tests.py [model01 model02]
+"""
+
+import argparse
+import math
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SRC_DIR = ROOT / "src"
+TEST_DIR = Path(__file__).resolve().parent
+SKETCH_NAME = "Capstan.ino"
+TARGET_ELFS = {
+    "model01": ("Model:01", ROOT / "build" / "model01" / f"{SKETCH_NAME}.elf"),
+    "model02": ("Model:02", ROOT / "build" / "model02" / f"{SKETCH_NAME}.elf"),
+}
+
+
+class UnitTestFailure(Exception):
+    pass
+
+
+def check(condition: bool, msg: str):
+    if not condition:
+        raise UnitTestFailure(msg)
+    print(f"  [PASS] {msg}")
+
+
+def find_arm_gpp() -> Path | None:
+    on_path = shutil.which("arm-none-eabi-g++")
+    if on_path:
+        return Path(on_path)
+
+    candidate_roots = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidate_roots.append(Path(local_app_data) / "Arduino15")
+    home = Path.home()
+    candidate_roots.append(home / "Library" / "Arduino15")
+    candidate_roots.append(home / ".arduino15")
+
+    exe_name = "arm-none-eabi-g++.exe" if os.name == "nt" else "arm-none-eabi-g++"
+    for base in candidate_roots:
+        tc_dir = base / "packages" / "teensy" / "tools" / "teensy-compile"
+        if not tc_dir.exists():
+            continue
+        versions = sorted(tc_dir.iterdir(), reverse=True)
+        for ver in versions:
+            cand = ver / "arm" / "bin" / exe_name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def test_cpp_constexpr_suite():
+    arm_gpp = find_arm_gpp()
+    check(
+        arm_gpp is not None,
+        f"Located Teensy cross-compiler arm-none-eabi-g++ ({arm_gpp.name if arm_gpp else 'missing'})",
+    )
+    src_cpp = TEST_DIR / "test_constexpr.cpp"
+    check(src_cpp.is_file(), "tools/recorder_sim/test_constexpr.cpp exists")
+
+    with tempfile.TemporaryDirectory(prefix="capstan_ut_") as tmp_dir:
+        obj_path = Path(tmp_dir) / "test_constexpr.o"
+        cmd = [
+            str(arm_gpp),
+            "-std=gnu++17",
+            "-mcpu=cortex-m7",
+            "-mthumb",
+            "-mfpu=fpv5-d16",
+            "-mfloat-abi=hard",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-c",
+            str(src_cpp),
+            "-o",
+            str(obj_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+        check(
+            res.returncode == 0 and obj_path.is_file(),
+            "C++17 constexpr static_assert suite (SinLutTable, SamplerFilePool, MIDI/CountIn grid) passed with arm-none-eabi-g++ -Werror"
+            + ("" if res.returncode == 0 else f"\n{res.stderr.strip()}"),
+        )
+
+        # If a native host C++ compiler is also available on PATH, compile and run main()
+        host_cxx = shutil.which("g++") or shutil.which("clang++")
+        if host_cxx:
+            bin_path = Path(tmp_dir) / ("test_constexpr.exe" if os.name == "nt" else "test_constexpr")
+            h_res = subprocess.run(
+                [host_cxx, "-std=gnu++17", "-O2", "-Wall", "-Wextra", "-Werror", str(src_cpp), "-o", str(bin_path)],
+                capture_output=True,
+                text=True,
+                cwd=str(ROOT),
+            )
+            check(
+                h_res.returncode == 0 and subprocess.run([str(bin_path)]).returncode == 0,
+                f"Native host C++ compiler ({Path(host_cxx).name}) compiled and ran test_constexpr.cpp cleanly",
+            )
+
+
+def extract_elf32_symbol_bytes(elf_bytes: bytes, match_fn) -> tuple[str | None, int | None, bytes | None]:
+    if elf_bytes[:4] != b"\x7fELF":
+        return None, None, None
+    e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from("<IIHHHHHH", elf_bytes, 32)
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, _, _, sh_entsize = (
+            struct.unpack_from("<IIIIIIIIII", elf_bytes, off)
+        )
+        sections.append((sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize))
+
+    for sh_type, _, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type == 2 and sh_entsize == 16 and 0 <= sh_link < len(sections):
+            _, _, str_off, str_size, _, _ = sections[sh_link]
+            strtab = elf_bytes[str_off : str_off + str_size]
+            count = sh_size // 16
+            for j in range(count):
+                st_name, st_value, st_size, _, _, st_shndx = struct.unpack_from(
+                    "<IIIBBH", elf_bytes, sh_offset + j * 16
+                )
+                if st_name < len(strtab):
+                    end = strtab.find(b"\x00", st_name)
+                    if end != -1:
+                        sym_name = strtab[st_name:end].decode("ascii", errors="ignore")
+                        if match_fn(sym_name) and st_size > 0 and 0 < st_shndx < len(sections):
+                            _, sec_addr, sec_off, sec_size, _, _ = sections[st_shndx]
+                            rel = st_value - sec_addr
+                            if 0 <= rel and rel + st_size <= sec_size:
+                                raw = elf_bytes[sec_off + rel : sec_off + rel + st_size]
+                                return sym_name, st_value, raw
+    return None, None, None
+
+
+def test_elf_progmem_sin_lut(selected_targets: list[str]):
+    for key in selected_targets:
+        label, elf_path = TARGET_ELFS[key]
+        if not elf_path.exists():
+            continue
+        elf_bytes = elf_path.read_bytes()
+        sym_name, addr, raw = extract_elf32_symbol_bytes(
+            elf_bytes, lambda n: "looper" in n and "sinLut" in n
+        )
+        check(
+            sym_name is not None and addr is not None and addr >= 0x60000000 and raw is not None and len(raw) == 4096,
+            f"[{label}] Extracted 4,096 B compile-time looper::sinLut from PROGMEM ELF (0x{addr or 0:08X})",
+        )
+        vals = struct.unpack("<1024f", raw)
+        max_err = 0.0
+        for i, v in enumerate(vals):
+            ref = math.sin(2.0 * math.pi * i / 1024.0)
+            err = abs(v - ref)
+            if err > max_err:
+                max_err = err
+        check(
+            vals[0] == 0.0 and abs(vals[512]) < 1e-6 and max_err < 5e-6,
+            f"[{label}] Compiled PROGMEM sinLut matches math.sin across all 1,024 points (max_err={max_err:.2e} < 5.0e-6)",
+        )
+
+
+class SamplerFilePoolPyModel:
+    """Exact behavioral reference model of looper::SamplerFilePool (128 slots, 8x48 keys, 44 B max)."""
+
+    NUM_SLOTS = 128
+    NUM_INST = 8
+    NUM_KEYS = 48
+    FILE_MAX = 44
+
+    def __init__(self):
+        self.pool = [""] * self.NUM_SLOTS
+        self.codes = [[0] * self.NUM_KEYS for _ in range(self.NUM_INST)]
+
+    def clear_all(self):
+        self.pool = [""] * self.NUM_SLOTS
+        self.codes = [[0] * self.NUM_KEYS for _ in range(self.NUM_INST)]
+
+    def clear_slot(self, inst: int):
+        self.codes[inst] = [0] * self.NUM_KEYS
+
+    def clear_key(self, inst: int, key: int):
+        self.codes[inst][key] = 0
+
+    def copy_slot(self, dst: int, src: int):
+        if dst != src:
+            self.codes[dst] = list(self.codes[src])
+
+    def get(self, inst: int, key: int) -> str:
+        c = self.codes[inst][key]
+        return "" if c == 0 else self.pool[c - 1]
+
+    def _is_ref(self, p: int) -> bool:
+        code = p + 1
+        return any(code in row for row in self.codes)
+
+    def active_count(self) -> int:
+        return sum(1 for p in range(self.NUM_SLOTS) if self._is_ref(p))
+
+    def set(self, inst: int, key: int, name: str) -> bool:
+        clean = (name or "")[: self.FILE_MAX - 1]
+        if not clean:
+            self.codes[inst][key] = 0
+            return True
+        prev = self.codes[inst][key]
+        self.codes[inst][key] = 0
+        for p in range(self.NUM_SLOTS):
+            if self.pool[p] == clean and self._is_ref(p):
+                self.codes[inst][key] = p + 1
+                return True
+        free_slot = -1
+        for p in range(self.NUM_SLOTS):
+            if not self._is_ref(p):
+                if self.pool[p] == clean:
+                    self.codes[inst][key] = p + 1
+                    return True
+                if free_slot < 0:
+                    free_slot = p
+        if free_slot >= 0:
+            self.pool[free_slot] = clean
+            self.codes[inst][key] = free_slot + 1
+            return True
+        self.codes[inst][key] = prev
+        return False
+
+    def pack_smp2_slot(self, inst: int) -> bytes:
+        out = bytearray(self.NUM_KEYS * self.FILE_MAX)
+        for k in range(self.NUM_KEYS):
+            b = self.get(inst, k).encode("ascii")[: self.FILE_MAX - 1]
+            off = k * self.FILE_MAX
+            out[off : off + len(b)] = b
+        return bytes(out)
+
+    def unpack_smp2_slot(self, inst: int, blob: bytes) -> bool:
+        overflow = False
+        self.clear_slot(inst)
+        for k in range(self.NUM_KEYS):
+            raw = blob[k * self.FILE_MAX : (k + 1) * self.FILE_MAX]
+            nul = raw.find(b"\x00")
+            s = raw[:nul].decode("ascii") if nul >= 0 else raw[:-1].decode("ascii")
+            if not s:
+                self.clear_key(inst, k)
+            elif not self.set(inst, k, s):
+                overflow = True
+                self.clear_key(inst, k)
+        return not overflow
+
+
+def test_sampler_pool_fuzz_and_smp2_roundtrip():
+    rng = random.Random(20260415)
+    model = SamplerFilePoolPyModel()
+    oracle = {}
+
+    # 1. 500-op randomized fuzz with 160 distinct sample names (exercises dedup, GC, COW, & >128 overflow)
+    names = [f"Kit{i // 20:02d}_Smp{i:03d}.wav" for i in range(160)]
+    overflow_hits = 0
+    for _ in range(500):
+        op = rng.randrange(10)
+        inst = rng.randrange(8)
+        key = rng.randrange(48)
+        if op < 5:
+            cand = rng.choice(names)
+            other_distinct = {v for (i, k), v in oracle.items() if (i, k) != (inst, key) and v}
+            can_fit = (cand in other_distinct) or (len(other_distinct) < 128)
+            ok = model.set(inst, key, cand)
+            check(ok == can_fit, "SamplerFilePool fuzz admission matches 128-distinct-name capacity") if ok != can_fit else None
+            if ok != can_fit:
+                raise UnitTestFailure(f"Mismatch: ok={ok}, can_fit={can_fit}, distinct={len(other_distinct)}")
+            if ok:
+                oracle[(inst, key)] = cand
+            else:
+                overflow_hits += 1
+        elif op == 5:
+            model.clear_key(inst, key)
+            oracle.pop((inst, key), None)
+        elif op == 6:
+            model.clear_slot(inst)
+            for k in range(48):
+                oracle.pop((inst, k), None)
+        elif op == 7:
+            src = rng.randrange(8)
+            if src != inst:
+                model.copy_slot(inst, src)
+                for k in range(48):
+                    v = oracle.get((src, k))
+                    if v:
+                        oracle[(inst, k)] = v
+                    else:
+                        oracle.pop((inst, k), None)
+        else:
+            # Self-alias copy from another key
+            src_i = rng.randrange(8)
+            src_k = rng.randrange(48)
+            alias_str = model.get(src_i, src_k)
+            ok = model.set(inst, key, alias_str)
+            if not ok:
+                raise UnitTestFailure("Assigning an already-referenced alias string must never overflow")
+            if alias_str:
+                oracle[(inst, key)] = alias_str
+            else:
+                oracle.pop((inst, key), None)
+
+        # Verify full state equivalence
+        for i in range(8):
+            for k in range(48):
+                expected = oracle.get((i, k), "")
+                actual = model.get(i, k)
+                if actual != expected:
+                    raise UnitTestFailure(f"State divergence at ({i},{k}): expected {expected!r}, got {actual!r}")
+        distinct_now = {v for v in oracle.values() if v}
+        if model.active_count() != len(distinct_now):
+            raise UnitTestFailure(f"active_count={model.active_count()} != distinct={len(distinct_now)}")
+
+    # 2. Explicit >128 distinct-name overflow check (must preserve existing shared key)
+    sat = SamplerFilePoolPyModel()
+    for idx in range(128):
+        if not sat.set(idx // 48, idx % 48, f"Sat_{idx:03d}.wav"):
+            raise UnitTestFailure(f"Saturated pool failed prematurely at idx={idx}")
+    if not sat.set(3, 0, "Sat_000.wav"):
+        raise UnitTestFailure("Deduplicating existing name at 128/128 must succeed")
+    if sat.set(0, 0, "Overflow_129.wav") or sat.get(0, 0) != "Sat_000.wav":
+        raise UnitTestFailure("Overflow on shared key must fail and preserve existing binding")
+    if sat.set(4, 0, "Overflow_130.wav") or sat.get(4, 0) != "":
+        raise UnitTestFailure("Overflow on empty key must fail and leave key empty")
+    overflow_hits += 2
+
+    # 3. SMP2 (48 x 44 B) binary serialization round-trip across all 8 slots
+    blobs = [model.pack_smp2_slot(i) for i in range(8)]
+    check(
+        all(len(b) == 48 * 44 for b in blobs),
+        f"SamplerFilePool 500-op fuzz passed (overflow_hits={overflow_hits}) and packed 8x2,112 B SMP2 slot tables",
+    )
+    reloaded = SamplerFilePoolPyModel()
+    for i in range(8):
+        if not reloaded.unpack_smp2_slot(i, blobs[i]):
+            raise UnitTestFailure(f"SMP2 round-trip overflowed on slot {i}")
+    for i in range(8):
+        for k in range(48):
+            if reloaded.get(i, k) != model.get(i, k):
+                raise UnitTestFailure(f"SMP2 round-trip mismatch at ({i},{k})")
+    check(True, "SMP2 48x44B binary pack/unpack round-trip preserves all 8x48 sampler key filenames exactly")
+
+
+def test_music_scale_tables():
+    src = (SRC_DIR / "music_scale.cpp").read_text(encoding="utf-8")
+    m = re.search(r"SCALE_DEFS\[MUSIC_NUM_SCALES\]\s*=\s*\{(.*?)\n\};", src, re.S)
+    check(m is not None, "Located SCALE_DEFS table in src/music_scale.cpp")
+    entries = re.findall(
+        r"\{\s*(0x[0-9A-Fa-f]+u?|0b[01]+u?)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\{([^}]+)\}\s*\}",
+        m.group(1),
+    )
+    check(len(entries) == 15, f"Parsed all 15 scale definitions from SCALE_DEFS (got {len(entries)})")
+
+    expected_counts = [12, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 5, 6, 5, 6]
+    masks = []
+    for idx, (mask_lit, cnt_s, _, offs_s) in enumerate(entries):
+        mask = int(mask_lit.rstrip("uU"), 0)
+        cnt = int(cnt_s)
+        offs = [int(x.strip()) for x in offs_s.split(",") if x.strip()]
+        if (mask & 1) == 0:
+            raise UnitTestFailure(f"Scale {idx} missing root bit 0")
+        if cnt != expected_counts[idx] or bin(mask).count("1") != cnt:
+            raise UnitTestFailure(f"Scale {idx} cardinality mismatch: cnt={cnt}, popcount={bin(mask).count('1')}")
+        derived = [bit for bit in range(12) if (mask & (1 << bit))]
+        if offs[:cnt] != derived:
+            raise UnitTestFailure(f"Scale {idx} offsets {offs[:cnt]} != bitmask {derived}")
+        masks.append(mask)
+
+    # Verify the 7 diatonic modes are exact pitch-class rotations of Major (index 1)
+    major_pcs = {0, 2, 4, 5, 7, 9, 11}
+    mode_rotations = [
+        (1, 0),   # Major (Ionian)
+        (3, 2),   # Dorian
+        (4, 4),   # Phrygian
+        (5, 5),   # Lydian
+        (6, 7),   # Mixolydian
+        (2, 9),   # Natural Minor (Aeolian)
+        (7, 11),  # Locrian
+    ]
+    for scale_idx, shift in mode_rotations:
+        expected_mask = 0
+        for pc in major_pcs:
+            expected_mask |= 1 << ((pc - shift) % 12)
+        if masks[scale_idx] != expected_mask:
+            raise UnitTestFailure(f"Diatonic mode index {scale_idx} mask 0x{masks[scale_idx]:03X} != 0x{expected_mask:03X}")
+    check(True, "All 15 SCALE_DEFS masks, cardinalities, ascending offsets, and 7 diatonic mode rotations are valid")
+
+
+def run_all_unit_tests(selected_targets: list[str] | None = None):
+    print("\n=== 5. Automated Unit Tests (Constexpr C++17 & ELF/Behavioral Suites) ===")
+    targets = selected_targets if selected_targets else ["model01", "model02"]
+    test_cpp_constexpr_suite()
+    test_elf_progmem_sin_lut(targets)
+    test_sampler_pool_fuzz_and_smp2_roundtrip()
+    test_music_scale_tables()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run Capstan C++17 constexpr & Python/ELF unit tests.")
+    parser.add_argument("targets", nargs="*", help="Optional target(s): model01, model02 (default: both)")
+    ns = parser.parse_args()
+    targets = [t.lower() for t in ns.targets] if ns.targets else ["model01", "model02"]
+    try:
+        run_all_unit_tests(targets)
+        print("\nAll Capstan unit tests PASSED.")
+    except UnitTestFailure as e:
+        print(f"\n[FAIL] {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

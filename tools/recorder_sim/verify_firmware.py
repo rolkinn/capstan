@@ -13,6 +13,8 @@ import struct
 import sys
 from pathlib import Path
 
+from run_unit_tests import UnitTestFailure, run_all_unit_tests
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 SRC_DIR = ROOT / "src"
 SKETCH_NAME = "Capstan.ino"
@@ -1146,7 +1148,7 @@ def verify_dma_and_storage_source_invariants():
         "AudioTrackFxSlot" in master_fx_h
         and "AudioTrackFxParams" in master_fx_h
         and "prepareAudioTrackFxBlock(" in engine_cpp
-        and "processAudioTrackInsertSample(" in engine_cpp
+        and "processAudioTrackInsertBlock(" in engine_cpp
         and "processAudioTrackAuxSample(" in engine_cpp
         and "AUD_PMODE_COUNT    = 5" in app_h
         and "cycleAudioParamMode()" in input_cpp
@@ -1335,7 +1337,7 @@ def verify_elf_symbols(selected_targets: list[str], explicit_targets: bool):
         ram2_rings_addr = None
         ram1_input_ring_addr = None
         ram1_tuner_ring_addr = None
-        ram2_sin_lut_addr = None
+        flash_sin_lut_addr = None
         ram1_sf2_preroll_addr = None
         ram2_sf2_zone_pool_addr = None
         usb_tx_ring_addr = syms.get("_ZL7tx_ring")
@@ -1354,7 +1356,7 @@ def verify_elf_symbols(selected_targets: list[str], explicit_targets: bool):
             elif "looper" in name and "tunerRing" in name:
                 ram1_tuner_ring_addr = addr
             elif "looper" in name and "sinLut" in name:
-                ram2_sin_lut_addr = addr
+                flash_sin_lut_addr = addr
             elif "sf2PreRoll" in name:
                 ram1_sf2_preroll_addr = addr
             elif "sf2ZonePool" in name:
@@ -1381,8 +1383,8 @@ def verify_elf_symbols(selected_targets: list[str], explicit_targets: bool):
             f"[{label}] looper::eventPool (152 KB MIDI events) is in RAM2 DMAMEM (0x{ram2_event_pool_addr or 0:08X})",
         )
         check(
-            ram2_sin_lut_addr is not None and 0x20200000 <= ram2_sin_lut_addr < 0x20280000,
-            f"[{label}] looper::sinLut (4 KB FM sine LUT) is in cached RAM2 DMAMEM (0x{ram2_sin_lut_addr or 0:08X})",
+            flash_sin_lut_addr is not None and flash_sin_lut_addr >= 0x60000000,
+            f"[{label}] looper::sinLut (4 KB FM sine LUT) is in compile-time PROGMEM Flash (0x{flash_sin_lut_addr or 0:08X}), saving 4,096 B RAM2",
         )
         check(
             ram1_sf2_preroll_addr is not None and 0x20000000 <= ram1_sf2_preroll_addr < 0x20080000,
@@ -1518,9 +1520,10 @@ def main():
         verify_dma_and_storage_source_invariants()
         verify_wav_and_binary_headers()
         verify_elf_symbols(selected_targets, explicit_targets)
+        run_all_unit_tests(selected_targets)
         verify_public_release_cleanliness()
         print("\nAll Capstan firmware verification checks PASSED.")
-    except VerificationFailure as e:
+    except (VerificationFailure, UnitTestFailure) as e:
         print(f"\n[FAIL] {e}", file=sys.stderr)
         sys.exit(1)
 

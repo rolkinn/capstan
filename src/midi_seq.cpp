@@ -1181,7 +1181,7 @@ static void syncPlayIndexToTick(int t, uint32_t tick) {
 static uint32_t lastSeenLoopWrapCount = 0;
 static bool wasRunning = false;
 
-FLASHMEM static void drainMidiInputRing(float curBpm, int selectedMidiTrack, bool midiThruEnabled);
+static void drainMidiInputRing(float curBpm, int selectedMidiTrack, bool midiThruEnabled);
 
 FLASHMEM void midiSeqOnTransportStart(uint32_t tapeFrame, float bpm) {
   lastSeenLoopWrapCount = transport.loopWrapCount;

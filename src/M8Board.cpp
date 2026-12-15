@@ -1,6 +1,7 @@
 // M8Board.cpp — Hardware abstraction implementation for M8 Model:01 & Model:02 (see M8Board.h and docs/HARDWARE.md)
 #include "M8Board.h"
 #include "config.h"
+#include <new>
 
 namespace m8 {
 
@@ -27,6 +28,8 @@ public:
   using ILI9341Spi::ILI9341Spi;
 };
 #endif
+
+alignas(M8Display) static uint8_t s_displayStorage[sizeof(M8Display)];
 
 FLASHMEM bool Board::begin(uint32_t spiHz) {
 #if M8_MODEL == 2
@@ -95,13 +98,13 @@ FLASHMEM bool Board::begin(uint32_t spiHz) {
   // ILI9488 480x320 panel on LPSPI4 (MOSI 11, SCK 13, MISO 12) at 60 MHz SPI clock
   // with display inversion enabled for IPS color polarity.
   (void)spiHz;
-  M8Display *d = new M8Display(SPI, p.tftCS, p.tftDC, p.tftRST);
+  M8Display *d = new (s_displayStorage) M8Display(SPI, p.tftCS, p.tftDC, p.tftRST);
   _tft = d;
   d->begin(60000000);
   d->invertDisplay(true);
 #else
   // ILI9341 320x240 panel on LPSPI4 (MOSI 11, SCK 13, MISO 12)
-  M8Display *d = new M8Display(SPI, p.tftCS, p.tftDC, p.tftRST);
+  M8Display *d = new (s_displayStorage) M8Display(SPI, p.tftCS, p.tftDC, p.tftRST);
   _tft = d;
   d->begin(spiHz);
   if (_variant == VARIANT_B) {

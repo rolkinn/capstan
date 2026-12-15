@@ -452,7 +452,7 @@ FLASHMEM static void resetChorusState() {
   resetChorusUnit(chor);
 }
 
-FLASHMEM static void refreshPureInstAuxCache();
+static void refreshPureInstAuxCache();
 
 FLASHMEM void setMasterChorus(uint8_t pct) {
   masterChorPct = (uint8_t)constrain((int)pct, 0, 100);
@@ -3274,7 +3274,7 @@ FLASHMEM __attribute__((noinline)) static void updateTrackAuxTankTargets(uint8_t
   syncSharedAuxTanksSlow();
 }
 
-__attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint8_t audibleTrackMask) {
+FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint8_t audibleTrackMask) {
   uint8_t maxChor = 0, maxDly = 0, maxDfb = 0, maxVerb = 0;
   bool anyCfgChor = false, anyCfgDly = false, anyCfgVerb = false;
 #pragma GCC unroll 1
@@ -3351,7 +3351,7 @@ void syncAudioTrackAuxTargets(uint8_t audibleTrackMask) {
   syncAudioTrackAuxTargetsSlow(audibleTrackMask);
 }
 
-__attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
+FLASHMEM __attribute__((noinline)) static void prepareAudioTrackFxBlockSlow(
     AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask,
     uint8_t audibleTrackMask, bool instAuxAvailable,
     AudioInputFxBlockCtx *inCtx) {
@@ -3619,10 +3619,6 @@ void processAudioTrackInsertBlock(int trackIdx, bool stereo, float *sl, float *s
       sr[i] = y;
     }
   }
-}
-
-void processAudioTrackInsertSample(int trackIdx, bool stereo, float &sl, float &sr) {
-  processAudioTrackInsertBlock(trackIdx, stereo, &sl, &sr, 1);
 }
 
 void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPackedSample,

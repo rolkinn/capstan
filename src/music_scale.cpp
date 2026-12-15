@@ -207,7 +207,7 @@ FLASHMEM void musicStepScale(int delta) {
   musicSetScale((int)gMusicScale + delta, true);
 }
 
-FLASHMEM static uint8_t effectiveHarmonicScale(uint8_t scaleId);
+static uint8_t effectiveHarmonicScale(uint8_t scaleId);
 
 FLASHMEM static void resolveKeySignature(uint8_t root, uint8_t scaleId,
                                          uint8_t &outTonicLetter, int8_t &outKeyFifths) {

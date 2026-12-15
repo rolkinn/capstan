@@ -1,5 +1,6 @@
 // inst_sampler.cpp — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C3..B6)
 #include "inst_sampler.h"
+#include "sampler_file_pool.h"
 #include "midi_seq.h"
 #include "storage.h"
 #include "paged_dir_scanner.h"
@@ -52,11 +53,23 @@ PROGMEM static const FmPatch SAMPLER_DEFAULT_PATCH = {
   0
 };
 
-// Shared directory pool and per-instrument, per-key directory index & filename
+static_assert(SAMPLER_FILE_MAX == SAMPLER_POOL_KEY_MAX &&
+                  SAMPLER_NUM_KEYS == SAMPLER_POOL_NUM_KEYS,
+              "SamplerFilePool dimensions must match inst_sampler.h");
+
+// Shared directory pool, deduplicated 128-slot filename pool, and per-key indices
 // (0xFF = "/Capstan/SAMPLES", 0..NUM_SAMPLER_DIRS-1 = custom directory path in samplerDirs[])
 static char samplerDirs[NUM_SAMPLER_DIRS][SAMPLER_DIR_MAX];
 static uint8_t samplerKeyDirIdx[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS];
-static char samplerKeyFile[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS][SAMPLER_FILE_MAX];
+static SamplerFilePool samplerFiles;
+
+static inline const char *getKeyFileStr(int instIdx, int keyIdx) {
+  return samplerFiles.get(instIdx, keyIdx);
+}
+
+FLASHMEM __attribute__((noinline)) static bool setKeyFileStr(int instIdx, int keyIdx, const char *name) {
+  return samplerFiles.set(instIdx, keyIdx, name);
+}
 static uint64_t samplerPopulatedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerFailedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerRandomMask[NUM_INSTRUMENTS] = {};
@@ -175,7 +188,7 @@ FLASHMEM static void rebuildSamplerSlotMask(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   uint64_t m = 0;
   for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
-    if (samplerKeyFile[instIdx][k][0] != '\0') {
+    if (getKeyFileStr(instIdx, k)[0] != '\0') {
       m |= (1ULL << k);
     }
   }
@@ -231,7 +244,7 @@ FLASHMEM static void resolveKeyDirPath(int instIdx, int keyIdx, char *outDir, si
   if (!outDir || outSz == 0) return;
   outDir[0] = '\0';
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
-  const char *fName = samplerKeyFile[instIdx][keyIdx];
+  const char *fName = getKeyFileStr(instIdx, keyIdx);
   if (fName[0] == '/') {
     const char *slash = strrchr(fName, '/');
     if (!slash || slash == fName) {
@@ -256,7 +269,7 @@ FLASHMEM static void resolveKeyFullPath(int instIdx, int keyIdx, char *outFull, 
     outFull[0] = '\0';
     return;
   }
-  const char *fName = samplerKeyFile[instIdx][keyIdx];
+  const char *fName = getKeyFileStr(instIdx, keyIdx);
   if (fName[0] == '/') {
     snprintf(outFull, outSz, "%s", fName);
     return;
@@ -274,7 +287,7 @@ FLASHMEM static void resolveKeyFullPath(int instIdx, int keyIdx, char *outFull, 
 
 FLASHMEM const char *samplerSampleDisplayName(int instIdx, int keyIdx) {
   if (!samplerHasSample(instIdx, keyIdx)) return "---";
-  const char *p = samplerKeyFile[instIdx][keyIdx];
+  const char *p = getKeyFileStr(instIdx, keyIdx);
   const char *slash = strrchr(p, '/');
   return slash ? (slash + 1) : p;
 }
@@ -593,7 +606,7 @@ FLASHMEM static void buildKeyRandGroup(int instIdx, int keyIdx) {
   if ((samplerRandomMask[instIdx] & (1ULL << keyIdx)) == 0) return;
   if (!samplerHasSample(instIdx, keyIdx)) return;
 
-  const char *rawFile = samplerKeyFile[instIdx][keyIdx];
+  const char *rawFile = getKeyFileStr(instIdx, keyIdx);
   const char *slash = strrchr(rawFile, '/');
   const char *baseFile = slash ? (slash + 1) : rawFile;
   if (!hasWavExtension(baseFile)) return;
@@ -779,7 +792,7 @@ FLASHMEM int samplerKeyRandomVariantCount(int instIdx, int keyIdx) {
   return (samplerIsKeyRandomize(instIdx, keyIdx) && samplerHasSample(instIdx, keyIdx)) ? 1 : 0;
 }
 
-FLASHMEM static void spillClipboardIfSlot(int instIdx);
+static void spillClipboardIfSlot(int instIdx);
 
 FLASHMEM void samplerSetKeyRandomize(int instIdx, int keyIdx, bool enabled) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
@@ -1821,8 +1834,10 @@ FLASHMEM static void spillClipboardIfSlot(int instIdx) {
   if (f.isOpen()) {
     bool ok = (f.write(samplerKeyDirIdx[instIdx], SAMPLER_NUM_KEYS) == SAMPLER_NUM_KEYS);
     for (int k = 0; k < SAMPLER_NUM_KEYS && ok; k += 4) {
-      char stage[4][SAMPLER_FILE_MAX];
-      memcpy(stage, samplerKeyFile[instIdx][k], sizeof(stage));
+      char stage[4][SAMPLER_FILE_MAX] = {};
+      for (int sub = 0; sub < 4 && (k + sub) < SAMPLER_NUM_KEYS; sub++) {
+        snprintf(stage[sub], SAMPLER_FILE_MAX, "%s", getKeyFileStr(instIdx, k + sub));
+      }
       ok = (f.write(stage, sizeof(stage)) == (int)sizeof(stage));
     }
     if (ok) {
@@ -1848,7 +1863,7 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
   invalidateCachedStreamsForKey(instIdx, keyIdx);
   if (!fullOrRelPath || !fullOrRelPath[0]) {
     samplerKeyDirIdx[instIdx][keyIdx] = 0xFFu;
-    samplerKeyFile[instIdx][keyIdx][0] = '\0';
+    samplerFiles.clearKey(instIdx, keyIdx);
     samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
     samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
     freeKeyRandGroup(instIdx, keyIdx);
@@ -1861,11 +1876,10 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
     p += SAMPLES_DIR_PREFIX_LEN;
   }
 
+  uint8_t newDirIdx = 0xFFu;
+  const char *baseName = p;
   const char *lastSlash = strrchr(p, '/');
-  if (!lastSlash) {
-    samplerKeyDirIdx[instIdx][keyIdx] = 0xFFu;
-    snprintf(samplerKeyFile[instIdx][keyIdx], SAMPLER_FILE_MAX, "%s", p);
-  } else {
+  if (lastSlash) {
     char dirPart[SAMPLER_DIR_MAX];
     if (lastSlash == p) {
       snprintf(dirPart, sizeof(dirPart), "/");
@@ -1884,10 +1898,16 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
       uiForceRedraw();
       return false;
     }
-    samplerKeyDirIdx[instIdx][keyIdx] = dIdx;
-    snprintf(samplerKeyFile[instIdx][keyIdx], SAMPLER_FILE_MAX, "%s", lastSlash + 1);
+    newDirIdx = dIdx;
+    baseName = lastSlash + 1;
   }
-  if (samplerKeyFile[instIdx][keyIdx][0] != '\0') {
+  if (!setKeyFileStr(instIdx, keyIdx, baseName)) {
+    uiShowToast("FILE POOL FULL");
+    uiForceRedraw();
+    return false;
+  }
+  samplerKeyDirIdx[instIdx][keyIdx] = newDirIdx;
+  if (getKeyFileStr(instIdx, keyIdx)[0] != '\0') {
     samplerPopulatedMask[instIdx] |= (1ULL << keyIdx);
     if ((samplerRandomMask[instIdx] & (1ULL << keyIdx)) != 0) {
       buildKeyRandGroup(instIdx, keyIdx);
@@ -1908,7 +1928,7 @@ FLASHMEM void samplerClearKey(int instIdx, int keyIdx) {
   fmSynthNoteOff(instIdx, (uint8_t)(SAMPLER_BASE_NOTE + keyIdx));
   invalidateCachedStreamsForKey(instIdx, keyIdx);
   samplerKeyDirIdx[instIdx][keyIdx] = 0xFFu;
-  samplerKeyFile[instIdx][keyIdx][0] = '\0';
+  samplerFiles.clearKey(instIdx, keyIdx);
   samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
   samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
   freeKeyRandGroup(instIdx, keyIdx);
@@ -2056,7 +2076,7 @@ FLASHMEM void samplerResetAll() {
   invalidateCachedStreamsForKey(-1, -1);
   memset(samplerDirs, 0, sizeof(samplerDirs));
   memset(samplerKeyDirIdx, 0xFF, sizeof(samplerKeyDirIdx));
-  memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
+  samplerFiles.clearAll();
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
   memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
   resetAllRandGroups();
@@ -2070,7 +2090,7 @@ FLASHMEM void samplerClearSlot(int instIdx) {
   invalidateCachedStreamsForKey(instIdx, -1);
   freeSlotRandGroups(instIdx);
   memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
-  memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
+  samplerFiles.clearSlot(instIdx);
   samplerPopulatedMask[instIdx] = 0;
   samplerRandomMask[instIdx] = 0;
   memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
@@ -2091,7 +2111,7 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
   if (clipboardSamplerSrcSlot >= 0 && clipboardSamplerSrcSlot < NUM_INSTRUMENTS) {
     if (clipboardSamplerSrcSlot != instIdx) {
       memcpy(samplerKeyDirIdx[instIdx], samplerKeyDirIdx[clipboardSamplerSrcSlot], sizeof(samplerKeyDirIdx[instIdx]));
-      memcpy(samplerKeyFile[instIdx], samplerKeyFile[clipboardSamplerSrcSlot], sizeof(samplerKeyFile[instIdx]));
+      samplerFiles.copySlot(instIdx, clipboardSamplerSrcSlot);
       samplerPopulatedMask[instIdx] = samplerPopulatedMask[clipboardSamplerSrcSlot];
       samplerRandomMask[instIdx] = samplerRandomMask[clipboardSamplerSrcSlot];
       memcpy(samplerPadKey[instIdx], samplerPadKey[clipboardSamplerSrcSlot], sizeof(samplerPadKey[instIdx]));
@@ -2099,16 +2119,27 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
     rebuildSlotRandGroups(instIdx);
   } else if (clipboardSamplerSrcSlot == -2) {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
-    memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
+    samplerFiles.clearSlot(instIdx);
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
     samplerRandomMask[instIdx] = 0;
+    bool filePoolOverflow = false;
     FsFile f = SD.sdfs.open(CLIP_SAMPLER_PATH, O_RDONLY);
     if (f.isOpen()) {
       f.read(samplerKeyDirIdx[instIdx], SAMPLER_NUM_KEYS);
       for (int k = 0; k < SAMPLER_NUM_KEYS; k += 4) {
         char stage[4][SAMPLER_FILE_MAX] = {};
         if (f.read(stage, sizeof(stage)) == (int)sizeof(stage)) {
-          memcpy(samplerKeyFile[instIdx][k], stage, sizeof(stage));
+          for (int sub = 0; sub < 4 && (k + sub) < SAMPLER_NUM_KEYS; sub++) {
+            stage[sub][SAMPLER_FILE_MAX - 1] = '\0';
+            if (stage[sub][0] == '\0') {
+              samplerKeyDirIdx[instIdx][k + sub] = 0xFFu;
+              samplerFiles.clearKey(instIdx, k + sub);
+            } else if (!setKeyFileStr(instIdx, k + sub, stage[sub])) {
+              filePoolOverflow = true;
+              samplerKeyDirIdx[instIdx][k + sub] = 0xFFu;
+              samplerFiles.clearKey(instIdx, k + sub);
+            }
+          }
         }
       }
       int8_t padStage[SAMPLER_NUM_6PAD_BTNS];
@@ -2125,9 +2156,13 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
     rebuildSamplerSlotMask(instIdx);
     samplerRandomMask[instIdx] &= samplerPopulatedMask[instIdx];
     rebuildSlotRandGroups(instIdx);
+    if (filePoolOverflow) {
+      uiShowToast("FILE POOL FULL");
+      uiForceRedraw();
+    }
   } else {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
-    memset(samplerKeyFile[instIdx], 0, sizeof(samplerKeyFile[instIdx]));
+    samplerFiles.clearSlot(instIdx);
     samplerPopulatedMask[instIdx] = 0;
     samplerRandomMask[instIdx] = 0;
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
@@ -2218,7 +2253,7 @@ FLASHMEM static bool copySampleFileChunked(const char *srcPath, const char *dstP
 
 FLASHMEM static bool isPresetWavNameClaimed(int instIdx, uint64_t claimedMask, const char *cand) {
   for (int m = 0; m < SAMPLER_NUM_KEYS; m++) {
-    if ((claimedMask & (1ULL << m)) && strcasecmp(samplerKeyFile[instIdx][m], cand) == 0) {
+    if ((claimedMask & (1ULL << m)) && strcasecmp(getKeyFileStr(instIdx, m), cand) == 0) {
       return true;
     }
   }
@@ -2382,7 +2417,11 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
         strchr(srcPath + targetDirLen + 1, '/') == nullptr) {
       char baseCopy[SAMPLER_FILE_MAX];
       snprintf(baseCopy, sizeof(baseCopy), "%s", srcPath + targetDirLen + 1);
-      snprintf(samplerKeyFile[instIdx][k], SAMPLER_FILE_MAX, "%s", baseCopy);
+      if (!setKeyFileStr(instIdx, k, baseCopy)) {
+        uiShowToast("FILE POOL FULL");
+        uiForceRedraw();
+        return false;
+      }
       doneMask |= (1ULL << k);
     }
   }
@@ -2457,11 +2496,19 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
       char otherSrc[SAMPLER_PATH_MAX];
       resolveKeyFullPath(instIdx, j, otherSrc, sizeof(otherSrc));
       if (strcasecmp(otherSrc, srcPath) == 0) {
-        snprintf(samplerKeyFile[instIdx][j], SAMPLER_FILE_MAX, "%s", dstName);
+        if (!setKeyFileStr(instIdx, j, dstName)) {
+          uiShowToast("FILE POOL FULL");
+          uiForceRedraw();
+          return false;
+        }
         doneMask |= (1ULL << j);
       }
     }
-    snprintf(samplerKeyFile[instIdx][k], SAMPLER_FILE_MAX, "%s", dstName);
+    if (!setKeyFileStr(instIdx, k, dstName)) {
+      uiShowToast("FILE POOL FULL");
+      uiForceRedraw();
+      return false;
+    }
     doneMask |= (1ULL << k);
   }
 
@@ -2494,12 +2541,13 @@ FLASHMEM bool samplerCollectAndPrunePresetSamples(int instIdx, const char *targe
           bool referenced = false;
           for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
             if (!(popMask & (1ULL << k))) continue;
-            if (strcasecmp(samplerKeyFile[instIdx][k], fName) == 0) {
+            const char *kf = getKeyFileStr(instIdx, k);
+            if (strcasecmp(kf, fName) == 0) {
               referenced = true;
               break;
             }
             if ((samplerRandomMask[instIdx] & (1ULL << k)) != 0 &&
-                matchesStrictRandomWavStem(samplerKeyFile[instIdx][k], fName)) {
+                matchesStrictRandomWavStem(kf, fName)) {
               referenced = true;
               break;
             }
@@ -2562,14 +2610,18 @@ FLASHMEM bool samplerSaveSongData(FsFile &f) {
     if (f.write(samplerDirs[d], SAMPLER_DIR_MAX) != SAMPLER_DIR_MAX) return false;
   }
 
-  uint8_t *stage = reinterpret_cast<uint8_t *>(storageSharedChunkBuf());
+  char (*stageFiles)[SAMPLER_FILE_MAX] = reinterpret_cast<char (*)[SAMPLER_FILE_MAX]>(storageSharedChunkBuf());
+  constexpr int SLOT_FILES_BYTES = SAMPLER_NUM_KEYS * SAMPLER_FILE_MAX;
   for (int i = 0; i < NUM_INSTRUMENTS; i++) {
     if (!(mask & (1u << i))) continue;
     uint8_t slotHdr[2] = { (uint8_t)i, (uint8_t)SAMPLER_NUM_KEYS };
     if (f.write(slotHdr, 2) != 2) return false;
     if (f.write(samplerKeyDirIdx[i], SAMPLER_NUM_KEYS) != SAMPLER_NUM_KEYS) return false;
-    memcpy(stage, samplerKeyFile[i], sizeof(samplerKeyFile[i]));
-    if (f.write(stage, sizeof(samplerKeyFile[i])) != (int)sizeof(samplerKeyFile[i])) return false;
+    memset(stageFiles, 0, SLOT_FILES_BYTES);
+    for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+      snprintf(stageFiles[k], SAMPLER_FILE_MAX, "%s", getKeyFileStr(i, k));
+    }
+    if (f.write(stageFiles, SLOT_FILES_BYTES) != SLOT_FILES_BYTES) return false;
   }
   return true;
 }
@@ -2578,7 +2630,7 @@ FLASHMEM bool samplerLoadSongData(FsFile &f) {
   invalidateCachedStreamsForKey(-1, -1);
   memset(samplerDirs, 0, sizeof(samplerDirs));
   memset(samplerKeyDirIdx, 0xFF, sizeof(samplerKeyDirIdx));
-  memset(samplerKeyFile, 0, sizeof(samplerKeyFile));
+  samplerFiles.clearAll();
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
   memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
   resetAllRandGroups();
@@ -2596,6 +2648,7 @@ FLASHMEM bool samplerLoadSongData(FsFile &f) {
       if (f.read(samplerDirs[d], SAMPLER_DIR_MAX) != SAMPLER_DIR_MAX) return true;
       samplerDirs[d][SAMPLER_DIR_MAX - 1] = '\0';
     }
+    bool filePoolOverflow = false;
     for (int i = 0; i < NUM_INSTRUMENTS; i++) {
       if (!(hdr.slotMask & (1u << i))) continue;
       uint8_t slotHdr[2] = {};
@@ -2615,11 +2668,24 @@ FLASHMEM bool samplerLoadSongData(FsFile &f) {
         int keyBase = (fileKeys == 18) ? 12 : 0; // Map legacy 18-key (C4..F5) slots to C4..F5
         for (int k = 0; k < fileKeys && (keyBase + k) < SAMPLER_NUM_KEYS; k++) {
           tmpFiles[k][SAMPLER_FILE_MAX - 1] = '\0';
-          samplerKeyDirIdx[dstIdx][keyBase + k] = tmpDir[k];
-          memcpy(samplerKeyFile[dstIdx][keyBase + k], tmpFiles[k], SAMPLER_FILE_MAX);
+          int dstK = keyBase + k;
+          if (tmpFiles[k][0] == '\0') {
+            samplerKeyDirIdx[dstIdx][dstK] = 0xFFu;
+            samplerFiles.clearKey(dstIdx, dstK);
+          } else if (!setKeyFileStr(dstIdx, dstK, tmpFiles[k])) {
+            filePoolOverflow = true;
+            samplerKeyDirIdx[dstIdx][dstK] = 0xFFu;
+            samplerFiles.clearKey(dstIdx, dstK);
+          } else {
+            samplerKeyDirIdx[dstIdx][dstK] = tmpDir[k];
+          }
         }
         rebuildSamplerSlotMask(dstIdx);
       }
+    }
+    if (filePoolOverflow) {
+      uiShowToast("FILE POOL FULL");
+      uiForceRedraw();
     }
     return true;
   }
@@ -2652,9 +2718,13 @@ FLASHMEM bool samplerSaveSingleInstData(FsFile &f, int instIdx) {
   uint8_t slotHdr[2] = { (uint8_t)instIdx, (uint8_t)SAMPLER_NUM_KEYS };
   if (f.write(slotHdr, 2) != 2) return false;
   if (f.write(samplerKeyDirIdx[instIdx], SAMPLER_NUM_KEYS) != SAMPLER_NUM_KEYS) return false;
-  uint8_t *stage = reinterpret_cast<uint8_t *>(storageSharedChunkBuf());
-  memcpy(stage, samplerKeyFile[instIdx], sizeof(samplerKeyFile[instIdx]));
-  if (f.write(stage, sizeof(samplerKeyFile[instIdx])) != (int)sizeof(samplerKeyFile[instIdx])) return false;
+  char (*stageFiles)[SAMPLER_FILE_MAX] = reinterpret_cast<char (*)[SAMPLER_FILE_MAX]>(storageSharedChunkBuf());
+  constexpr int SLOT_FILES_BYTES = SAMPLER_NUM_KEYS * SAMPLER_FILE_MAX;
+  memset(stageFiles, 0, SLOT_FILES_BYTES);
+  for (int k = 0; k < SAMPLER_NUM_KEYS; k++) {
+    snprintf(stageFiles[k], SAMPLER_FILE_MAX, "%s", getKeyFileStr(instIdx, k));
+  }
+  if (f.write(stageFiles, SLOT_FILES_BYTES) != SLOT_FILES_BYTES) return false;
 
   char dirMagic[4] = { 'S', 'M', 'D', '2' };
   if (f.write(dirMagic, sizeof(dirMagic)) != (int)sizeof(dirMagic)) return false;
@@ -2734,27 +2804,36 @@ FLASHMEM bool samplerLoadSingleInstData(FsFile &f, int instIdx, const char *fmiP
 
   int keyBase = (fileKeys == 18) ? 12 : 0; // Map legacy 18-key (C4..F5) presets to C4..F5
   bool dirPoolOverflow = false;
+  bool filePoolOverflow = false;
   for (int k = 0; k < fileKeys && (keyBase + k) < SAMPLER_NUM_KEYS; k++) {
     tmpFiles[k][SAMPLER_FILE_MAX - 1] = '\0';
     int dstK = keyBase + k;
     if (tmpFiles[k][0] == '\0') {
       samplerKeyDirIdx[instIdx][dstK] = 0xFFu;
-      samplerKeyFile[instIdx][dstK][0] = '\0';
+      samplerFiles.clearKey(instIdx, dstK);
       continue;
     }
     uint8_t rawDir = tmpDir[k];
     if (rawDir < NUM_SAMPLER_DIRS && dirRemap[rawDir] == SAMPLER_DIR_POOL_FULL) {
       dirPoolOverflow = true;
       samplerKeyDirIdx[instIdx][dstK] = 0xFFu;
-      samplerKeyFile[instIdx][dstK][0] = '\0';
+      samplerFiles.clearKey(instIdx, dstK);
+      continue;
+    }
+    if (!setKeyFileStr(instIdx, dstK, tmpFiles[k])) {
+      filePoolOverflow = true;
+      samplerKeyDirIdx[instIdx][dstK] = 0xFFu;
+      samplerFiles.clearKey(instIdx, dstK);
       continue;
     }
     samplerKeyDirIdx[instIdx][dstK] = (rawDir < NUM_SAMPLER_DIRS) ? dirRemap[rawDir] : 0xFFu;
-    memcpy(samplerKeyFile[instIdx][dstK], tmpFiles[k], SAMPLER_FILE_MAX);
   }
   rebuildSamplerSlotMask(instIdx);
   if (dirPoolOverflow) {
     uiShowToast("DIR POOL FULL");
+    uiForceRedraw();
+  } else if (filePoolOverflow) {
+    uiShowToast("FILE POOL FULL");
     uiForceRedraw();
   }
   return true;

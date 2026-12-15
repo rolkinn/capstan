@@ -20,8 +20,8 @@
 
 namespace looper {
 
-// 1024-point sine lookup table in cached RAM2 (DMAMEM) — initialized once in fmSynthInit()
-DMAMEM float sinLut[INST_LUT_SIZE];
+// 1024-point sine lookup table in compile-time PROGMEM Flash (saves 4,096 B RAM2)
+PROGMEM extern constexpr SinLutTable sinLut{};
 
 // Post-Drive Instrument Output Level table (0..100, unity 80, 0.3 dB/step, +6.0 dB at 100) in PROGMEM
 PROGMEM static const float INST_LEVEL_LUT[VOLUME_MAX + 1] = {
@@ -479,15 +479,6 @@ FLASHMEM void fmSynthResetAll() {
   }
 }
 
-FLASHMEM static float exactUnitTurnSin(float turn) {
-  float t = turn - floorf(turn + 0.5f);
-  if (t > 0.25f) t = 0.5f - t;
-  else if (t < -0.25f) t = -0.5f - t;
-  float u = t * 6.28318530718f;
-  float u2 = u * u;
-  return u * (1.0f + u2 * (-0.1666666664f + u2 * (0.0083333315f + u2 * (-0.0001984090f + 0.0000027526f * u2))));
-}
-
 FLASHMEM void fmSynthInit() {
   instEngineLut[0] = nullptr;
   for (int i = 0; i < NUM_INST_TYPES; i++) {
@@ -495,9 +486,6 @@ FLASHMEM void fmSynthInit() {
     if (ops && (uint8_t)ops->type <= (uint8_t)NUM_INST_TYPES) {
       instEngineLut[(uint8_t)ops->type] = ops;
     }
-  }
-  for (uint32_t i = 0; i < INST_LUT_SIZE; i++) {
-    sinLut[i] = exactUnitTurnSin((float)i * (1.0f / (float)INST_LUT_SIZE));
   }
   sf2Init();
   fmSynthResetAll();

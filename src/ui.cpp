@@ -1995,7 +1995,7 @@ FLASHMEM void Surface::drawCircle(int cx, int cy, int r, uint16_t c) {
   }
 }
 
-void Surface::drawBox(uint16_t fill, uint16_t border) {
+FLASHMEM void Surface::drawBox(uint16_t fill, uint16_t border) {
   if (border != BG && border != fill) {
     fillRect(0, 0, w, PX, border);
     fillRect(0, h - PX, w, PX, border);
@@ -2007,7 +2007,7 @@ void Surface::drawBox(uint16_t fill, uint16_t border) {
   }
 }
 
-void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor) {
+FLASHMEM void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor) {
   constexpr int RENDER_ROWS = (FONT_SCALE == 1) ? FONT_ROWS : 6;
   constexpr int RENDER_H    = RENDER_ROWS * FONT_SCALE;
   if (bgColor >= 0) {
@@ -2061,7 +2061,7 @@ void Surface::drawText(int x, int y, const char *text, uint16_t ink, int bgColor
   }
 }
 
-void Surface::drawPill(int x, int y, int pw, int ph, const char *label,
+FLASHMEM void Surface::drawPill(int x, int y, int pw, int ph, const char *label,
                        uint16_t fg, uint16_t bg, uint16_t border) {
   fillRect(x, y, pw, ph, border);
   fillRect(x + 1, y + 1, pw - 2, ph - 2, bg);
@@ -2069,7 +2069,7 @@ void Surface::drawPill(int x, int y, int pw, int ph, const char *label,
   drawText(x + max(1, (pw - tw) / 2), y + TY(ph), label, fg);
 }
 
-void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
+FLASHMEM void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
   int x0 = max(0, x), y0 = max(0, y);
   int x1 = min(w, x + rw), y1 = min(h, y + rh);
   for (int py = y0; py < y1; py++) {
@@ -2078,7 +2078,7 @@ void Surface::fillRect(int x, int y, int rw, int rh, uint16_t c) {
   }
 }
 
-void Surface::blit(int screenX, int screenY) {
+FLASHMEM void Surface::blit(int screenX, int screenY) {
   board.tft().writeRect(screenX, screenY, w, h, px);
 }
 

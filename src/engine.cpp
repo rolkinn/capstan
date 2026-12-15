@@ -1165,8 +1165,13 @@ void LooperEngine::update() {
   }
 
   // Sync Input FX & Audio Track Aux targets BEFORE fmSynthRenderBlock so shared tanks arbitrate with zero 1-block lag
+  const bool willRunThisBlock =
+      (tMode == TransportMode::Running) ||
+      (tMode == TransportMode::CountIn && transport.countInRemainingBeats <= 0 &&
+       (transport.sampleInBeat == 0 ||
+        transport.sampleInBeat + (uint32_t)AUDIO_BLOCK_SAMPLES > max(1u, spb)));
   updateAudioInputFxTargets(inputBusOn);
-  syncAudioTrackAuxTargets((tMode == TransportMode::Running) ? audibleTrackMask : 0u);
+  syncAudioTrackAuxTargets(willRunThisBlock ? audibleTrackMask : 0u);
 
   int32_t fmL[AUDIO_BLOCK_SAMPLES];
   int32_t fmR[AUDIO_BLOCK_SAMPLES];
@@ -1205,8 +1210,8 @@ void LooperEngine::update() {
   AudioTrackFxBlockCtx fxCtx;
   AudioInputFxBlockCtx inFxCtx;
   prepareAudioTrackFxBlock(fxCtx,
-                           (tMode == TransportMode::Running) ? processTrackMask : 0u,
-                           (tMode == TransportMode::Running) ? audibleTrackMask : 0u,
+                           willRunThisBlock ? processTrackMask : 0u,
+                           willRunThisBlock ? audibleTrackMask : 0u,
                            hasInstAuxSend, &inFxCtx);
 
   // Process Audio Input FX chain (DRIVE -> CHORUS -> DELAY -> REVERB -> TAPE -> COMP) pre-monitor & pre-record
@@ -1290,8 +1295,11 @@ void LooperEngine::update() {
   float blockPeak = 0.0f;
   float outPeakL = 0.0f, outPeakR = 0.0f;
 
-  if (fxCtx.insertMask != 0u && tMode == TransportMode::Running) {
-    auto runBatchedTrackInserts = [&]() __attribute__((noinline)) {
+  // Unified 3-stage block pipeline:
+  //   Stage 1: Monitor/Input-FX seed + Count-In / Transport / Recording window (0..127)
+  //   Stage 2: Active audio track ring decode + optional block insert FX + glide mix/sends (when anySampleRan)
+  //   Stage 3: Shared aux return + optional non-batched Master FX / Resample threshold + inputRing capture (0..127)
+  {
     uint32_t tfSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t stepSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t recActSeq[AUDIO_BLOCK_SAMPLES];
@@ -1313,6 +1321,7 @@ void LooperEngine::update() {
     const int8_t sqNow = transport.speedQuarter;
     const bool revNow = (sqNow < 0);
     const uint32_t absQNow = (uint32_t)(revNow ? -sqNow : sqNow);
+    bool anySampleRan = false;
 
     for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
       const uint32_t at = blockStartNow + (uint32_t)i;
@@ -1321,6 +1330,8 @@ void LooperEngine::update() {
       const int32_t synL = hasFm ? fmL[i] : 0;
       const int32_t synR = hasFm ? fmR[i] : 0;
 
+      // Monitor bus for Master Out in floating-point with -3.0 dB mix-bus headroom matching Audio Tracks 1..8
+      // (no pre-FX int16 hard clamp; excludes USB In to prevent DAW feedback)
       float aChorL = 0.0f, aChorR = 0.0f;
       float aDlyL = 0.0f, aDlyR = 0.0f;
       float aVerbL = 0.0f, aVerbR = 0.0f;
@@ -1361,6 +1372,11 @@ void LooperEngine::update() {
         tunerAudioMono[i] = 0;
       }
 
+      // Handle Count-In mode: click metronome for countInRemainingBeats before starting tape
+      if (tMode == TransportMode::CountIn) {
+        stepCountInSample(spb, tMode, tickInBeat_, nextTickAt_);
+      }
+
       if (tMode != TransportMode::Running) {
         tfSeq[i] = transport.tapeFrame;
         stepSeq[i] = 0xFFu;
@@ -1378,6 +1394,7 @@ void LooperEngine::update() {
           }
         }
         if (__builtin_expect(!revNow && tf >= MAX_REC_FRAMES, 0)) {
+          // End of 666-second tape reached
           handleForwardTapeLimitStopSlow(at, tMode);
           tfSeq[i] = tf;
           stepSeq[i] = 0xFFu;
@@ -1414,10 +1431,12 @@ void LooperEngine::update() {
             }
           }
 
+          // Determine whether audio recording is active at this exact tapeFrame (allowed at +1.00x or -1.00x)
           const bool recHere = evaluateRecordingWindowSample(recTrkNow, sqNow, revNow, loopOn, tf, at);
           tfSeq[i] = tf;
           stepSeq[i] = (uint8_t)stepFrames;
           recActSeq[i] = recHere ? 1u : 0u;
+          anySampleRan = true;
 
           if (absQNow > 0 && stepFrames > 0) {
             if (!revNow) {
@@ -1467,42 +1486,53 @@ void LooperEngine::update() {
       transport.now = at + 1;
     }
 
-    float trL[AUDIO_BLOCK_SAMPLES];
-    float trR[AUDIO_BLOCK_SAMPLES];
-    for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
-      const int t = activeTracks[aIdx];
-      Track &tr = tracks[t];
-      const bool trMono = isAudioTrackMono(t);
-      const bool trLive = tr.live;
-      const uint32_t recFrames = tr.recordedFrames;
-      const uint32_t head = tr.head;
-      uint32_t tail = tr.tail;
-      uint32_t rIdx = ringReadIdx[t];
-      const uint32_t *ring32 = tr.ring;
-      const int16_t *ring16 = reinterpret_cast<const int16_t *>(ring32);
+    if (anySampleRan) {
+      float trL[AUDIO_BLOCK_SAMPLES];
+      float trR[AUDIO_BLOCK_SAMPLES];
+      for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
+        const int t = activeTracks[aIdx];
+        Track &tr = tracks[t];
+        const bool trMono = isAudioTrackMono(t);
+        const bool trLive = tr.live;
+        const uint32_t recFrames = tr.recordedFrames;
+        const uint32_t head = tr.head;
+        uint32_t tail = tr.tail;
+        uint32_t rIdx = ringReadIdx[t];
+        const uint32_t *ring32 = tr.ring;
+        const int16_t *ring16 = reinterpret_cast<const int16_t *>(ring32);
 
-      for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-        const uint8_t stp = stepSeq[i];
-        if (stp == 0xFFu) {
-          trL[i] = 0.0f;
-          trR[i] = 0.0f;
-          continue;
-        }
-        float sl = 0.0f, sr = 0.0f;
-        const uint32_t tf = tfSeq[i];
-        if (trLive && absQNow > 0 && tf < recFrames) {
-          int32_t avail = (int32_t)(head - tail);
-          if (avail >= 1) {
-            if (trMono) {
-              int16_t sm = ring16[rIdx];
-              sl = (float)sm;
-              sr = (float)sm;
-            } else {
-              uint32_t packed = ring32[rIdx];
-              sl = (float)(int16_t)(packed & 0xFFFF);
-              sr = (float)(int16_t)(packed >> 16);
+        for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+          const uint8_t stp = stepSeq[i];
+          if (stp == 0xFFu) {
+            trL[i] = 0.0f;
+            trR[i] = 0.0f;
+            continue;
+          }
+          float sl = 0.0f, sr = 0.0f;
+          const uint32_t tf = tfSeq[i];
+          if (trLive && absQNow > 0 && tf < recFrames) {
+            int32_t avail = (int32_t)(head - tail);
+            if (avail >= 1) {
+              if (trMono) {
+                int16_t sm = ring16[rIdx];
+                sl = (float)sm;
+                sr = (float)sm;
+              } else {
+                uint32_t packed = ring32[rIdx];
+                sl = (float)(int16_t)(packed & 0xFFFF);
+                sr = (float)(int16_t)(packed >> 16);
+              }
+              if (stp > 0) {
+                uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
+                uint32_t adv = min((uint32_t)avail, ringStep);
+                tail += adv;
+                rIdx += adv;
+                if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
+              }
             }
-            if (stp > 0) {
+          } else if (trLive && stp > 0) {
+            int32_t avail = (int32_t)(head - tail);
+            if (avail >= 1) {
               uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
               uint32_t adv = min((uint32_t)avail, ringStep);
               tail += adv;
@@ -1510,92 +1540,85 @@ void LooperEngine::update() {
               if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
             }
           }
-        } else if (trLive && stp > 0) {
-          int32_t avail = (int32_t)(head - tail);
-          if (avail >= 1) {
-            uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
-            uint32_t adv = min((uint32_t)avail, ringStep);
-            tail += adv;
-            rIdx += adv;
-            if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
-          }
-        }
 
-        if (t == tunerAudioTrk) {
-          int32_t mSum = ((int32_t)sl + (int32_t)sr) >> 1;
-          tunerAudioMono[i] = (int16_t)constrain(mSum, -32768, 32767);
-        }
-        if (t == recTrkNow && recActSeq[i] != 0u) {
-          recTrackBufL[i] = sl;
-          recTrackBufR[i] = sr;
-          if (!overdubNow || autoMuteRec) {
+          if (t == tunerAudioTrk) {
+            int32_t mSum = ((int32_t)sl + (int32_t)sr) >> 1;
+            tunerAudioMono[i] = (int16_t)constrain(mSum, -32768, 32767);
+          }
+          if (t == recTrkNow && recActSeq[i] != 0u) {
+            recTrackBufL[i] = sl;
+            recTrackBufR[i] = sr;
+            if (!overdubNow || autoMuteRec) {
+              // Replace mode or auto-muted source (M01..PST): silence recording track audio from master mix
+              sl = 0.0f;
+              sr = 0.0f;
+            }
+          } else if (t == recTrkNow && autoMuteRec) {
+            // Keep auto-muted track silent while armed/recording
             sl = 0.0f;
             sr = 0.0f;
           }
-        } else if (t == recTrkNow && autoMuteRec) {
-          sl = 0.0f;
-          sr = 0.0f;
+          trL[i] = sl;
+          trR[i] = sr;
         }
-        trL[i] = sl;
-        trR[i] = sr;
-      }
-      tr.tail = tail;
-      ringReadIdx[t] = rIdx;
+        tr.tail = tail;
+        ringReadIdx[t] = rIdx;
 
-      const uint8_t trBit = (uint8_t)(1u << t);
-      if (fxCtx.insertMask & trBit) {
-        processAudioTrackInsertBlock(t, !trMono, trL, trR, AUDIO_BLOCK_SAMPLES);
-      }
-
-      const float m0 = mix[t][0], m1 = mix[t][1], m2 = mix[t][2], m3 = mix[t][3];
-      float c0 = tr.curMix[0], c1 = tr.curMix[1], c2 = tr.curMix[2], c3 = tr.curMix[3];
-      float pkL = peakL[t], pkR = peakR[t];
-      const bool hasTrAux = (fxCtx.auxSendMask & trBit) != 0u;
-      const float cSend = fxCtx.chorSend[t];
-      const float dSend = fxCtx.dlySend[t];
-      const float vSend = fxCtx.verbSend[t];
-      const float dTrim = fxCtx.dryTrim[t];
-      const float normScale = masterGain * (1.0f / 32768.0f);
-
-      for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-        if (stepSeq[i] == 0xFFu) continue;
-        c0 += (m0 - c0) * GLIDE;
-        c1 += (m1 - c1) * GLIDE;
-        c2 += (m2 - c2) * GLIDE;
-        c3 += (m3 - c3) * GLIDE;
-        const float sl = trL[i];
-        const float sr = trR[i];
-        float ol = c0 * sl + c1 * sr;
-        float orr = c2 * sl + c3 * sr;
-        const float aL = fabsf(ol);
-        const float aR = fabsf(orr);
-        if (aL > pkL) pkL = aL;
-        if (aR > pkR) pkR = aR;
-        if (hasTrAux) {
-          const float sL = ol * normScale;
-          const float sR = orr * normScale;
-          auxChorBufL[i] += cSend * sL;
-          auxChorBufR[i] += cSend * sR;
-          auxDlyBufL[i]  += dSend * sL;
-          auxDlyBufR[i]  += dSend * sR;
-          auxVerbBufL[i] += vSend * sL;
-          auxVerbBufR[i] += vSend * sR;
-          ol *= dTrim;
-          orr *= dTrim;
+        const uint8_t trBit = (uint8_t)(1u << t);
+        if (fxCtx.insertMask & trBit) {
+          processAudioTrackInsertBlock(t, !trMono, trL, trR, AUDIO_BLOCK_SAMPLES);
         }
-        if (t == srcAudioTrkBlock) {
-          srcAudioBufL[i] = ol;
-          srcAudioBufR[i] = orr;
+
+        const float m0 = mix[t][0], m1 = mix[t][1], m2 = mix[t][2], m3 = mix[t][3];
+        float c0 = tr.curMix[0], c1 = tr.curMix[1], c2 = tr.curMix[2], c3 = tr.curMix[3];
+        float pkL = peakL[t], pkR = peakR[t];
+        const bool hasTrAux = (fxCtx.auxSendMask & trBit) != 0u;
+        const float cSend = fxCtx.chorSend[t];
+        const float dSend = fxCtx.dlySend[t];
+        const float vSend = fxCtx.verbSend[t];
+        const float dTrim = fxCtx.dryTrim[t];
+        const float normScale = masterGain * (1.0f / 32768.0f);
+
+        for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+          if (stepSeq[i] == 0xFFu) continue;
+          c0 += (m0 - c0) * GLIDE;
+          c1 += (m1 - c1) * GLIDE;
+          c2 += (m2 - c2) * GLIDE;
+          c3 += (m3 - c3) * GLIDE;
+          const float sl = trL[i];
+          const float sr = trR[i];
+          float ol = c0 * sl + c1 * sr;
+          float orr = c2 * sl + c3 * sr;
+          const float aL = fabsf(ol);
+          const float aR = fabsf(orr);
+          if (aL > pkL) pkL = aL;
+          if (aR > pkR) pkR = aR;
+          if (hasTrAux) {
+            const float sL = ol * normScale;
+            const float sR = orr * normScale;
+            auxChorBufL[i] += cSend * sL;
+            auxChorBufR[i] += cSend * sR;
+            auxDlyBufL[i]  += dSend * sL;
+            auxDlyBufR[i]  += dSend * sR;
+            auxVerbBufL[i] += vSend * sL;
+            auxVerbBufR[i] += vSend * sR;
+            ol *= dTrim;
+            orr *= dTrim;
+          }
+          if (t == srcAudioTrkBlock) {
+            srcAudioBufL[i] = ol;
+            srcAudioBufR[i] = orr;
+          }
+          mixBufL[i] += ol * masterGain;
+          mixBufR[i] += orr * masterGain;
         }
-        mixBufL[i] += ol * masterGain;
-        mixBufR[i] += orr * masterGain;
+        tr.curMix[0] = c0;
+        tr.curMix[1] = c1;
+        tr.curMix[2] = c2;
+        tr.curMix[3] = c3;
+        peakL[t] = pkL;
+        peakR[t] = pkR;
       }
-      tr.curMix[0] = c0;
-      tr.curMix[1] = c1;
-      tr.curMix[2] = c2;
-      tr.curMix[3] = c3;
-      peakL[t] = pkL;
-      peakR[t] = pkR;
     }
 
     for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
@@ -1644,10 +1667,19 @@ void LooperEngine::update() {
         postFxLimiter.run(mixL, mixR, postFxL, postFxR);
         limBufL[i] = postFxL;
         limBufR[i] = postFxR;
+
+        if (tMode == TransportMode::WaitThreshold && transport.waitAudioThresh &&
+            (targetSrc == AudioRecSrc::ResamplePre || targetSrc == AudioRecSrc::ResamplePost)) {
+          checkResampleWaitThresholdSample(targetSrc, recTrackIsMono, recMonoIn,
+                                           preFxL, preFxR, postFxL, postFxR,
+                                           spb, tMode, tickInBeat_, nextTickAt_);
+        }
       }
 
+      // Capture per-track selected audio recording source (or Sampler audio-in) into inputRing
       const bool recActiveHere = (recActSeq[i] != 0u);
-      if (!smpRec && targetSrc == AudioRecSrc::Off && !(recActiveHere && overdubNow)) {
+      const bool overdubHere = recActiveHere && overdubNow;
+      if (!smpRec && targetSrc == AudioRecSrc::Off && !overdubHere) {
         inputRing[at % INPUT_FRAMES] = 0u;
       } else {
         inputRing[at % INPUT_FRAMES] = packRecordingInputSample(
@@ -1658,334 +1690,11 @@ void LooperEngine::update() {
             (capMidiTrk >= 0) ? midiCapL[i] : 0, (capMidiTrk >= 0) ? midiCapR[i] : 0,
             srcAudioL, srcAudioR, preFxL, preFxR, postFxL, postFxR,
             recTrackIsMono, recMonoIn,
-            recActiveHere && overdubNow,
+            overdubHere,
             recActiveHere ? recTrackBufL[i] : 0.0f,
             recActiveHere ? recTrackBufR[i] : 0.0f);
       }
     }
-    };
-    runBatchedTrackInserts();
-  } else for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-    int32_t lineL = lineBufL[i];
-    int32_t lineR = lineBufR[i];
-    int32_t uL = usbEffective ? (int16_t)(usbFrames[i] & 0xFFFF) : 0;
-    int32_t uR = usbEffective ? (int16_t)(usbFrames[i] >> 16) : 0;
-    int32_t synL = hasFm ? fmL[i] : 0;
-    int32_t synR = hasFm ? fmR[i] : 0;
-
-    const uint32_t at = transport.now;
-    const bool autoMuteRec = recording.autoMute;
-    const bool expOut = masterExportActive;
-    bool recActiveHere = false;
-    float recTrackSl = 0.0f, recTrackSr = 0.0f;
-    float srcAudioL = 0.0f, srcAudioR = 0.0f;
-    float srcLineAuxL = 0.0f, srcLineAuxR = 0.0f;
-    int16_t tunerSampleMono = 0;
-
-    // Monitor bus for Master Out in floating-point with -3.0 dB mix-bus headroom matching Audio Tracks 1..8
-    // (no pre-FX int16 hard clamp; excludes USB In to prevent DAW feedback)
-    float auxChorL = 0.0f, auxChorR = 0.0f;
-    float auxDlyL = 0.0f, auxDlyR = 0.0f;
-    float auxVerbL = 0.0f, auxVerbR = 0.0f;
-    float lineMonL = (monLine && !expOut) ? (float)lineL : 0.0f;
-    float lineMonR = (monLine && !expOut) ? (float)lineR : 0.0f;
-    if (inFxCtx.hasAuxSend && monLine && !expOut) {
-      const float inNorm = masterGain * (1.0f / 32768.0f);
-      const float sL = lineMonL * inNorm;
-      const float sR = lineMonR * inNorm;
-      auxChorL += inFxCtx.chorSend * sL;
-      auxChorR += inFxCtx.chorSend * sR;
-      auxDlyL  += inFxCtx.dlySend  * sL;
-      auxDlyR  += inFxCtx.dlySend  * sR;
-      auxVerbL += inFxCtx.verbSend * sL;
-      auxVerbR += inFxCtx.verbSend * sR;
-      lineMonL *= inFxCtx.dryTrim;
-      lineMonR *= inFxCtx.dryTrim;
-    }
-    const float monL = (lineMonL + (float)synL) * masterGain;
-    const float monR = (lineMonR + (float)synR) * masterGain;
-    float mixL = 0.0f, mixR = 0.0f;
-
-    // Handle Count-In mode: click metronome for countInRemainingBeats before starting tape
-    if (tMode == TransportMode::CountIn) {
-      stepCountInSample(spb, tMode, tickInBeat_, nextTickAt_);
-    }
-
-    uint32_t runningTf = 0;
-    uint32_t runningStepFrames = 0;
-    bool runningStep = false;
-    bool runningLoopOn = false;
-    bool runningRev = false;
-
-    if (tMode == TransportMode::Running) {
-      const int8_t sq = transport.speedQuarter;
-      const bool rev = (sq < 0);
-      const uint32_t absQ = (uint32_t)(rev ? -sq : sq);
-      uint32_t tf = transport.tapeFrame;
-      const bool loopOn = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
-      if (loopOn) {
-        if (!rev && tf >= transport.punchOutFrame) {
-          tf = transport.punchInFrame;
-          transport.tapeFrame = tf;
-        } else if (rev && (tf < transport.punchInFrame || tf >= transport.punchOutFrame)) {
-          tf = (transport.punchOutFrame > 0) ? (transport.punchOutFrame - 1u) : 0u;
-          transport.tapeFrame = tf;
-        }
-      }
-      if (__builtin_expect(!rev && tf >= MAX_REC_FRAMES, 0)) {
-        // End of 666-second tape reached
-        handleForwardTapeLimitStopSlow(at, tMode);
-      } else {
-        runningTf = tf;
-        runningStep = (absQ > 0);
-        runningLoopOn = loopOn;
-        runningRev = rev;
-
-        uint32_t stepFrames = 0;
-        if (absQ > 0) {
-          uint32_t sub = (uint32_t)transport.subFrame + absQ;
-          stepFrames = sub >> 2;
-          transport.subFrame = (uint8_t)(sub & 3u);
-          if (!rev) {
-            uint32_t maxStep = (loopOn && tf < transport.punchOutFrame)
-                                   ? (transport.punchOutFrame - tf)
-                                   : (MAX_REC_FRAMES - tf);
-            if (stepFrames > maxStep) stepFrames = maxStep;
-          } else {
-            uint32_t maxStep = (loopOn && tf >= transport.punchInFrame)
-                                   ? ((tf - transport.punchInFrame) + 1u)
-                                   : (tf + 1u);
-            if (stepFrames > maxStep) stepFrames = maxStep;
-          }
-        } else {
-          transport.subFrame = 0;
-        }
-        runningStepFrames = stepFrames;
-
-        if (stepFrames > 0) {
-          if (transport.sampleInBeat == 0) {
-            onBeat();
-          }
-          while (tickInBeat_ < 24 && transport.sampleInBeat >= nextTickAt_) {
-            queueTick(blockMicros + (uint32_t)((i + AUDIO_BLOCK_SAMPLES) * usPerSample));
-            tickInBeat_++;
-            nextTickAt_ = (uint32_t)tickInBeat_ * spb / 24u;
-          }
-        }
-
-        // Determine whether audio recording is active at this exact tapeFrame (allowed at +1.00x or -1.00x)
-        int recTrk = recording.track;
-        recActiveHere = evaluateRecordingWindowSample(recTrk, sq, rev, loopOn, tf, at);
-
-        // Process active audio tracks (0..3 Stereo, 4..7 Mono)
-        for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
-          const int t = activeTracks[aIdx];
-          Track &tr = tracks[t];
-          bool isRecTrackHere = (t == recTrk && recording.activeInWindow);
-          float sl = 0.0f, sr = 0.0f;
-
-          if (tr.live && absQ > 0 && tf < tr.recordedFrames) {
-            uint32_t tail = tr.tail;
-            int32_t avail = (int32_t)(tr.head - tail);
-            if (avail >= 1) {
-              uint32_t rIdx = ringReadIdx[t];
-              if (isAudioTrackMono(t)) {
-                int16_t sm = reinterpret_cast<const int16_t *>(tr.ring)[rIdx];
-                sl = (float)sm;
-                sr = (float)sm;
-              } else {
-                uint32_t packed = tr.ring[rIdx];
-                sl = (int16_t)(packed & 0xFFFF);
-                sr = (int16_t)(packed >> 16);
-              }
-              if (stepFrames > 0) {
-                uint32_t ringStep = (absQ > 8u) ? min(stepFrames, 2u) : stepFrames;
-                uint32_t adv = min((uint32_t)avail, ringStep);
-                tr.tail = tail + adv;
-                rIdx += adv;
-                if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
-                ringReadIdx[t] = rIdx;
-              }
-            }
-          } else if (tr.live && stepFrames > 0) {
-            // Keep ring tail advancing if pre-filled with silence
-            uint32_t tail = tr.tail;
-            int32_t avail = (int32_t)(tr.head - tail);
-            if (avail >= 1) {
-              uint32_t ringStep = (absQ > 8u) ? min(stepFrames, 2u) : stepFrames;
-              uint32_t adv = min((uint32_t)avail, ringStep);
-              tr.tail = tail + adv;
-              uint32_t rIdx = ringReadIdx[t] + adv;
-              if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
-              ringReadIdx[t] = rIdx;
-            }
-          }
-
-          if (t == tunerAudioTrk) {
-            int32_t mSum = ((int32_t)sl + (int32_t)sr) >> 1;
-            tunerSampleMono = (int16_t)constrain(mSum, -32768, 32767);
-          }
-
-          if (isRecTrackHere) {
-            recTrackSl = sl;
-            recTrackSr = sr;
-            if (!recording.overdub || autoMuteRec) {
-              // Replace mode or auto-muted source (M01..PST): silence recording track audio from master mix
-              sl = 0.0f;
-              sr = 0.0f;
-            }
-          } else if (t == recTrk && autoMuteRec) {
-            // Keep auto-muted track silent while armed/recording
-            sl = 0.0f;
-            sr = 0.0f;
-          }
-
-          const uint8_t trBit = (uint8_t)(1u << t);
-          if (fxCtx.insertMask & trBit) {
-            processAudioTrackInsertSample(t, !isAudioTrackMono(t), sl, sr);
-          }
-
-          const float *m = mix[t];
-          float *c = tr.curMix;
-          for (int k = 0; k < 4; k++) c[k] += (m[k] - c[k]) * GLIDE;
-          float ol = c[0] * sl + c[1] * sr;
-          float orr = c[2] * sl + c[3] * sr;
-          peakL[t] = max(peakL[t], fabsf(ol));
-          peakR[t] = max(peakR[t], fabsf(orr));
-          if (fxCtx.auxSendMask & trBit) {
-            const float normScale = masterGain * (1.0f / 32768.0f);
-            const float sL = ol * normScale;
-            const float sR = orr * normScale;
-            auxChorL += fxCtx.chorSend[t] * sL;
-            auxChorR += fxCtx.chorSend[t] * sR;
-            auxDlyL  += fxCtx.dlySend[t]  * sL;
-            auxDlyR  += fxCtx.dlySend[t]  * sR;
-            auxVerbL += fxCtx.verbSend[t] * sL;
-            auxVerbR += fxCtx.verbSend[t] * sR;
-            const float dTrim = fxCtx.dryTrim[t];
-            ol *= dTrim;
-            orr *= dTrim;
-          }
-          if (t == srcAudioTrkBlock) {
-            srcAudioL = ol;
-            srcAudioR = orr;
-          }
-          ol *= masterGain;
-          orr *= masterGain;
-          mixL += ol;
-          mixR += orr;
-        }
-      }
-    }
-
-    mixL += monL;
-    mixR += monR;
-    if (runAnyTrackAux) {
-      float auxWetL = 0.0f, auxWetR = 0.0f;
-      processAudioTrackAuxSample(fxCtx, fxCtx.hasInstAux ? instAuxPacked[i] : 0u,
-                                 auxChorL, auxChorR,
-                                 auxDlyL, auxDlyR,
-                                 auxVerbL, auxVerbR,
-                                 auxWetL, auxWetR);
-      mixL += auxWetL;
-      mixR += auxWetR;
-      if (srcAudioGetsAuxWet) {
-        const float invMg = 1.0f / masterGain;
-        srcAudioL += auxWetL * invMg;
-        srcAudioR += auxWetR * invMg;
-      }
-      if (srcLineGetsAuxWet) {
-        const float invMg = 1.0f / masterGain;
-        srcLineAuxL = (float)lineL * inFxCtx.dryTrim + auxWetL * invMg;
-        srcLineAuxR = (float)lineR * inFxCtx.dryTrim + auxWetR * invMg;
-      }
-    }
-    const float preFxL = mixL;
-    const float preFxR = mixR;
-    float postFxL = 0.0f, postFxR = 0.0f;
-    if (batchMasterFx) {
-      mixBufL[i] = mixL;
-      mixBufR[i] = mixR;
-    } else {
-      processMasterFx(mixL, mixR);
-      mixBufL[i] = mixL;
-      mixBufR[i] = mixR;
-      postFxLimiter.run(mixL, mixR, postFxL, postFxR);
-      limBufL[i] = postFxL;
-      limBufR[i] = postFxR;
-
-      if (tMode == TransportMode::WaitThreshold && transport.waitAudioThresh &&
-          (targetSrc == AudioRecSrc::ResamplePre || targetSrc == AudioRecSrc::ResamplePost)) {
-        checkResampleWaitThresholdSample(targetSrc, recTrackIsMono, recMonoIn,
-                                         preFxL, preFxR, postFxL, postFxR,
-                                         spb, tMode, tickInBeat_, nextTickAt_);
-      }
-    }
-
-    // Capture per-track selected audio recording source (or Sampler audio-in) into inputRing
-    const bool overdubHere = recActiveHere && recording.overdub;
-    if (!smpRec && targetSrc == AudioRecSrc::Off && !overdubHere) {
-      inputRing[at % INPUT_FRAMES] = 0u;
-    } else {
-      inputRing[at % INPUT_FRAMES] = packRecordingInputSample(
-          smpRec, recSampleL[i], recSampleR[i],
-          targetSrc, allowRecLine, allowRecUsb,
-          srcLineGetsAuxWet, srcLineAuxL, srcLineAuxR,
-          lineL, lineR, uL, uR,
-          (capMidiTrk >= 0) ? midiCapL[i] : 0, (capMidiTrk >= 0) ? midiCapR[i] : 0,
-          srcAudioL, srcAudioR, preFxL, preFxR, postFxL, postFxR,
-          recTrackIsMono, recMonoIn,
-          overdubHere, recTrackSl, recTrackSr);
-    }
-
-    if (runningStep && runningStepFrames > 0) {
-      if (!runningRev) {
-        uint32_t nextTf = runningTf + runningStepFrames;
-        if (__builtin_expect(runningLoopOn && nextTf >= transport.punchOutFrame, 0)) {
-          handleForwardLoopWrapSlow(at, spb, tickInBeat_, nextTickAt_);
-        } else {
-          transport.tapeFrame = nextTf;
-          uint32_t nextSib = transport.sampleInBeat + runningStepFrames;
-          if (nextSib >= spb) {
-            uint32_t safeSpb = max(1u, spb);
-            transport.beat = transport.beat + (int32_t)(nextSib / safeSpb);
-            transport.sampleInBeat = nextSib % safeSpb;
-            if (transport.sampleInBeat > 0) {
-              onBeat();
-            }
-          } else {
-            transport.sampleInBeat = nextSib;
-          }
-        }
-      } else {
-        bool wrapLoop = runningLoopOn && (runningTf >= transport.punchInFrame) &&
-                        (runningTf - transport.punchInFrame < runningStepFrames);
-        bool hitZero = !runningLoopOn && (runningTf < runningStepFrames);
-        if (__builtin_expect(wrapLoop || hitZero, 0)) {
-          handleReverseWrapOrStopSlow(wrapLoop, at, spb, tMode, tickInBeat_, nextTickAt_);
-        } else {
-          uint32_t nextTf = runningTf - runningStepFrames;
-          transport.tapeFrame = nextTf;
-          uint32_t nextSib = transport.sampleInBeat + runningStepFrames;
-          if (nextSib >= spb) {
-            uint32_t safeSpb = max(1u, spb);
-            transport.beat = max((int32_t)0, transport.beat - (int32_t)(nextSib / safeSpb));
-            transport.sampleInBeat = nextSib % safeSpb;
-            if (transport.sampleInBeat > 0) {
-              onBeat();
-            }
-          } else {
-            transport.sampleInBeat = nextSib;
-          }
-        }
-      }
-    }
-
-    if (tunerAudioTrk >= 0) {
-      tunerAudioMono[i] = tunerSampleMono;
-    }
-    clickBuf[i] = clickSample();
-    transport.now = at + 1;
   }
 
   if (batchMasterFx) {

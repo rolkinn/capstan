@@ -966,7 +966,7 @@ FLASHMEM static void executeTargetAction(int targetId, uint8_t val) {
   }
 }
 
-FLASHMEM static bool instMidiMapHandleExternalCc(uint8_t inCh1To16, uint8_t cc, uint8_t val);
+static bool instMidiMapHandleExternalCc(uint8_t inCh1To16, uint8_t cc, uint8_t val);
 
 FLASHMEM bool midiMapHandleCc(uint8_t inCh1To16, uint8_t cc, uint8_t val) {
   cc &= 0x7F;

@@ -6,6 +6,11 @@
 #if defined(__GNUC__) && !defined(__clang__) && defined(ARDUINO)
 #undef snprintf
 #define snprintf sniprintf
+#include <avr/pgmspace.h>
+#define CAPSTAN_STR_INNER_(x) #x
+#define CAPSTAN_STR_(x) CAPSTAN_STR_INNER_(x)
+#undef FLASHMEM
+#define FLASHMEM __attribute__((section(".flashmem.fn." CAPSTAN_STR_(__COUNTER__))))
 #endif
 
 #ifndef FLASHMEM

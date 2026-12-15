@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <SD.h>
 #include "config.h"
+#include "sin_lut.h"
 
 namespace looper {
 
@@ -134,9 +135,7 @@ struct FmVoice {
 };
 
 // Shared DSP utilities available to all modular instrument engines
-constexpr uint32_t INST_LUT_BITS = 10;
-constexpr uint32_t INST_LUT_SIZE = 1u << INST_LUT_BITS;
-constexpr uint32_t INST_LUT_MASK = INST_LUT_SIZE - 1;
+// (INST_LUT_BITS / INST_LUT_SIZE / INST_LUT_MASK are defined in sin_lut.h)
 
 struct FmInstEnvRates {
   InstEnvParams lastAmp;
@@ -153,7 +152,7 @@ struct FmInstEnvRates {
   float fltRelMul;
 };
 
-extern float sinLut[INST_LUT_SIZE];
+extern const SinLutTable sinLut;
 extern uint32_t instNoiseRng;
 extern FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
 
@@ -163,7 +162,7 @@ static inline const FmInstEnvRates &instCachedEnvRates(int instIdx) {
 }
 
 static inline float instSinLutAt(uint32_t idx) {
-  return sinLut[idx & INST_LUT_MASK];
+  return sinLut.v[idx & INST_LUT_MASK];
 }
 
 static inline float instNextWhiteNoise() {
