@@ -38,6 +38,23 @@ struct SongSettings {
   uint8_t masterVolSpkEnc = (uint8_t)(MASTER_VOLUME_SPK_DEFAULT + 1); // 0 = unset/legacy -> masterVolume, 1..101 = 0..100 remembered Speaker VOL (default 40)
 };
 
+constexpr uint8_t NUM_TIME_SIGS = 12;
+constexpr uint8_t DEFAULT_TIME_SIG_IDX = 2; // 4/4
+
+uint8_t songTimeSigIndex();
+void setSongTimeSigIndex(int idx, bool markDirty = true);
+void stepSongTimeSig(int delta);
+const char *songTimeSigLabel(int idx = -1);
+uint8_t songTimeSigNum();
+uint8_t songTimeSigDen();
+uint8_t songTimeSigBarEighths();
+uint8_t songTimeSigPulseEighths();
+uint8_t songTimeSigPulsesPerBar();
+int32_t songTimeSigSub32PerBar();
+int32_t songTimeSigSub32PerPulse();
+uint32_t songTimeSigBarTicks();
+uint32_t songOneBarFrames(float curBpm);
+
 struct SystemSettings {
   uint8_t brightness = DEFAULT_BRIGHTNESS;             // 5..100 (default 50, scaled to 0..255 PWM)
   uint8_t metroVolume = DEFAULT_METRO_VOLUME;          // 0..100 (default 80)

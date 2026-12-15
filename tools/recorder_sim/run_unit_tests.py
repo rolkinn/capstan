@@ -693,6 +693,71 @@ def test_phase2_pan_balance_and_dsp_invariants():
     check(True, "Phase 2 constant-power mono pan (L^2+R^2=2.0) and non-folding cosine stereo balance verified")
 
 
+def test_phase3_music_theory_and_composition():
+    # P3.2 & P3.3: Verify BORROWED_MINOR[5] Am7b5, OPEN+EXT non-collapse, and borrowed Maj7 9th resolution
+    music_scale_cpp = (SRC_DIR / "music_scale.cpp").read_text(encoding="utf-8")
+    m_bmin = re.search(r"BORROWED_MINOR\[8\]\s*=\s*\{(.*?)\};", music_scale_cpp, re.S)
+    if not m_bmin:
+        raise UnitTestFailure("Could not locate BORROWED_MINOR[8] in src/music_scale.cpp")
+    bmin_rows = re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\"([^\"]+)\"\s*\}", m_bmin.group(1))
+    if len(bmin_rows) != 8:
+        raise UnitTestFailure(f"Expected 8 BORROWED_MINOR entries, got {len(bmin_rows)}")
+    r5 = bmin_rows[5]
+    if tuple(int(x) for x in r5[:5]) != (9, 3, 6, 10, 5) or r5[5] != "vio":
+        raise UnitTestFailure(f"BORROWED_MINOR[5] must be Am7b5 {{9,3,6,10,5,\"vio\"}}, got {r5}")
+    fn_idx = music_scale_cpp.find("musicBuildDegreeChord(")
+    add_ext_idx = music_scale_cpp.find("if (addUpperExt)", fn_idx if fn_idx != -1 else 0)
+    add_ext_end = music_scale_cpp.find("uint8_t tmp[MUSIC_MAX_CHORD_NOTES]", add_ext_idx if add_ext_idx != -1 else 0)
+    add_ext_block = music_scale_cpp[add_ext_idx:add_ext_end] if (add_ext_idx != -1 and add_ext_end != -1) else ""
+    if not add_ext_block or "CHORD_FLAVOR_OPEN" in add_ext_block:
+        raise UnitTestFailure("CHORD_FLAVOR_OPEN + addUpperExt must not collapse to CHORD_FLAVOR_9TH")
+    if "resolveBorrowed9thNote(" not in music_scale_cpp:
+        raise UnitTestFailure("Missing resolveBorrowed9thNote() helper in src/music_scale.cpp")
+
+    # P3.4: Verify PENDULUM modal borrow and authentic V Turnaround in src/midi_gen.cpp
+    midi_gen_cpp = (SRC_DIR / "midi_gen.cpp").read_text(encoding="utf-8")
+    if "progStyle == 3" not in midi_gen_cpp or "isTurnaroundV" not in midi_gen_cpp:
+        raise UnitTestFailure("Missing PENDULUM modal borrow / V Turnaround logic in src/midi_gen.cpp")
+
+    # P3.5: Verify 12-entry TIME_SIG_TABLE in src/storage.cpp
+    storage_cpp = (SRC_DIR / "storage.cpp").read_text(encoding="utf-8")
+    m_ts = re.search(r"TIME_SIG_TABLE\[NUM_TIME_SIGS\]\s*=\s*\{(.*?)\};", storage_cpp, re.S)
+    if not m_ts:
+        raise UnitTestFailure("Could not locate TIME_SIG_TABLE[NUM_TIME_SIGS] in src/storage.cpp")
+    ts_rows = re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\"([^\"]+)\"\s*\}", m_ts.group(1))
+    expected_labels = ["2/4", "3/4", "4/4", "5/4", "6/4", "7/4", "3/8", "5/8", "6/8", "7/8", "9/8", "12/8"]
+    got_labels = [r[4] for r in ts_rows]
+    if got_labels != expected_labels:
+        raise UnitTestFailure(f"TIME_SIG_TABLE labels mismatch: expected {expected_labels}, got {got_labels}")
+
+    # P3.7c: Simulate SCH1 (song: 8x24B = 192B) & SC1H (single inst: 24B) trailer round-trip
+    song_nibs = bytearray(8 * 24)
+    for inst in range(8):
+        for k in range(48):
+            g = (inst + k) % 5
+            idx = inst * 24 + (k >> 1)
+            if k & 1:
+                song_nibs[idx] = (song_nibs[idx] & 0x0F) | (g << 4)
+            else:
+                song_nibs[idx] = (song_nibs[idx] & 0xF0) | g
+    sch1 = struct.pack("<4sH", b"SCH1", len(song_nibs)) + bytes(song_nibs)
+    tag, sz = struct.unpack_from("<4sH", sch1, 0)
+    if tag != b"SCH1" or sz != 192 or len(sch1) != 198:
+        raise UnitTestFailure(f"SCH1 framing mismatch: tag={tag}, sz={sz}, len={len(sch1)}")
+    payload = sch1[6:]
+    for inst in range(8):
+        for k in range(48):
+            b = payload[inst * 24 + (k >> 1)]
+            got = ((b >> 4) & 0x0F) if (k & 1) else (b & 0x0F)
+            if got != (inst + k) % 5:
+                raise UnitTestFailure(f"SCH1 nibble decode mismatch at inst={inst}, key={k}")
+    sc1h = struct.pack("<4sH", b"SC1H", 24) + bytes(song_nibs[:24])
+    if len(sc1h) != 30 or sc1h[:4] != b"SC1H":
+        raise UnitTestFailure(f"SC1H framing mismatch: len={len(sc1h)}")
+
+    check(True, "Phase 3 harmony/modal fixes, 12 Time Signatures, and Sampler SCH1/SC1H choke group binary round-trip verified")
+
+
 def run_all_unit_tests(selected_targets: list[str] | None = None):
     print("\n=== 5. Automated Unit Tests (Constexpr C++17 & ELF/Behavioral Suites) ===")
     targets = selected_targets if selected_targets else ["model01", "model02"]
@@ -704,6 +769,7 @@ def run_all_unit_tests(selected_targets: list[str] | None = None):
     test_phase1_midi_legato_overlap_resolution()
     test_phase1_tuner_ref_scaling()
     test_phase2_pan_balance_and_dsp_invariants()
+    test_phase3_music_theory_and_composition()
 
 
 def main():

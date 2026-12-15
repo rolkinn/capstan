@@ -113,7 +113,8 @@ bool midiSeqDeleteRegion(int track, uint32_t startFrame, uint32_t endFrame, floa
                          MidiClearMode mode = MidiClearMode::All);
 bool midiSeqCropRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
 bool midiSeqTrimRegion(int track, uint32_t startFrame, uint32_t endFrame, float bpm);
-bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm);
+bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm,
+                           uint8_t strengthPct = 100, uint8_t swingPct = 50);
 
 // Note-level sequence editing (Piano Roll MIDI Note Editor & Batch Generators)
 bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,

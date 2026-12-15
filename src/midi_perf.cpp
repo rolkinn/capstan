@@ -78,7 +78,8 @@ static bool perfOpen       = false;
 static bool perfSetupMode  = false;
 static uint8_t perfMode    = PERF_MODE_COMPASS;
 static uint8_t perfTarget  = 0;   // 0..7 = M01..M08, 8..15 = I01..I08
-static int8_t  perfOctave  = 4;   // 1..6 (MIDI C4 = 48 / C5 = 60)
+static constexpr int8_t PERF_DEFAULT_OCTAVE = 3; // Scientific Pitch: OCT 3 -> MIDI C3 = 48
+static int8_t  perfOctave  = PERF_DEFAULT_OCTAVE; // 1..6 (Scientific Pitch: OCT 3 -> MIDI C3 = 48)
 static uint8_t perfVel     = 100; // 10..127
 static uint8_t perfFlavor  = CHORD_FLAVOR_TRIAD;
 static uint8_t perfInvMode = PERF_INV_ROOT;
@@ -668,7 +669,7 @@ FLASHMEM static int resolveSamplerPadNote(int padIdx0To10, char *outLbl, size_t 
       if (outLbl && lblSz > 0) outLbl[0] = '\0';
       return -1;
     }
-    int octShift = ((int)perfOctave - 4) * 12;
+    int octShift = ((int)perfOctave - (int)PERF_DEFAULT_OCTAVE) * 12;
     int kIdx = constrain(assignedKey + octShift, 0, SAMPLER_NUM_KEYS - 1);
     if (outLbl && lblSz > 0) {
       if (samplerHasSample(smpInst, kIdx)) {
@@ -690,7 +691,7 @@ FLASHMEM static int resolveSamplerPadNote(int padIdx0To10, char *outLbl, size_t 
     if (outLbl && lblSz > 0) outLbl[0] = '\0';
     return -1;
   }
-  uint8_t note = (uint8_t)constrain((int)perfOctave * 12 + padIdx0To10, 0, 127);
+  uint8_t note = (uint8_t)constrain(((int)perfOctave + 1) * 12 + padIdx0To10, 0, 127);
   if (outLbl && lblSz > 0) {
     musicFormatNoteOctave(note, musicRoot(), musicScale(), outLbl, lblSz);
   }
@@ -1594,7 +1595,7 @@ FLASHMEM void midiPerfSetupReset() {
       perfTarget = defaultPerfTargetForPage(currentPage());
     } else if (setupCol == 2) {
       int8_t prevOct = perfOctave;
-      perfOctave = 4;
+      perfOctave = PERF_DEFAULT_OCTAVE;
       musicResetVoiceLead(perfVLeadState);
       if (perfOctave != prevOct) {
         shiftActiveNoteOrSmpOctave((int)perfOctave - (int)prevOct);
@@ -2094,8 +2095,44 @@ FLASHMEM void drawMidiPerfOverlay(bool full) {
 
   // Bands 4 & 5: 3-Octave Live Mini-Keyboard Visualizer (21 white keys = 36 semitones)
   {
-    const int startOct = constrain((int)perfOctave - 1, 1, 5);
-    const int baseMidi = startOct * 12; // 36 semitones: baseMidi .. baseMidi + 35
+    int centerOct = (int)perfOctave;
+    if (perfMode == PERF_MODE_6PAD_SMP) {
+      int smpInst = resolvedSamplerInstForTarget(perfTarget);
+      if (smpInst >= 0) {
+        int minK = SAMPLER_NUM_KEYS, maxK = -1;
+        int octShift = ((int)perfOctave - (int)PERF_DEFAULT_OCTAVE) * 12;
+        for (int b = 0; b < SAMPLER_NUM_6PAD_BTNS; b++) {
+          int ak = samplerGet6PadKey(smpInst, b);
+          if (ak >= 0 && ak < SAMPLER_NUM_KEYS) {
+            int sk = constrain(ak + octShift, 0, SAMPLER_NUM_KEYS - 1);
+            if (sk < minK) minK = sk;
+            if (sk > maxK) maxK = sk;
+          }
+        }
+        if (maxK >= minK) {
+          int midMidi = (int)SAMPLER_BASE_NOTE + (minK + maxK) / 2;
+          centerOct = (midMidi / 12) - 1;
+        }
+      }
+    }
+    int startOct = constrain(centerOct - 1, 0, 5);
+    int baseMidi = (startOct + 1) * 12; // 36 semitones: [centerOct-1 .. centerOct+1]
+    // If actively sounding notes spill outside [baseMidi, baseMidi + 35] (e.g. high roots/inversions),
+    // shift by 12-semitone octaves so active notes stay centered and visible.
+    if ((soundingMask[0] | soundingMask[1] | soundingMask[2] | soundingMask[3]) != 0) {
+      int minSnd = 128, maxSnd = -1;
+      for (int n = 0; n < 128; n++) {
+        if (soundingMask[n >> 5] & (1u << (n & 31))) {
+          if (n < minSnd) minSnd = n;
+          if (n > maxSnd) maxSnd = n;
+        }
+      }
+      if (maxSnd >= minSnd && (minSnd < baseMidi || maxSnd > baseMidi + 35)) {
+        int sndCenterOct = (((minSnd + maxSnd) / 2) / 12) - 1;
+        startOct = constrain(sndCenterOct - 1, 0, 5);
+        baseMidi = (startOct + 1) * 12;
+      }
+    }
     const uint8_t root = musicRoot();
     const uint8_t scl  = musicScale();
 

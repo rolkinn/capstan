@@ -1284,9 +1284,19 @@ FLASHMEM void applySongSettings() {
 FLASHMEM bool setTempo(float b) {
   b = roundf(constrain(b, MIN_BPM, MAX_BPM) * 10.0f) / 10.0f;
   if (b == bpm && songCfg.bpm == b) return false;
+  const float prevBpm = bpm;
   bpm = b;
   songCfg.bpm = b;
   transport.pendingSpb = spbForBpm(b);
+  if (isPunchBarBeatMode()) {
+    uint32_t inTicks = framesToMidiTicks(songCfg.punchInFrame, prevBpm);
+    uint32_t outTicks = max(inTicks + 1u, framesToMidiTicks(songCfg.punchOutFrame, prevBpm));
+    songCfg.punchInFrame = min(midiTicksToFrames(inTicks, bpm), (uint32_t)MAX_REC_FRAMES - 1u);
+    songCfg.punchOutFrame = constrain(max(songCfg.punchInFrame + 1u, midiTicksToFrames(outTicks, bpm)),
+                                      1u, (uint32_t)MAX_REC_FRAMES);
+    storageSyncLoopState();
+  }
+  syncDelayTempoBpm(bpm);
   midiSeqRebuildAllOverviews(bpm, songMaxFrames());
   markSongDirty();
   return true;
@@ -1297,6 +1307,7 @@ FLASHMEM void followTempo(uint32_t spb, float shownBpm) {
   if (spb != transport.spb) {
     transport.pendingSpb = spb;
   }
+  syncDelayTempoBpm(shownBpm);
 }
 
 FLASHMEM bool anyAudioTrackArmed() {
@@ -1850,14 +1861,16 @@ FLASHMEM void appStepTapeBar32nd(int dir, int64_t fromFrame) {
 
 FLASHMEM void appStepTapeBeat(int dir, uint32_t fromFrame) {
   if (dir == 0) return;
+  const int64_t pulse32 = max((int64_t)1, (int64_t)songTimeSigSub32PerPulse());
   double totalBeats = framesToBeats(fromFrame, bpm);
-  int64_t curBeat = max((int64_t)0, (int64_t)(totalBeats + 1e-6));
-  uint32_t gridFrame = frameForBar32nd(curBeat * 8, bpm);
+  int64_t cur32 = max((int64_t)0, (int64_t)(totalBeats * 8.0 + 1e-6));
+  int64_t curPulse = cur32 / pulse32;
+  uint32_t gridFrame = frameForBar32nd(curPulse * pulse32, bpm);
   bool onGrid = (fromFrame <= gridFrame + 1);
 
-  int64_t nextBeat = (dir > 0) ? (curBeat + 1)
-                               : (onGrid ? max((int64_t)0, curBeat - 1) : curBeat);
-  storageSeekTape(frameForBar32nd(nextBeat * 8, bpm));
+  int64_t nextPulse = (dir > 0) ? (curPulse + 1)
+                                : (onGrid ? max((int64_t)0, curPulse - 1) : curPulse);
+  storageSeekTape(frameForBar32nd(nextPulse * pulse32, bpm));
 }
 
 FLASHMEM void appStepTapeBy32nds(int32_t delta32nds) {
@@ -1871,6 +1884,10 @@ FLASHMEM void appStepTapeBy32nds(int32_t delta32nds) {
 
 FLASHMEM void appSeekTapeTo32nd(int64_t idx32) {
   storageSeekTape(frameForBar32nd(max((int64_t)0, idx32), bpm));
+}
+
+FLASHMEM void appSeekTapeToMidiTick(uint32_t tick) {
+  storageSeekTape(min((uint32_t)MAX_REC_FRAMES, midiTicksToFrames(tick, bpm)));
 }
 
 FLASHMEM uint32_t frameForBar32ndIndex(int64_t idx32) {

@@ -262,8 +262,12 @@ FLASHMEM void handleHeaderCellOptAdjust(int cell, int dx, int dy) {
   } else {
     int step = (dx != 0) ? dx : dy;
     if (step != 0) {
-      PROGMEM static const int32_t SUB32_MULT[5] = {32, 8, 4, 2, 1}; // Bar, Beat, 8th, 16th, 32nd
-      appStepTapeBy32nds((int32_t)step * SUB32_MULT[c - HDR_CELL_BAR]);
+      const int32_t sub32Mult[5] = {
+        songTimeSigSub32PerBar(),
+        songTimeSigSub32PerPulse(),
+        4, 2, 1
+      }; // Bar, Beat(Pulse), 8th, 16th, 32nd
+      appStepTapeBy32nds((int32_t)step * sub32Mult[c - HDR_CELL_BAR]);
     }
   }
   trackEditOnPlayheadAdjusted();
@@ -326,11 +330,13 @@ FLASHMEM void handleHeaderCellReset(int cell) {
   } else {
     double totalBeats = framesToBeats(transport.tapeFrame, bpm);
     int64_t curIdx32 = max((int64_t)0, (int64_t)(totalBeats * 8.0 + 1e-6));
+    const int64_t sub32Bar = max((int64_t)1, (int64_t)songTimeSigSub32PerBar());
+    const int64_t sub32Pulse = max((int64_t)1, (int64_t)songTimeSigSub32PerPulse());
     int64_t nextIdx32 = 0;
     switch (c) {
       case HDR_CELL_BAR:  nextIdx32 = 0; break;
-      case HDR_CELL_BEAT: nextIdx32 = (curIdx32 / 32) * 32; break;
-      case HDR_CELL_8TH:  nextIdx32 = (curIdx32 / 8) * 8; break;
+      case HDR_CELL_BEAT: nextIdx32 = (curIdx32 / sub32Bar) * sub32Bar; break;
+      case HDR_CELL_8TH:  nextIdx32 = (curIdx32 / sub32Pulse) * sub32Pulse; break;
       case HDR_CELL_16TH: nextIdx32 = (curIdx32 / 4) * 4; break;
       case HDR_CELL_32ND: nextIdx32 = (curIdx32 / 2) * 2; break;
     }
@@ -346,9 +352,9 @@ FLASHMEM void applyPunchInWithAutoOut(SongSettings &ps, uint32_t nextInFrame, bo
   if (ps.punchOutFrame <= ps.punchInFrame) {
     if (barBeatMode) {
       int64_t inIdx32 = max((int64_t)0, (int64_t)(framesToBeats(ps.punchInFrame, bpm) * 8.0 + 1e-6));
-      ps.punchOutFrame = max(ps.punchInFrame + 1u, frameForBar32ndIndex(inIdx32 + 32));
+      ps.punchOutFrame = max(ps.punchInFrame + 1u, frameForBar32ndIndex(inIdx32 + songTimeSigSub32PerBar()));
     } else {
-      uint32_t oneBarFrames = max(1u, beatsToFrames(BEATS_PER_BAR, bpm));
+      uint32_t oneBarFrames = songOneBarFrames(bpm);
       ps.punchOutFrame = max(ps.punchInFrame + 1u,
                              min((uint32_t)MAX_REC_FRAMES, ps.punchInFrame + oneBarFrames));
     }
@@ -361,10 +367,10 @@ FLASHMEM void applyPunchOutWithAutoIn(SongSettings &ps, uint32_t nextOutFrame, b
   if (ps.punchOutFrame <= ps.punchInFrame) {
     if (barBeatMode) {
       int64_t outIdx32 = max((int64_t)1, (int64_t)(framesToBeats(ps.punchOutFrame, bpm) * 8.0 + 1e-6));
-      int64_t nextIn32 = max((int64_t)0, outIdx32 - 32);
+      int64_t nextIn32 = max((int64_t)0, outIdx32 - (int64_t)songTimeSigSub32PerBar());
       ps.punchInFrame = min(ps.punchOutFrame - 1u, frameForBar32ndIndex(nextIn32));
     } else {
-      uint32_t oneBarFrames = max(1u, beatsToFrames(BEATS_PER_BAR, bpm));
+      uint32_t oneBarFrames = songOneBarFrames(bpm);
       uint32_t sub = (ps.punchOutFrame > oneBarFrames) ? (ps.punchOutFrame - oneBarFrames) : 0u;
       ps.punchInFrame = min(ps.punchOutFrame - 1u, sub);
     }
@@ -381,8 +387,12 @@ FLASHMEM void handleInfoCellOptAdjust(int cell, int dx, int dy, int delta) {
       int fld = c % 5;
       int step = (dx != 0) ? dx : dy;
       if (step != 0) {
-        PROGMEM static const int32_t SUB32_MULT[5] = {32, 8, 4, 2, 1}; // Bar, Beat, 8th, 16th, 32nd
-        int64_t delta32 = (int64_t)step * SUB32_MULT[fld];
+        const int32_t sub32Mult[5] = {
+          songTimeSigSub32PerBar(),
+          songTimeSigSub32PerPulse(),
+          4, 2, 1
+        }; // Bar, Beat(Pulse), 8th, 16th, 32nd
+        int64_t delta32 = (int64_t)step * sub32Mult[fld];
         int64_t maxIdx32 = max((int64_t)1, (int64_t)(framesToBeats(MAX_REC_FRAMES, bpm) * 8.0 + 1e-6));
         if (b == 0) {
           int64_t inIdx32 = max((int64_t)0, (int64_t)(framesToBeats(ps.punchInFrame, bpm) * 8.0 + 1e-6));
@@ -525,7 +535,7 @@ FLASHMEM void handleInfoCellReset(int cell) {
   resetBpmTapTempo();
   SongSettings &ps = songSettings();
   if (isInfoPunchWindowVisible()) {
-    uint32_t oneBarFrames = max(1u, beatsToFrames(BEATS_PER_BAR, bpm));
+    uint32_t oneBarFrames = songOneBarFrames(bpm);
     uint32_t defaultOutFrame = max(ps.punchInFrame + 1u,
                                    min((uint32_t)MAX_REC_FRAMES, ps.punchInFrame + oneBarFrames));
 
@@ -535,11 +545,13 @@ FLASHMEM void handleInfoCellReset(int cell) {
       int fld = c % 5;
       uint32_t targetFrame = (b == 0) ? ps.punchInFrame : ps.punchOutFrame;
       int64_t curIdx32 = max((int64_t)0, (int64_t)(framesToBeats(targetFrame, bpm) * 8.0 + 1e-6));
+      const int64_t sub32Bar = max((int64_t)1, (int64_t)songTimeSigSub32PerBar());
+      const int64_t sub32Pulse = max((int64_t)1, (int64_t)songTimeSigSub32PerPulse());
       int64_t nextIdx32 = 0;
       switch (fld) {
         case 0: nextIdx32 = 0; break;
-        case 1: nextIdx32 = (curIdx32 / 32) * 32; break;
-        case 2: nextIdx32 = (curIdx32 / 8) * 8; break;
+        case 1: nextIdx32 = (curIdx32 / sub32Bar) * sub32Bar; break;
+        case 2: nextIdx32 = (curIdx32 / sub32Pulse) * sub32Pulse; break;
         case 3: nextIdx32 = (curIdx32 / 4) * 4; break;
         case 4: nextIdx32 = (curIdx32 / 2) * 2; break;
       }

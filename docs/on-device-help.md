@@ -30,12 +30,14 @@ TRANSPORT
 - EDIT+U/D - on play button will toggle between fwrd and rev 1.0x playback speeds
 - EDIT+L/R - on play button will change playback speed
 - OPT+EDIT - on play button resets to 1.0x fwrd playback
+- Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE in Song Settings)
 
 AUDIO
 - [see also pg1 GLOBAL help]
 - SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages
 - 2xOPT - change timeline zoom (except when noted)
 - 2xOPT - on VOL/BAL cycles through track FX
+  - tap EDIT - on DFB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)
 - 2xSHIFT - invoke CHORD/NOTE input tool
 - SHIFT+EDIT - on track header box will toggle punch recording on/off
 - on VOL box:
@@ -51,6 +53,7 @@ AUDIO
     - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
     - then SHIFT+OPT to confirm region and open track edit options
     - OPT - at any point after this cancels operation
+    - QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)
     - if COPY/CUT chosen:
       - use EDIT to select destination track
       - then define start point
@@ -76,6 +79,7 @@ MIDI
     - when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window
     - then SHIFT+OPT to confirm region and open track edit options
     - OPT - at any point after this cancels operation
+    - QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)
     - if COPY/CUT chosen:
       - use EDIT to select destination track
       - then define start point
@@ -89,8 +93,10 @@ INSTRUMENT
   - 2-OP FM
   - PHASE DIST
   - SAMPLER
+    - keys C2..B5 (C4 = 60); SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)
   - NOISE TEXTURE DRONE
   - SOUNDFONT
+- tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)
 
 CHORD/NOTE INPUT
 - [see also pg1 GLOBAL help]
@@ -124,6 +130,7 @@ PIANO ROLL EDITOR
 - PLAY+U/D - cycle through chord voicings
 - PLAY+L/R - cycle through chord inversions
 - 2xSHIFT - open top quick bar
+  - STP supports straight and triplet grids (1/16T, 1/8T, 1/4T)
 - if cursor on empty space:
   - OPT+EDIT - reset all chord/voicings to single note entry
 
@@ -135,3 +142,4 @@ MASTER
   - SHIFT+EDIT - toggle track MUTED on/off
 - EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed
 - 2xOPT - in bottom FX/EQ row will toggle between FX/EQ
+- tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE

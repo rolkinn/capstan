@@ -2699,7 +2699,8 @@ FLASHMEM bool midiSeqTrimRegion(int track, uint32_t startFrame, uint32_t endFram
   return true;
 }
 
-FLASHMEM bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm) {
+FLASHMEM bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, uint32_t gridTicks, float bpm,
+                                    uint8_t strengthPct, uint8_t swingPct) {
   if (track < 0 || track >= NUM_MIDI_TRACKS || startFrame >= endFrame || gridTicks == 0) return false;
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
@@ -2718,17 +2719,29 @@ FLASHMEM bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t end
   uint32_t firstGrid = ((startTick + gridTicks - 1u) / gridTicks) * gridTicks;
   uint32_t lastGrid = ((endTick - 1u) / gridTicks) * gridTicks;
   bool hasRegionGrid = (firstGrid <= lastGrid);
+  const uint8_t effStrength = (uint8_t)constrain((int)strengthPct, 10, 100);
+  const uint8_t effSwing = ((gridTicks % 3u) != 0u) ? 50u : (uint8_t)constrain((int)swingPct, 50, 75);
 
-  auto quantizeTick = [&](uint32_t t) -> uint32_t {
-    // If already on a grid point of the selected (or larger) granularity, do not shift
-    if ((t % gridTicks) == 0) return t;
-    uint64_t q = ((uint64_t)t + (uint64_t)(gridTicks / 2u)) / (uint64_t)gridTicks * (uint64_t)gridTicks;
+  auto quantizeTick = [&](uint32_t t) FLASHMEM -> uint32_t {
+    uint64_t idx = ((uint64_t)t + (uint64_t)(gridTicks / 2u)) / (uint64_t)gridTicks;
+    uint64_t q = idx * (uint64_t)gridTicks;
     if (hasRegionGrid) {
-      if (q < (uint64_t)firstGrid) q = firstGrid;
-      if (q > (uint64_t)lastGrid) q = lastGrid;
+      if (q < (uint64_t)firstGrid) {
+        q = firstGrid;
+        idx = q / (uint64_t)gridTicks;
+      } else if (q > (uint64_t)lastGrid) {
+        q = lastGrid;
+        idx = q / (uint64_t)gridTicks;
+      }
     }
-    if (q > (uint64_t)maxAllowedTick) q = maxAllowedTick;
-    return (uint32_t)q;
+    if (effSwing > 50u && (idx & 1ULL) != 0ULL) {
+      q += ((uint64_t)(effSwing - 50u) * 2ULL * (uint64_t)gridTicks + 50ULL) / 100ULL;
+    }
+    int64_t diff = (int64_t)q - (int64_t)t;
+    int64_t blended = (int64_t)t + (diff * (int64_t)effStrength + ((diff >= 0) ? 50LL : -50LL)) / 100LL;
+    int64_t hiLim = (int64_t)min(maxAllowedTick, (endTick > startTick + 1u) ? (endTick - 1u) : endTick);
+    int64_t clamped = constrain(blended, (int64_t)startTick, max((int64_t)startTick, hiLim));
+    return (uint32_t)clamped;
   };
 
   int32_t openIdx[128];
@@ -3319,10 +3332,11 @@ FLASHMEM bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick
 FLASHMEM static void formatGridPointForMid(uint32_t frames, float curBpm, char *out, size_t sz) {
   double totalBeats = framesToBeats(frames, curBpm);
   int64_t total32nds = max((int64_t)0, (int64_t)(totalBeats * 8.0 + 1e-6));
-  constexpr int32_t SUB32_PER_BAR = BEATS_PER_BAR * 8;
-  int32_t bar = (int32_t)(total32nds / SUB32_PER_BAR) + 1;
-  int32_t sub32InBar = (int32_t)(total32nds % SUB32_PER_BAR);
-  int32_t beatInBar = (sub32InBar / 8) + 1;
+  const int32_t sub32PerBar = max((int32_t)1, songTimeSigSub32PerBar());
+  const int32_t sub32PerPulse = max((int32_t)1, songTimeSigSub32PerPulse());
+  int32_t bar = (int32_t)(total32nds / sub32PerBar) + 1;
+  int32_t sub32InBar = (int32_t)(total32nds % sub32PerBar);
+  int32_t beatInBar = (sub32InBar / sub32PerPulse) + 1;
   int32_t eighthInBar = (sub32InBar / 4) + 1;
   int32_t sixteenthInBar = (sub32InBar / 2) + 1;
   int32_t thirtySecondInBar = sub32InBar + 1;
@@ -3416,6 +3430,17 @@ FLASHMEM static bool writeStandardMidiFile(const char *filePath, int track,
         !emitByte((uint8_t)((usPerQn >> 16) & 0xFF)) ||
         !emitByte((uint8_t)((usPerQn >> 8) & 0xFF)) ||
         !emitByte((uint8_t)(usPerQn & 0xFF))) {
+      ok = false;
+    }
+  }
+
+  // 2b. Time Signature Meta Event (0xFF 0x58 0x04 nn dd cc bb) at delta 0
+  if (ok) {
+    const uint8_t tsNum = songTimeSigNum();
+    const uint8_t tsDenPow2 = (songTimeSigDen() == 8u) ? 3u : 2u;
+    const uint8_t tsClocksPerClick = (uint8_t)(12u * songTimeSigPulseEighths());
+    if (!emitByte(0x00) || !emitByte(0xFF) || !emitByte(0x58) || !emitByte(0x04) ||
+        !emitByte(tsNum) || !emitByte(tsDenPow2) || !emitByte(tsClocksPerClick) || !emitByte(0x08)) {
       ok = false;
     }
   }

@@ -132,14 +132,14 @@ PROGMEM static const BorrowedSpec BORROWED_MAJOR[8] = {
 
 // Degree-matched Minor-family borrowed chords across 8 slots (0..6 = 1st..7th, 7 = 1st+oct):
 // 0 (U): IMaj7, 1 (LU / 6C-U): bIIMaj7, 2 (LD / 6C-R): III+Maj7, 3 (L / 6C-D): IV7,
-// 4 (R / 6C-OPT): V7, 5 (D / 6C-EDT): vio7, 6 (RD): viio7, 7 (UD): I^ (+1 oct)
+// 4 (R / 6C-OPT): V7, 5 (D / 6C-EDT): viø7 (m7b5), 6 (RD): viio7, 7 (UD): I^ (+1 oct)
 PROGMEM static const BorrowedSpec BORROWED_MINOR[8] = {
   {0,  4, 7, 11, 0, "I"},
   {1,  4, 7, 11, 1, "bII"},
   {3,  4, 8, 11, 2, "III+"},
   {5,  4, 7, 10, 3, "IV"},
   {7,  4, 7, 10, 4, "V"},
-  {9,  3, 6, 9,  5, "vio"},
+  {9,  3, 6, 10, 5, "vio"},
   {11, 3, 6, 9,  6, "viio"},
   {12, 4, 7, 11, 0, "I^"}
 };
@@ -268,7 +268,8 @@ FLASHMEM void musicFormatNoteOctave(uint8_t midiNote, uint8_t root, uint8_t scal
                                     char *out, size_t outSz) {
   if (!out || outSz == 0) return;
   uint8_t n = midiNote & 0x7F;
-  snprintf(out, outSz, "%s%u", musicKeyNoteName(n % 12, root, scaleId), (unsigned)(n / 12));
+  int oct = ((int)n / 12) - 1; // Scientific Pitch: C-1 = 0, C4 = 60, A4 = 69
+  snprintf(out, outSz, "%s%d", musicKeyNoteName(n % 12, root, scaleId), oct);
 }
 
 FLASHMEM const char *musicScaleShortName(uint8_t scaleId) {
@@ -331,7 +332,7 @@ FLASHMEM uint8_t musicScaleDegreeNote(int degreeIndex, int baseOctave, uint8_t r
   int cnt = max(1, (int)sd.count);
   int octShift = floorDivInt(degreeIndex, cnt);
   int deg = degreeIndex - octShift * cnt;
-  int midi = (baseOctave + octShift) * 12 + (int)(root % 12) + (int)sd.offsets[deg];
+  int midi = (baseOctave + 1 + octShift) * 12 + (int)(root % 12) + (int)sd.offsets[deg];
   return (uint8_t)constrain(midi, 0, 127);
 }
 
@@ -628,6 +629,11 @@ FLASHMEM static void voiceLeadGroup(uint8_t *notes, int &count, uint8_t chordRoo
     // Recover close triad [R, 3, 5] from open [R, 5, 3+12] so every inversion stays open-voiced
     base[2] = (uint8_t)max(0, (int)notes[2] - 12);
     sortAndDedupNotes(base, baseCnt);
+  } else if (spreadOpenTriad && count == 4) {
+    // Recover close 7th [R, 3, 5, 7] from open spread-7th [R, 5, 3+12, 7+12]
+    base[2] = (uint8_t)max(0, (int)notes[2] - 12);
+    base[3] = (uint8_t)max(0, (int)notes[3] - 12);
+    sortAndDedupNotes(base, baseCnt);
   }
 
   if (st.homeCenterX10 <= 0 || st.prevCount == 0) {
@@ -674,6 +680,17 @@ FLASHMEM static void voiceLeadGroup(uint8_t *notes, int &count, uint8_t chordRoo
         uint8_t top2 = cand[2];
         cand[1] = top2;
         cand[2] = (uint8_t)liftedMid;
+      } else if (spreadOpenTriad && cCnt == 4) {
+        int lift1 = (int)cand[1] + 12;
+        int lift3 = (int)cand[3] + 12;
+        if (lift1 > 108 || lift3 > 108) continue;
+        uint8_t c0 = cand[0];
+        uint8_t c2 = cand[2];
+        cand[0] = c0;
+        cand[1] = c2;
+        cand[2] = (uint8_t)lift1;
+        cand[3] = (uint8_t)lift3;
+        sortAndDedupNotes(cand, cCnt);
       }
       if (cCnt <= 0 || cand[0] < 12 || cand[cCnt - 1] > 108) continue;
 
@@ -720,7 +737,7 @@ FLASHMEM static void voiceLeadDegreeChord(uint8_t *notes, int &count, uint8_t ch
   if (count <= 1) return;
   const int biasX10 = (degSlot >= 7) ? 120 : 0;
   const bool allowInv = (effFlavor != CHORD_FLAVOR_POWER && effFlavor != CHORD_FLAVOR_PWR_OCT);
-  const bool isSpreadOpen = (effFlavor == CHORD_FLAVOR_OPEN && count == 3);
+  const bool isSpreadOpen = (effFlavor == CHORD_FLAVOR_OPEN && (count == 3 || count == 4));
 
   if (!isSpreadOpen && allowInv && count >= 4 && ((int)notes[count - 1] - (int)notes[0]) > 12) {
     // Extended multi-octave chord (9TH / TRUE 9 / 11TH): keep root anchored below while
@@ -927,20 +944,40 @@ FLASHMEM static int buildChromaticRootNotes(uint8_t baseNote, uint8_t flavor, bo
   return cnt;
 }
 
+FLASHMEM static uint8_t resolveBorrowed9thNote(uint8_t chordRootMidi, const BorrowedSpec &bs,
+                                               uint8_t keyRoot, uint8_t hScale) {
+  int nat9 = min(127, (int)chordRootMidi + 14);
+  // Borrowed Maj7 chords (bIIMaj7, bVIMaj7, bIIIMaj7, IMaj7): keep clean Maj9 (+14), never snap onto b9 (+13)
+  if (bs.i7 == 11) {
+    return (uint8_t)nat9;
+  }
+  if (musicNoteInScale((uint8_t)nat9, keyRoot, hScale)) {
+    return (uint8_t)nat9;
+  }
+  // Dominant borrowed chords (e.g. V7 in minor) may use scale-in b9 (+13) when present in hScale
+  if (bs.i3 == 4 && bs.i7 == 10) {
+    int flat9 = min(127, (int)chordRootMidi + 13);
+    if (musicNoteInScale((uint8_t)flat9, keyRoot, hScale)) {
+      return (uint8_t)flat9;
+    }
+  }
+  return (uint8_t)nat9;
+}
+
 FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root, uint8_t scaleId,
                                     uint8_t flavor, bool borrowed, bool addUpperExt,
                                     bool voiceLead, VoiceLeadState *ioVLead, BuiltChord &out,
                                     uint8_t perfInv) {
   memset(&out, 0, sizeof(out));
   int degSlot = constrain(degree0To7, 0, 7);
-  int oct = constrain(baseOctave, 1, 7);
+  int oct = constrain(baseOctave, -1, 8);
   uint8_t effFlavor = flavor % CHORD_FLAVOR_COUNT;
   bool extraUpperExt = addUpperExt;
   if (addUpperExt) {
     if (effFlavor == CHORD_FLAVOR_TRIAD) {
       effFlavor = CHORD_FLAVOR_7TH;
       extraUpperExt = false;
-    } else if (effFlavor == CHORD_FLAVOR_7TH || effFlavor == CHORD_FLAVOR_OPEN) {
+    } else if (effFlavor == CHORD_FLAVOR_7TH) {
       effFlavor = CHORD_FLAVOR_9TH;
       extraUpperExt = false;
     }
@@ -956,7 +993,7 @@ FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root
     const BorrowedSpec bs = resolveBorrowedSpec(scaleId, degSlot);
     degLetterOffset = (int)bs.degLetter;
     snprintf(out.roman, sizeof(out.roman), "%s", bs.roman);
-    int rMidi = oct * 12 + (int)(root % 12) + (int)bs.rootSemi;
+    int rMidi = (oct + 1) * 12 + (int)(root % 12) + (int)bs.rootSemi;
     chordRootMidi = (uint8_t)constrain(rMidi, 12, 108);
 
     if (effFlavor == CHORD_FLAVOR_POWER || effFlavor == CHORD_FLAVOR_PWR_OCT) {
@@ -965,22 +1002,29 @@ FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root
       if (effFlavor == CHORD_FLAVOR_PWR_OCT) {
         tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + 12);
       }
+      if (extraUpperExt) {
+        tmp[cnt++] = resolveBorrowed9thNote(chordRootMidi, bs, root, hScale);
+      }
     } else if (effFlavor == CHORD_FLAVOR_SUS4 || effFlavor == CHORD_FLAVOR_TRUE_SUS4) {
       int fifthSemi = (effFlavor == CHORD_FLAVOR_TRUE_SUS4) ? 7 : (int)bs.i5;
       tmp[cnt++] = chordRootMidi;
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + 5);
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + fifthSemi);
-      if (addUpperExt) tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i7);
+      if (extraUpperExt) tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i7);
     } else if (effFlavor == CHORD_FLAVOR_SUS2 || effFlavor == CHORD_FLAVOR_TRUE_SUS2) {
       int fifthSemi = (effFlavor == CHORD_FLAVOR_TRUE_SUS2) ? 7 : (int)bs.i5;
       tmp[cnt++] = chordRootMidi;
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + 2);
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + fifthSemi);
-      if (addUpperExt) tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i7);
+      if (extraUpperExt) tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i7);
     } else if (effFlavor == CHORD_FLAVOR_OPEN) {
       tmp[cnt++] = chordRootMidi;
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i5);
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i3 + 12);
+      if (extraUpperExt) {
+        int hi7 = (int)chordRootMidi + (int)bs.i7 + 12;
+        tmp[cnt++] = (uint8_t)((hi7 <= 127) ? hi7 : min(127, (int)chordRootMidi + (int)bs.i7));
+      }
     } else {
       tmp[cnt++] = chordRootMidi;
       tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + (int)bs.i3);
@@ -991,9 +1035,11 @@ FLASHMEM void musicBuildDegreeChord(int degree0To7, int baseOctave, uint8_t root
       if (effFlavor == CHORD_FLAVOR_TRUE_9TH) {
         tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + 14);
       } else if (effFlavor == CHORD_FLAVOR_9TH) {
-        uint8_t snapped9 = musicSnapNoteToScale((int)chordRootMidi + 14, root, hScale);
-        if ((int)snapped9 <= (int)chordRootMidi + 12) snapped9 = (uint8_t)min(127, (int)chordRootMidi + 14);
-        tmp[cnt++] = snapped9;
+        tmp[cnt++] = resolveBorrowed9thNote(chordRootMidi, bs, root, hScale);
+      }
+      if (extraUpperExt && (effFlavor == CHORD_FLAVOR_9TH || effFlavor == CHORD_FLAVOR_TRUE_9TH)) {
+        int ext11 = (bs.i3 >= 4) ? 18 : 17;
+        tmp[cnt++] = (uint8_t)min(127, (int)chordRootMidi + ext11);
       }
     }
   } else if (hScale == SCALE_WHOLE_TONE) {
@@ -1093,7 +1139,7 @@ FLASHMEM int musicBuildStampChord(uint8_t anchorNote, uint8_t root, uint8_t scal
       }
     }
     int num = (int)snapped - (int)(root % 12) - (int)sd.offsets[deg];
-    int oct = floorDivInt(num, 12);
+    int oct = floorDivInt(num, 12) - 1;
     int offSemi = (int)base - (int)snapped;
 
     uint8_t raw[MUSIC_MAX_CHORD_NOTES];

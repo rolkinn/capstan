@@ -65,6 +65,7 @@ PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
   "RECORD LINE/USB",
   "MONITOR LINE/USB",
   "CHROMATIC TUNER",
+  "TIME SIGNATURE",
   "MIDI CLOCK OUT",
   "MIDI CLOCK SOURCE",
   "MIDI TRANSPORT IN",
@@ -784,14 +785,15 @@ FLASHMEM static void drawSongInputFxView(bool full) {
   }
   keepStreaming();
 
-  // FX Row 0: [ DRIVE ] [ CHORUS ] [ DELAY ] [ D.FB ] (4 boxes across SX(308))
+  // FX Row 0: [ DRIVE ] [ CHORUS ] [ DELAY ] [ D.FB / SUBDIV ] (4 boxes across SX(308))
   const int boxH = SY(48);
   const int boxW = SX(74), boxPitch = SX(78);
   const int r0Y = SY(86);
   for (int c = 0; c < 4; c++) {
     uint8_t pct = getAudioInputFx((AudioTrackFxSlot)c);
+    const char *boxLbl = (c == (int)AUD_FX_DFB) ? delayFbBoxLabel(false) : INPUT_FX_BOX_LABELS[c];
     drawInputFxParamBox(SX(6) + c * boxPitch, r0Y, boxW, boxH,
-                        INPUT_FX_BOX_LABELS[c], pct, false, inputFxCursor == c,
+                        boxLbl, pct, false, inputFxCursor == c,
                         prevInputFxBoxKey[c], full);
   }
   keepStreaming();
@@ -900,6 +902,9 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
       case PSET_AUDIO_INPUT_FX:
         isPill = true;
         snprintf(val, sizeof(val), "OPEN");
+        break;
+      case PSET_TIME_SIG:
+        snprintf(val, sizeof(val), "%s", songTimeSigLabel());
         break;
       case PSET_CLOCK_OUT:
         switch (ps.midiClockOut) {
@@ -1147,6 +1152,12 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
       saveSessionWhenIdle();
       break;
     }
+    case PSET_TIME_SIG: {
+      int step = (dx != 0) ? dx : (dy != 0 ? dy : delta);
+      stepSongTimeSig(step);
+      midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+      break;
+    }
     case PSET_CLOCK_OUT: {
       int next = ((int)ps.midiClockOut + delta + 4) % 4;
       ps.midiClockOut = (MidiClockOut)next;
@@ -1268,6 +1279,12 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
     return;
   }
   if (songInputFxActive) {
+    if (!shiftHeld && inputFxCursor == (int)AUD_FX_DFB) {
+      cycleDelaySubdiv(bpm);
+      saveSessionWhenIdle();
+      uiShowToast(delaySubdivToastLabel());
+      uiForceRedraw();
+    }
     return;
   }
   if (songTunerActive) {
@@ -1333,7 +1350,8 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
       inputSwallowModalKeys();
       uiForceRedraw();
     }
-  } else if (songSetRow == PSET_REC_SRC || songSetRow == PSET_MONITOR || songSetRow == PSET_MIDI_THRU) {
+  } else if (songSetRow == PSET_REC_SRC || songSetRow == PSET_MONITOR ||
+             songSetRow == PSET_MIDI_THRU || songSetRow == PSET_TIME_SIG) {
     songSettingsOnOptAdjust(0, 0, 1);
   }
 }
@@ -1362,6 +1380,11 @@ FLASHMEM static void songSettingsOnResetParam() {
       if (getAudioInputFx(slot) != 0) {
         setAudioInputFx(slot, 0);
         saveSessionWhenIdle();
+        uiForceRedraw();
+      } else if (slot == AUD_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE) {
+        setDelaySubdiv(DLY_SUBDIV_FREE, bpm);
+        saveSessionWhenIdle();
+        uiShowToast(delaySubdivToastLabel());
         uiForceRedraw();
       }
     }
@@ -1427,6 +1450,10 @@ FLASHMEM static void songSettingsOnResetParam() {
       }
       break;
     }
+    case PSET_TIME_SIG:
+      setSongTimeSigIndex(DEFAULT_TIME_SIG_IDX, true);
+      midiSeqRebuildAllOverviews(bpm, songMaxFrames());
+      break;
     case PSET_CLOCK_OUT:
       ps.midiClockOut = MidiClockOut::Off;
       break;

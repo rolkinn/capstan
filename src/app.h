@@ -107,15 +107,16 @@ enum SongSettingItem : int {
   PSET_REC_SRC        = 3,
   PSET_MONITOR        = 4,
   PSET_TUNER          = 5,
-  PSET_CLOCK_OUT      = 6,
-  PSET_CLOCK          = 7,
-  PSET_TRANSPORT_IN   = 8,
-  PSET_MIDI_THRU      = 9,
-  PSET_SAVED_INST     = 10,
-  PSET_EXPORT_MIDI    = 11,
-  PSET_EXPORT_AUDIO   = 12,
-  PSET_EXPORT_STEMS   = 13,
-  PSET_COUNT          = 14
+  PSET_TIME_SIG       = 6,
+  PSET_CLOCK_OUT      = 7,
+  PSET_CLOCK          = 8,
+  PSET_TRANSPORT_IN   = 9,
+  PSET_MIDI_THRU      = 10,
+  PSET_SAVED_INST     = 11,
+  PSET_EXPORT_MIDI    = 12,
+  PSET_EXPORT_AUDIO   = 13,
+  PSET_EXPORT_STEMS   = 14,
+  PSET_COUNT          = 15
 };
 
 enum SysSettingItem : int {
@@ -188,7 +189,7 @@ enum InstHeaderCol : int {
 //   Sampler (6 rows):
 //     Row 0 (SMP_ROW_HEADER):   Col 0: Name, Col 1: Load, Col 2: Save To...
 //     Row 1 (SMP_ROW_PRESS):    Press Mode toggle (1 col) + Key Sample Status
-//     Row 2 (SMP_ROW_KEYS):     4-Octave Keyboard C3..B6 (48 cols)
+//     Row 2 (SMP_ROW_KEYS):     4-Octave Keyboard C2..B5 (48 cols)
 //     Row 3 (SMP_ROW_AMP):      AMP Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
 //     Row 4 (SMP_ROW_FLT):      FLT Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
 //     Row 5 (SMP_ROW_FX):       Instrument FX (5 cols: DRIVE, CHORUS, DELAY, D.FB, REVERB 0..100)
@@ -421,6 +422,7 @@ void appStepTapeBar32nd(int dir, int64_t fromFrame = -1);
 void appStepTapeBeat(int dir, uint32_t fromFrame);
 void appStepTapeBy32nds(int32_t delta32nds);
 void appSeekTapeTo32nd(int64_t idx32);
+void appSeekTapeToMidiTick(uint32_t tick);
 uint32_t frameForBar32ndIndex(int64_t idx32);
 
 void updateMetronomeState();

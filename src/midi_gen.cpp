@@ -42,6 +42,13 @@ PROGMEM static const char *const AMB_HARM_NAMES[3] = {
 PROGMEM static const char *const MUTATE_TARGET_NAMES[3] = {
   "BOTH", "PITCH", "RHYTHM"
 };
+static constexpr uint8_t QNT_GRID_COUNT = 6;
+PROGMEM static const char *const QNT_GRID_NAMES[QNT_GRID_COUNT] = {
+  "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"
+};
+PROGMEM static const uint16_t QNT_GRID_TICKS[QNT_GRID_COUNT] = {
+  480, 240, 160, 120, 80, 60
+};
 
 // Curated 4-chord degree templates (0..6 = I..vii)
 PROGMEM static const uint8_t PROG_TEMPLATES[8][4] = {
@@ -86,7 +93,8 @@ static uint8_t progRhythm   = 0;                  // PAD
 static uint8_t progFlavor   = CHORD_FLAVOR_TRIAD; // TRIAD
 static bool    progBass     = true;               // ON
 static uint8_t progInvMode  = PERF_INV_VLEAD;     // V.LEAD
-static int8_t  genOctave    = 4;                  // 1..6 (OCT 4)
+static constexpr int8_t GEN_DEFAULT_OCTAVE = 3; // Scientific Pitch: OCT 3 -> MIDI C3 = 48
+static int8_t  genOctave    = GEN_DEFAULT_OCTAVE; // 1..6 (OCT 3)
 
 static uint8_t eucSteps     = 16;
 static uint8_t eucPulses    = 8;
@@ -106,12 +114,15 @@ static uint8_t ambSpanOct   = 2;                  // 1..3 (2 OCT)
 static uint8_t ambLength    = 1;                  // 0=SHORT, 1=MED, 2=LONG
 static uint8_t ambHarmony   = 1;                  // 0=OPEN 5TH, 1=CONSON, 2=FULL SCL
 
-// Mutate & Humanize settings
-static uint8_t mutAmountPct = 25;  // 5..75%
-static uint8_t mutTarget    = 0;   // 0=BOTH, 1=PITCH, 2=RHYTHM
-static uint8_t humTimingTk  = 12;  // 0..35 ticks
-static uint8_t humVelSpan   = 14;  // 0..40
-static uint8_t humGatePct   = 10;  // 0..30%
+// Mutate, Humanize & Quantize settings
+static uint8_t mutAmountPct   = 25;  // 5..75%
+static uint8_t mutTarget      = 0;   // 0=BOTH, 1=PITCH, 2=RHYTHM
+static uint8_t humTimingTk    = 12;  // 0..35 ticks
+static uint8_t humVelSpan     = 14;  // 0..40
+static uint8_t humGatePct     = 10;  // 0..30%
+static uint8_t qntGridIdx     = 3;   // 0=1/4, 1=1/8, 2=1/8T, 3=1/16, 4=1/16T, 5=1/32
+static uint8_t qntStrengthPct = 100; // 10..100% (step 5%)
+static uint8_t qntSwingPct    = 50;  // 50..75% (straight grids only; 50% on triplets)
 
 static char genHdrBuf[12] = "M1:GEN";
 static uint64_t prevGenBandKey[GEN_BAND_COUNT] = {};
@@ -159,12 +170,15 @@ static inline void genEmitNote(uint8_t note, uint32_t t0, uint32_t t1,
 FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick, uint32_t maxTick, bool &poolFull) {
   DetRng rng{seedToState(genSeed, 0x11A2B3C4u)};
   const uint32_t totalTicks = endTick - startTick;
-  const uint32_t barTicks = BEATS_PER_BAR * MIDI_PPQN; // 1920
+  const uint32_t barTicks = songTimeSigBarTicks();
   const uint32_t slotTicks = (totalTicks >= 2u * barTicks) ? barTicks : max(MIDI_PPQN, totalTicks / 2u);
   const int numSlots = max(1, (int)((totalTicks + slotTicks - 1u) / slotTicks));
 
   const uint8_t root = musicRoot();
   const uint8_t scl  = musicScale();
+  const uint8_t hScl = (scl == SCALE_CHROMATIC || scl == SCALE_MAJ_PENT) ? (uint8_t)SCALE_MAJOR
+                     : (scl == SCALE_MIN_PENT || scl == SCALE_BLUES || scl == SCALE_HIRAJOSHI) ? (uint8_t)SCALE_NAT_MINOR
+                                                                                               : (uint8_t)(scl % MUSIC_NUM_SCALES);
   int tmplIdx = 0;
   if (progStyle == 0) tmplIdx = (rng.next() & 1) ? 0 : 4;
   else if (progStyle == 1) tmplIdx = (rng.next() & 1) ? 1 : 3;
@@ -182,20 +196,44 @@ FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick
     uint32_t s1 = min(endTick, s0 + slotTicks);
 
     bool borr = false;
+    bool isTurnaroundV = false;
     if (progStyle == 4) {
       // Markov cadence movement with occasional modal-interchange spice
       if (s == 0) curDeg = PROG_TEMPLATES[tmplIdx][0];
-      else if (s == numSlots - 1 && rng.range(0, 99) < 60) curDeg = 4; // V turnaround
-      else {
+      else if (s == numSlots - 1 && rng.range(0, 99) < 60) {
+        curDeg = 4; // V turnaround
+        isTurnaroundV = true;
+      } else {
         curDeg = (curDeg + PROG_MARKOV_STEPS[rng.range(0, 4)]) % 7;
       }
-      borr = (s > 0 && rng.range(0, 99) < 25);
+      borr = (!isTurnaroundV && s > 0 && rng.range(0, 99) < 25);
+    } else if (progStyle == 3) {
+      // Modal Pendulum: I/i - bVII - bVI - bVII (borrow bVII / bVI whenever scale has leading-tone / nat-6th)
+      curDeg = PROG_TEMPLATES[6][s & 3];
+      if (hScl != SCALE_WHOLE_TONE) {
+        const int r0 = (int)musicScaleDegreeNote(0, 3, root, hScl);
+        if (curDeg == 6) {
+          borr = (((int)musicScaleDegreeNote(6, 3, root, hScl) - r0) != 10);
+        } else if (curDeg == 5) {
+          borr = (((int)musicScaleDegreeNote(5, 3, root, hScl) - r0) != 8);
+        }
+      }
     } else {
       curDeg = PROG_TEMPLATES[tmplIdx][s & 3];
       if (s >= 4 && rng.range(0, 99) < 35) {
         curDeg = (curDeg + 2) % 7;
       }
-      borr = (progStyle == 1 && s == numSlots - 1 && rng.range(0, 99) < 30);
+      if (s == numSlots - 1 && curDeg == 4) {
+        isTurnaroundV = true;
+      } else {
+        borr = (progStyle == 1 && s == numSlots - 1 && rng.range(0, 99) < 30);
+      }
+    }
+    if (isTurnaroundV && hScl != SCALE_WHOLE_TONE) {
+      // Authentic cadential dominant V/V7: diatonic in Major/Harm.Min/Mel.Min, borrowed in Nat.Min/Dorian/Phryg/Locrian/Mixo
+      const int r4 = (int)musicScaleDegreeNote(4, 3, root, hScl);
+      const int i3 = (int)musicScaleDegreeNote(6, 3, root, hScl) - r4;
+      borr = (i3 != 4) || (hScl == SCALE_MIXOLYDIAN);
     }
 
     const bool useVLead = (progInvMode == PERF_INV_VLEAD);
@@ -234,12 +272,13 @@ FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick
         }
       }
     } else if (progRhythm == 3) {
-      // Tresillo 3-3-2 eighth-note groove (ticks: 0, +720, +1440 per bar)
+      // Tresillo 3-3-2 eighth-note groove (ticks: 0, +720, +1440 per bar, clipped cleanly to barTicks)
       for (uint32_t bBase = s0; bBase < s1; bBase += barTicks) {
+        uint32_t bEnd = min(s1, bBase + barTicks);
         for (int h = 0; h < 3; h++) {
           uint32_t t0 = bBase + PROG_TRES_OFFS[h];
-          if (t0 + 20u >= s1) break;
-          uint32_t t1 = min(s1, t0 + PROG_TRES_DURS[h]);
+          if (t0 + 20u >= bEnd) break;
+          uint32_t t1 = min(bEnd, t0 + PROG_TRES_DURS[h]);
           uint8_t v = (uint8_t)((h == 0) ? rng.range(96, 112) : rng.range(80, 98));
           if (h == 0 && progBass) genEmitNote(bc.bassNote, t0, t1, v, maxTick, poolFull);
           for (int i = 0; i < (int)bc.count; i++) {
@@ -285,6 +324,8 @@ FLASHMEM static void runEuclidMelodyGen(uint32_t startTick, uint32_t endTick, ui
     else motif[i] = constrain(motif[i - 1] + rng.range(-2, 3), 0, maxDeg - 1);
   }
 
+  const int barSteps16 = max(4, (int)songTimeSigBarEighths() * 2);
+  const int pulseSteps16 = max(2, (int)songTimeSigPulseEighths() * 2);
   int stepIdx = 0;
   int hitIdx  = 0;
   int pendDir = 1;
@@ -300,14 +341,14 @@ FLASHMEM static void runEuclidMelodyGen(uint32_t startTick, uint32_t endTick, ui
       // Octave Acid / Synth Bassline (root, octave, true 5th, true b7th snapped to scale)
       uint8_t baseRoot = musicScaleDegreeNote(0, genOctave, root, scl);
       int r = rng.range(0, 99);
-      if ((stepIdx % 8) == 0 || r < 45) note = baseRoot;
+      if ((stepIdx % barSteps16) == 0 || r < 45) note = baseRoot;
       else if (r < 72) note = (uint8_t)constrain((int)baseRoot + 12, 0, 127);
       else if (r < 88) note = musicSnapNoteToScale((int)baseRoot + 7, root, scl);
       else             note = musicSnapNoteToScale((int)baseRoot + 10, root, scl);
     } else {
       if (cont == 0) {
         // Random walk biased back toward tonic on downbeats
-        if ((stepIdx % 16) == 0 && rng.range(0, 99) < 70) walkDeg = 0;
+        if ((stepIdx % barSteps16) == 0 && rng.range(0, 99) < 70) walkDeg = 0;
         else walkDeg = constrain(walkDeg + rng.range(-2, 2), 0, maxDeg - 1);
         deg = walkDeg;
       } else if (cont == 1) {
@@ -320,8 +361,8 @@ FLASHMEM static void runEuclidMelodyGen(uint32_t startTick, uint32_t endTick, ui
         // Seeded Arp motif
         deg = motif[hitIdx & 7];
       } else {
-        // Call & Response (bars 1/3 repeat call motif, bars 2/4 answer)
-        bool isCall = ((stepIdx / 16) & 1) == 0;
+        // Call & Response (odd bars repeat call motif, even bars answer)
+        bool isCall = ((stepIdx / barSteps16) & 1) == 0;
         deg = isCall ? motif[hitIdx & 3] : constrain(motif[4 + (hitIdx & 3)], 0, maxDeg - 1);
       }
       note = musicScaleDegreeNote(deg, genOctave, root, scl);
@@ -338,7 +379,7 @@ FLASHMEM static void runEuclidMelodyGen(uint32_t startTick, uint32_t endTick, ui
     }
     uint32_t baseGate = (eucGatePct > 90) ? (spanToNext - 6u) : ((step16 * (uint32_t)eucGatePct) / 100u);
     uint32_t tEnd = min(endTick, t + max(18u, baseGate));
-    bool accent = ((stepIdx % 4) == 0);
+    bool accent = ((stepIdx % pulseSteps16) == 0);
     uint8_t vel = (uint8_t)constrain(accent ? rng.range(100, 120) : rng.range(72, 98), 10, 127);
     genEmitNote(note, t, tEnd, vel, maxTick, poolFull);
   }
@@ -362,7 +403,7 @@ FLASHMEM static void runSamplerDrumGen(uint32_t startTick, uint32_t endTick, uin
     }
   }
   if (kitCount == 0) {
-    int base = constrain((int)genOctave, 2, 5) * 12;
+    int base = constrain((int)genOctave, 1, 5) * 12; // OCT 3 -> 36 (C2, GM Kick & SAMPLER_BASE_NOTE)
     for (int i = 0; i < 6; i++) {
       kitNotes[kitCount++] = (uint8_t)constrain(base + DRUM_DEF_KIT[i], 0, 127);
     }
@@ -378,9 +419,11 @@ FLASHMEM static void runSamplerDrumGen(uint32_t startTick, uint32_t endTick, uin
   const int dens = constrain((int)drumDensity, 10, 100);
   const uint8_t feel = drumFeel % 5;
 
+  const int barSteps16 = max(4, (int)songTimeSigBarEighths() * 2);
+  const int pulseSteps16 = max(2, (int)songTimeSigPulseEighths() * 2);
   int stepIdx = 0;
   for (uint32_t baseT = startTick; baseT + 20u < endTick; baseT += step16, stepIdx++) {
-    int s16 = stepIdx & 15;
+    int s16 = stepIdx % barSteps16;
     uint32_t t = baseT + ((s16 & 1) ? swingTicks : 0u);
     if (t + 15u >= endTick) break;
     uint32_t tEnd = min(endTick, t + step16 - 12u);
@@ -398,14 +441,15 @@ FLASHMEM static void runSamplerDrumGen(uint32_t startTick, uint32_t endTick, uin
     // Kick lane
     bool kickHit = false;
     if (feel == 1) {
-      kickHit = (s16 % 4) == 0 || (s16 == 14 && rng.range(0, 99) < dens / 2);
+      kickHit = (s16 % pulseSteps16) == 0 || (s16 == barSteps16 - 2 && rng.range(0, 99) < dens / 2);
     } else if (feel == 0) {
-      kickHit = (s16 == 0) || (s16 == 10 && rng.range(0, 99) < 80) ||
-                ((s16 == 7 || s16 == 15) && rng.range(0, 99) < dens / 2);
+      kickHit = (s16 == 0) || (s16 == (barSteps16 * 5) / 8 && rng.range(0, 99) < 80) ||
+                ((s16 == barSteps16 - 1 || s16 == (barSteps16 / 2) - 1) && rng.range(0, 99) < dens / 2);
     } else if (feel == 2) {
-      kickHit = (s16 == 0) || (s16 == 10) || (s16 == 6 && rng.range(0, 99) < dens / 2);
+      kickHit = (s16 == 0) || (s16 == (barSteps16 * 5) / 8) || (s16 == (barSteps16 * 3) / 8 && rng.range(0, 99) < dens / 2);
     } else {
-      kickHit = (((s16 * max(2, dens / 16)) % 16) < max(2, dens / 16));
+      int kPulses = max(2, (dens * barSteps16) / 256);
+      kickHit = (((s16 * kPulses) % barSteps16) < kPulses);
     }
     if (kickHit) {
       genEmitNote(kickN, t, tEnd, (uint8_t)((s16 == 0) ? 116 : rng.range(92, 110)), maxTick, poolFull);
@@ -413,8 +457,11 @@ FLASHMEM static void runSamplerDrumGen(uint32_t startTick, uint32_t endTick, uin
 
     // Snare / Backbeat lane
     if (kitCount > 1) {
-      bool snHit = (s16 == 4 || s16 == 12);
-      bool ghost = !snHit && (s16 == 7 || s16 == 9 || s16 == 15) && (rng.range(0, 99) < dens / 3);
+      bool snHit = (barSteps16 == 16) ? (s16 == 4 || s16 == 12)
+                 : (barSteps16 >= 12 && (barSteps16 % pulseSteps16) == 0 && (barSteps16 / pulseSteps16) >= 3)
+                     ? ((s16 == pulseSteps16) || (s16 == 3 * pulseSteps16))
+                     : (s16 == (barSteps16 / 2));
+      bool ghost = !snHit && (s16 == barSteps16 - 1 || s16 == (barSteps16 / 2) + 1) && (rng.range(0, 99) < dens / 3);
       if (snHit || ghost) {
         genEmitNote(snareN, t, tEnd, (uint8_t)(ghost ? rng.range(48, 68) : rng.range(102, 118)), maxTick, poolFull);
       }
@@ -552,6 +599,34 @@ FLASHMEM static void runTransformFromBaseline(uint32_t startTick, uint32_t endTi
         int subShift = rng.range(-1, 1) * (int)(MIDI_PPQN / 4u); // +/- 1/16th
         newRel0 = constrain(newRel0 + subShift, (int64_t)0, (int64_t)regionTicks - 10LL);
       }
+    } else if (genKind == MidiGenKind::Quantize) {
+      const uint32_t gridTicks = (uint32_t)QNT_GRID_TICKS[qntGridIdx % QNT_GRID_COUNT];
+      const bool isTriplet = ((gridTicks % 3u) != 0u); // 160 (1/8T) and 80 (1/16T)
+      const uint32_t firstGrid = ((startTick + gridTicks - 1u) / gridTicks) * gridTicks;
+      const uint32_t lastGrid  = ((endTick - 1u) / gridTicks) * gridTicks;
+      const bool hasRegionGrid = (firstGrid <= lastGrid);
+
+      const uint32_t absT0 = startTick + relT0;
+      uint64_t gridIdx = ((uint64_t)absT0 + (uint64_t)(gridTicks / 2u)) / (uint64_t)gridTicks;
+      uint64_t targetTick = gridIdx * (uint64_t)gridTicks;
+      if (hasRegionGrid) {
+        if (targetTick < (uint64_t)firstGrid) {
+          targetTick = firstGrid;
+          gridIdx = targetTick / (uint64_t)gridTicks;
+        } else if (targetTick > (uint64_t)lastGrid) {
+          targetTick = lastGrid;
+          gridIdx = targetTick / (uint64_t)gridTicks;
+        }
+      }
+      if (!isTriplet && qntSwingPct > 50u && (gridIdx & 1ULL) != 0ULL) {
+        uint64_t swingOff = ((uint64_t)(qntSwingPct - 50u) * 2ULL * (uint64_t)gridTicks + 50ULL) / 100ULL;
+        targetTick += swingOff;
+      }
+      int64_t diff = (int64_t)targetTick - (int64_t)absT0;
+      int64_t blended = (int64_t)absT0 + (diff * (int64_t)qntStrengthPct + ((diff >= 0) ? 50LL : -50LL)) / 100LL;
+      int64_t maxAbsStart = (endTick > startTick + 2u) ? (int64_t)(endTick - 2u) : (int64_t)startTick;
+      int64_t clampedAbs = constrain(blended, (int64_t)startTick, maxAbsStart);
+      newRel0 = clampedAbs - (int64_t)startTick;
     } else {
       // MidiGenKind::Humanize
       if (humTimingTk > 0) {
@@ -651,6 +726,7 @@ FLASHMEM MidiGenKind midiGenModalKind() {
 FLASHMEM const char *midiGenHeaderTitle() {
   const char *tag = (genKind == MidiGenKind::Generate) ? "GEN"
                   : (genKind == MidiGenKind::Mutate)   ? "MUT"
+                  : (genKind == MidiGenKind::Quantize) ? "QNT"
                                                        : "HUM";
   snprintf(genHdrBuf, sizeof(genHdrBuf), "M%d:%s", constrain(genTrack + 1, 1, 8), tag);
   return genHdrBuf;
@@ -661,7 +737,9 @@ FLASHMEM void invalidateMidiGenModalCache() {
 }
 
 FLASHMEM static int rowColCountForCurrentModal(int row) {
-  if (row == 4) return 3; // [ SEED ]  [ REROLL ]  [ APPLY ]
+  if (row == 4) {
+    return (genKind == MidiGenKind::Quantize) ? 2 : 3; // Quantize: [RESET][APPLY]; others: [SEED][REROLL][APPLY]
+  }
   if (genKind == MidiGenKind::Generate) {
     if (row == 0) return 1; // [ TYPE ]
     if (genArch == GEN_ARCH_CHORDS)  return (row == 1) ? 3 : ((row == 2) ? 3 : 2);
@@ -672,7 +750,7 @@ FLASHMEM static int rowColCountForCurrentModal(int row) {
   if (genKind == MidiGenKind::Mutate) {
     return (row <= 1) ? 2 : 1;
   }
-  // Humanize
+  // Humanize & Quantize
   return (row == 0) ? 3 : 1;
 }
 
@@ -681,7 +759,7 @@ FLASHMEM static int activeParamRowCount() {
     return (genArch == GEN_ARCH_SAMPLER) ? 2 : 4;
   }
   if (genKind == MidiGenKind::Mutate) return 2;
-  return 1; // Humanize
+  return 1; // Humanize & Quantize
 }
 
 FLASHMEM void openMidiGenModal(MidiGenKind kind, int track, uint32_t startFrame, uint32_t endFrame) {
@@ -720,9 +798,14 @@ FLASHMEM void openMidiGenModal(MidiGenKind kind, int track, uint32_t startFrame,
     }
   }
 
-  genRow = 4; // Start cursor on [ REROLL ] so pressing EDIT immediately auditions fresh seeds!
-  genCol = 1;
-  genSeed = (uint16_t)((genSeed * 25173u + 13849u + (uint16_t)millis()) & 0xFFFFu);
+  if (kind == MidiGenKind::Quantize) {
+    genRow = 0; // Start on GRID so user can adjust GRID/STRENGTH/SWING or press PLAY to audition
+    genCol = 0;
+  } else {
+    genRow = 4; // Start cursor on [ REROLL ] so pressing EDIT immediately auditions fresh seeds!
+    genCol = 1;
+    genSeed = (uint16_t)((genSeed * 25173u + 13849u + (uint16_t)millis()) & 0xFFFFu);
+  }
   regenerateCurrentModalRegion();
 }
 
@@ -785,6 +868,7 @@ FLASHMEM void applyMidiGenModal() {
   trackEditCancel();
   uiShowToast((committed == MidiGenKind::Generate) ? "GENERATED MIDI"
             : (committed == MidiGenKind::Mutate)   ? "MUTATED MIDI"
+            : (committed == MidiGenKind::Quantize) ? "QUANTIZED MIDI"
                                                    : "HUMANIZED MIDI");
   uiForceRedraw();
 }
@@ -841,7 +925,7 @@ FLASHMEM void midiGenModalAdjust(int dx, int dy, int delta) {
   int step = (dx != 0) ? dx : (dy * 5);
 
   if (genRow == 4) {
-    if (genCol == 0) {
+    if (genKind != MidiGenKind::Quantize && genCol == 0) {
       int seedStep = (dx != 0) ? dx : (dy * 16);
       genSeed = (uint16_t)((int)genSeed + seedStep);
       regenerateCurrentModalRegion();
@@ -919,6 +1003,17 @@ FLASHMEM void midiGenModalAdjust(int dx, int dy, int delta) {
       if (genCol == 0) musicStepRoot(delta);
       else musicStepScale(delta);
     }
+  } else if (genKind == MidiGenKind::Quantize) {
+    if (genCol == 0) {
+      qntGridIdx = (uint8_t)(((int)qntGridIdx + delta + QNT_GRID_COUNT) % QNT_GRID_COUNT);
+    } else if (genCol == 1) {
+      qntStrengthPct = (uint8_t)constrain((int)qntStrengthPct + step * 5, 10, 100);
+    } else {
+      const uint32_t gTk = (uint32_t)QNT_GRID_TICKS[qntGridIdx % QNT_GRID_COUNT];
+      if ((gTk % 3u) == 0u) {
+        qntSwingPct = (uint8_t)constrain((int)qntSwingPct + step, 50, 75);
+      }
+    }
   } else {
     // Humanize
     if (genCol == 0) humTimingTk = (uint8_t)constrain((int)humTimingTk + step, 0, 35);
@@ -932,11 +1027,22 @@ FLASHMEM void midiGenModalAdjust(int dx, int dy, int delta) {
 FLASHMEM void midiGenModalEditTap() {
   if (!isMidiGenModalOpen()) return;
   if (genRow == 4) {
-    if (genCol == 1) {
-      genSeed = (uint16_t)(genSeed * 25173u + 13849u + 1u);
-      regenerateCurrentModalRegion();
-    } else if (genCol == 2) {
-      applyMidiGenModal();
+    if (genKind == MidiGenKind::Quantize) {
+      if (genCol == 0) {
+        qntGridIdx = 3;
+        qntStrengthPct = 100;
+        qntSwingPct = 50;
+        regenerateCurrentModalRegion();
+      } else if (genCol == 1) {
+        applyMidiGenModal();
+      }
+    } else {
+      if (genCol == 1) {
+        genSeed = (uint16_t)(genSeed * 25173u + 13849u + 1u);
+        regenerateCurrentModalRegion();
+      } else if (genCol == 2) {
+        applyMidiGenModal();
+      }
     }
   }
 }
@@ -944,13 +1050,24 @@ FLASHMEM void midiGenModalEditTap() {
 FLASHMEM void midiGenModalResetParam() {
   if (!isMidiGenModalOpen()) return;
   if (genRow == 4) {
-    if (genCol == 0) {
+    if (genKind == MidiGenKind::Quantize) {
+      if (genCol == 0) {
+        qntGridIdx = 3;
+        qntStrengthPct = 100;
+        qntSwingPct = 50;
+        regenerateCurrentModalRegion();
+      }
+    } else if (genCol == 0) {
       genSeed = 0x4A9Fu;
       regenerateCurrentModalRegion();
     }
     return;
   }
-  if (genKind == MidiGenKind::Mutate) {
+  if (genKind == MidiGenKind::Quantize) {
+    if (genCol == 0) qntGridIdx = 3;
+    else if (genCol == 1) qntStrengthPct = 100;
+    else qntSwingPct = 50;
+  } else if (genKind == MidiGenKind::Mutate) {
     if (genRow == 0) {
       if (genCol == 0) mutAmountPct = 25;
       else mutTarget = 0;
@@ -974,7 +1091,7 @@ FLASHMEM void midiGenModalResetParam() {
       } else if (genRow == 2) {
         if (genCol == 0) musicSetRoot(0);
         else if (genCol == 1) musicSetScale(SCALE_MAJOR);
-        else genOctave = 4;
+        else genOctave = GEN_DEFAULT_OCTAVE;
       } else {
         if (genCol == 0) progBass = true;
         else progInvMode = PERF_INV_VLEAD;
@@ -997,7 +1114,7 @@ FLASHMEM void midiGenModalResetParam() {
       } else {
         if (genCol == 0) musicSetRoot(0);
         else if (genCol == 1) musicSetScale(SCALE_MAJOR);
-        else genOctave = 4;
+        else genOctave = GEN_DEFAULT_OCTAVE;
       }
     } else if (genArch == GEN_ARCH_SAMPLER) {
       if (genCol == 0) drumFeel = 1;
@@ -1012,7 +1129,7 @@ FLASHMEM void midiGenModalResetParam() {
       } else if (genRow == 2) {
         if (genCol == 0) musicSetRoot(0);
         else if (genCol == 1) musicSetScale(SCALE_MAJOR);
-        else genOctave = 4;
+        else genOctave = GEN_DEFAULT_OCTAVE;
       } else {
         if (genCol == 0) ambSpanOct = 2;
         else if (genCol == 1) ambLength = 1;
@@ -1102,6 +1219,22 @@ FLASHMEM static void formatGenCell(int row, int col, const char *&outLbl, char *
     return;
   }
 
+  if (genKind == MidiGenKind::Quantize) {
+    if (col == 0) {
+      outLbl = "GRID";
+      snprintf(outVal, valSz, "%s", QNT_GRID_NAMES[qntGridIdx % QNT_GRID_COUNT]);
+    } else if (col == 1) {
+      outLbl = "STRENGTH";
+      snprintf(outVal, valSz, "%u%%", (unsigned)qntStrengthPct);
+    } else {
+      outLbl = "SWING";
+      const uint32_t gTk = (uint32_t)QNT_GRID_TICKS[qntGridIdx % QNT_GRID_COUNT];
+      uint8_t shownSwing = ((gTk % 3u) != 0u) ? 50u : qntSwingPct;
+      snprintf(outVal, valSz, "%u%%", (unsigned)shownSwing);
+    }
+    return;
+  }
+
   // Humanize
   if (col == 0)      { outLbl = "TIMING"; snprintf(outVal, valSz, "+/-%utk", (unsigned)humTimingTk); }
   else if (col == 1) { outLbl = "VELOC";  snprintf(outVal, valSz, "+/-%u", (unsigned)humVelSpan); }
@@ -1120,6 +1253,7 @@ FLASHMEM void drawMidiGenModal(bool full) {
     const int y0 = SY(28), h0 = SY(22);
     const char *kindStr = (genKind == MidiGenKind::Generate) ? "GENERATE"
                         : (genKind == MidiGenKind::Mutate)   ? "MUTATE"
+                        : (genKind == MidiGenKind::Quantize) ? "QUANTIZE"
                                                              : "HUMANIZE";
     char leftTxt[28];
     snprintf(leftTxt, sizeof(leftTxt), "M%d %s", constrain(genTrack + 1, 1, 8), kindStr);
@@ -1197,43 +1331,58 @@ FLASHMEM void drawMidiGenModal(bool full) {
     keepStreaming();
   }
 
-  // Band 5: [ SEED ]  [ REROLL ]  [ APPLY ] Bottom Row (y = SY(155), h = SY(24))
+  // Band 5: Bottom Action Row (y = SY(155), h = SY(24))
+  //   Quantize: [ RESET ]  [ APPLY ]
+  //   Others:   [ SEED ]  [ REROLL ]  [ APPLY ]
   {
     const int y5 = SY(155), h5 = SY(24);
-    char seedVal[12];
-    snprintf(seedVal, sizeof(seedVal), "#%04X", (unsigned)genSeed);
+    const bool isQuant = (genKind == MidiGenKind::Quantize);
+    char seedVal[12] = "";
+    if (!isQuant) {
+      snprintf(seedVal, sizeof(seedVal), "#%04X", (unsigned)genSeed);
+    }
 
-    const bool selSeed   = (genRow == 4 && genCol == 0);
-    const bool selReroll = (genRow == 4 && genCol == 1);
-    const bool selApply  = (genRow == 4 && genCol == 2);
-    const bool edSeed    = selSeed && inputEditHeld();
+    const bool sel0 = (genRow == 4 && genCol == 0);
+    const bool sel1 = (genRow == 4 && genCol == 1);
+    const bool sel2 = (genRow == 4 && genCol == 2);
+    const bool edSeed = !isQuant && sel0 && inputEditHeld();
 
     uint64_t hk = hashStr(hashInit(), seedVal);
-    hk = hashMix(hk, (uint64_t)selSeed | ((uint64_t)selReroll << 2) |
-                     ((uint64_t)selApply << 4) | ((uint64_t)edSeed << 6));
+    hk = hashMix(hk, (uint64_t)isQuant | ((uint64_t)sel0 << 1) | ((uint64_t)sel1 << 2) |
+                     ((uint64_t)sel2 << 3) | ((uint64_t)edSeed << 4));
     if (full || hk != prevGenBandKey[5]) {
       prevGenBandKey[5] = hk;
       Surface s(ovW, h5);
       s.fillRect(0, 0, ovW, h5, BG);
       const int gap = SX(4);
-      const int cellW = (ovW - 2 * gap) / 3;
-      const int x0 = 0, w0 = cellW;
-      const int x1 = cellW + gap, w1 = cellW;
-      const int x2 = 2 * (cellW + gap), w2 = ovW - x2;
+      if (isQuant) {
+        const int cellW = (ovW - gap) / 2;
+        const int x0 = 0, w0 = cellW;
+        const int x1 = cellW + gap, w1 = ovW - x1;
+        s.drawPill(x0, SY(1), w0, h5 - SY(2), "RESET",
+                   sel0 ? BG : INK, sel0 ? COLOR_WARN : PANEL, sel0 ? INK : COLOR_WARN);
+        s.drawPill(x1, SY(1), w1, h5 - SY(2), "APPLY",
+                   sel1 ? BG : INK, sel1 ? COLOR_PLAY : PANEL, sel1 ? INK : COLOR_PLAY);
+      } else {
+        const int cellW = (ovW - 2 * gap) / 3;
+        const int x0 = 0, w0 = cellW;
+        const int x1 = cellW + gap, w1 = cellW;
+        const int x2 = 2 * (cellW + gap), w2 = ovW - x2;
 
-      uint16_t sBg = selSeed ? DARK : PANEL;
-      uint16_t sBd = selSeed ? (edSeed ? ACCENT : COLOR_MIDI) : MID;
-      s.fillRect(x0, 0, w0, h5, sBd);
-      s.fillRect(x0 + 1, 1, w0 - 2, h5 - 2, sBg);
-      s.drawText(x0 + SX(4), SY(2), "SEED", selSeed ? LIGHT : DIM);
-      int svw = textWidth(seedVal);
-      s.drawText(x0 + max(SX(4), w0 - SX(4) - svw), SY(12), seedVal, selSeed ? INK : COLOR_MIDI);
+        uint16_t sBg = sel0 ? DARK : PANEL;
+        uint16_t sBd = sel0 ? (edSeed ? ACCENT : COLOR_MIDI) : MID;
+        s.fillRect(x0, 0, w0, h5, sBd);
+        s.fillRect(x0 + 1, 1, w0 - 2, h5 - 2, sBg);
+        s.drawText(x0 + SX(4), SY(2), "SEED", sel0 ? LIGHT : DIM);
+        int svw = textWidth(seedVal);
+        s.drawText(x0 + max(SX(4), w0 - SX(4) - svw), SY(12), seedVal, sel0 ? INK : COLOR_MIDI);
 
-      s.drawPill(x1, SY(1), w1, h5 - SY(2), "REROLL",
-                 selReroll ? BG : INK, selReroll ? COLOR_WARN : PANEL, selReroll ? INK : COLOR_WARN);
+        s.drawPill(x1, SY(1), w1, h5 - SY(2), "REROLL",
+                   sel1 ? BG : INK, sel1 ? COLOR_WARN : PANEL, sel1 ? INK : COLOR_WARN);
 
-      s.drawPill(x2, SY(1), w2, h5 - SY(2), "APPLY",
-                 selApply ? BG : INK, selApply ? COLOR_PLAY : PANEL, selApply ? INK : COLOR_PLAY);
+        s.drawPill(x2, SY(1), w2, h5 - SY(2), "APPLY",
+                   sel2 ? BG : INK, sel2 ? COLOR_PLAY : PANEL, sel2 ? INK : COLOR_PLAY);
+      }
       s.blit(ovX, y5);
     }
   }

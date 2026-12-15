@@ -588,10 +588,6 @@ def verify_dma_and_storage_source_invariants():
         and all(op in track_edit_cpp for op in (
             '"SET PUNCH/LOOP REGION"',
             '"QUANTIZE"',
-            '"4th"',
-            '"8th"',
-            '"16th"',
-            '"32nd"',
             '"COPY"',
             '"CUT"',
             '"PASTE"',
@@ -606,7 +602,7 @@ def verify_dma_and_storage_source_invariants():
             '"EXPORT AUDIO CLIP"',
             '"LOAD AUDIO CLIP"',
         ))
-        and "QUANT_REVEAL_MS = 1500" in track_edit_cpp
+        and "openMidiGenModal(MidiGenKind::Quantize," in track_edit_cpp
         and "twoBarsAfterFrame(" in track_edit_cpp
         and "twoBarsBeforeFrame(" in track_edit_cpp
         and "maxStartOneMsBeforeEnd(" in track_edit_cpp
@@ -628,7 +624,7 @@ def verify_dma_and_storage_source_invariants():
         and "drawTrackEditOverlay(" in ui_cpp
         and "trackEditEnter(" in input_cpp
         and "trackEditToggleEndpoint(" in input_cpp,
-        "Modular Track Edit Mode (SET PUNCH REGION, MIDI QUANTIZE 4th/8th/16th/32nd, COPY, CUT, PASTE, DUPL, DEL) with +/-2 bar auto-adjust and SD temp clipboard is configured",
+        "Modular Track Edit Mode (SET PUNCH REGION, MIDI QUANTIZE modal, COPY, CUT, PASTE, DUPL, DEL) with +/-2 bar auto-adjust and SD temp clipboard is configured",
     )
 
     page_midi_cpp = (SRC_DIR / "page_midi.cpp").read_text(encoding="utf-8")
@@ -740,7 +736,7 @@ def verify_dma_and_storage_source_invariants():
         "Instrument Editor merges Specific & General controls into one scrollable page (no OPT double-tap toggle) with 8-voice polyphony/inst (32 global), AMP/FLT, and 7-slot FX (DRV->CHOR->DLAY->RVRB->TAPE->COMP)",
     )
 
-    # 1q. Sampler Instrument (4-Octave C3..B6 Keyboard, PRESS: STOP/ONCE/REP/REPTHRU, SD WAV Browser & Streaming)
+    # 1q. Sampler Instrument (4-Octave C2..B5 Keyboard, PRESS: STOP/ONCE/REP/REPTHRU, SD WAV Browser & Streaming)
     inst_sampler_h = (SRC_DIR / "inst_sampler.h").read_text(encoding="utf-8")
     inst_sampler_cpp = (SRC_DIR / "inst_sampler.cpp").read_text(encoding="utf-8")
     check(
@@ -749,7 +745,7 @@ def verify_dma_and_storage_source_invariants():
         and "SAMPLER_NUM_KEYS = 48" in inst_sampler_h
         and "SAMPLER_BASE_NOTE = 36" in inst_sampler_h
         and all(pm in inst_sampler_cpp for pm in ('"STOP"', '"ONCE"', '"REP"', '"REPTHRU"'))
-        and all(kn in inst_sampler_cpp for kn in ('"C3"', '"B3"', '"C4"', '"B4"', '"C5"', '"B5"', '"C6"', '"B6"'))
+        and all(kn in inst_sampler_cpp for kn in ('"C2"', '"B2"', '"C3"', '"B3"', '"C4"', '"B4"', '"C5"', '"B5"'))
         and "instSamplerEngine()" in inst_sampler_cpp
         and "drawSamplerKeyboard(" in page_inst_edit_cpp
         and "drawSamplerPressAndKeyStatus(" in page_inst_edit_cpp
@@ -758,7 +754,7 @@ def verify_dma_and_storage_source_invariants():
         and "isSamplerBrowserOpen()" in input_cpp
         and "samplerServiceStreams()" in storage_cpp
         and ("uint8_t rawBuf[512];" in inst_sampler_cpp or "storageSharedChunkBuf()" in inst_sampler_cpp),
-        "Sampler instrument defines 48-key (C3..B6) scrollable horizontal keyboard, PRESS toggle (STOP/ONCE/REP/REPTHRU), SD WAV browser, and RAM1-staged streaming",
+        "Sampler instrument defines 48-key (C2..B5) scrollable horizontal keyboard, PRESS toggle (STOP/ONCE/REP/REPTHRU), SD WAV browser, and RAM1-staged streaming",
     )
 
     midi_perf_cpp = (SRC_DIR / "midi_perf.cpp").read_text(encoding="utf-8")
@@ -1152,7 +1148,9 @@ def verify_dma_and_storage_source_invariants():
         and "processAudioTrackAuxSample(" in engine_cpp
         and "AUD_PMODE_COUNT    = 5" in app_h
         and "cycleAudioParamMode()" in input_cpp
-        and all(lbl in page_audio_cpp for lbl in ('"DRV"', '"CHR"', '"DLY"', '"DFB"', '"RVB"', '"TAP"', '"COMP"'))
+        and all(lbl in page_audio_cpp for lbl in ('"DRV"', '"CHR"', '"DLY"', '"RVB"', '"TAP"', '"COMP"'))
+        and "delayFbBoxLabel(true)" in page_audio_cpp
+        and '"DFB"' in master_fx_cpp
         and "overview[2] == 0xF1" in storage_cpp
         and "anyAudioTrackDelayOrReverbActive()" in storage_cpp
         and "MIDI_TGT_AUD_FX_BASE" in midi_map_h
@@ -1245,6 +1243,39 @@ def verify_dma_and_storage_source_invariants():
         and "tunerRefRatio()" in inst_sf2_cpp
         and "z.scaleTuning > 0u" in inst_sf2_cpp,
         "Phase 1 invariants (P1.1 per-inst Tape/Comp & weighted Aux, P1.2 Input FX parity & badge, P1.3 Generator preview restore, P1.4 MIDI legato overlap resolution, P1.5 live A4 REF tuning) are enforced",
+    )
+
+    # 1ad. Phase 3 Music Theory Alignment & Composition Enhancements (P3.1-P3.7)
+    music_scale_cpp = (SRC_DIR / "music_scale.cpp").read_text(encoding="utf-8")
+    midi_gen_h = (SRC_DIR / "midi_gen.h").read_text(encoding="utf-8")
+    app_cpp = (SRC_DIR / "app.cpp").read_text(encoding="utf-8")
+    check(
+        "int oct = ((int)n / 12) - 1;" in music_scale_cpp
+        and "PERF_DEFAULT_OCTAVE = 3" in midi_perf_cpp
+        and "baseMidi = (startOct + 1) * 12;" in midi_perf_cpp
+        and "GEN_DEFAULT_OCTAVE = 3" in midi_gen_cpp
+        and '{9,  3, 6, 10, 5, "vio"}' in music_scale_cpp
+        and "resolveBorrowed9thNote(" in music_scale_cpp
+        and "PSET_TIME_SIG" in app_h
+        and '"TIME SIGNATURE"' in page_song_cpp
+        and "emitByte(0xFF) || !emitByte(0x58)" in midi_seq_cpp
+        and "Quantize = 4" in midi_gen_h
+        and "MidiGenKind::Quantize" in midi_gen_cpp
+        and all(q in midi_gen_cpp for q in ('"1/4"', '"1/8"', '"1/8T"', '"1/16"', '"1/16T"', '"1/32"'))
+        and "STEP_ADV_COUNT = 10" in page_midi_cpp
+        and all(lbl in page_midi_cpp for lbl in ('"1/16T"', '"1/8T"', '"1/4T"'))
+        and "isPunchBarBeatMode()" in app_cpp
+        and "enum DelaySubdiv : uint8_t" in master_fx_h
+        and "delayFbBoxLabel(" in master_fx_h
+        and "syncDelayTempoBpm(" in master_fx_cpp
+        and "delayMinGateBlocks(" in master_fx_cpp
+        and "SAMPLER_MAX_CHOKE_GROUP = 4" in inst_sampler_h
+        and "samplerChokeNib" in inst_sampler_cpp
+        and '"SCH1"' in inst_sampler_cpp
+        and '"SC1H"' in inst_sampler_cpp
+        and "chokedVoiceMask" in instruments_h
+        and "chokedVoiceMask" in instruments_cpp,
+        "Phase 3 invariants (P3.1 Scientific Pitch C4=60, P3.2-P3.4 harmony/modal fixes, P3.5 per-song time signatures + SMF 0xFF 0x58, P3.6 triplet grids & QUANTIZE modal, P3.7a BPM bar-loop rescale, P3.7b tempo-synced BBD delay, P3.7c Sampler choke groups) are enforced",
     )
 
 

@@ -158,6 +158,7 @@ struct FmInstEnvRates {
 extern const SinLutTable sinLut;
 extern uint32_t instNoiseRng;
 extern FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
+extern uint32_t chokedVoiceMask; // Bitmask of voices[0..31] currently in 64-sample linear choke fadeout
 
 static inline const FmInstEnvRates &instCachedEnvRates(int instIdx) {
   uint32_t u = (uint32_t)instIdx;

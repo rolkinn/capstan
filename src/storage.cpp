@@ -44,6 +44,98 @@ static char lastActiveSongName[MAX_SONG_NAME_LEN + 1] = "";
 static bool songSaved = false;
 static bool songDirty = false;
 
+struct TimeSigDef {
+  uint8_t num;
+  uint8_t den;
+  uint8_t barEighths;
+  uint8_t pulseEighths;
+  const char *label;
+};
+
+PROGMEM static const TimeSigDef TIME_SIG_TABLE[NUM_TIME_SIGS] = {
+  { 2, 4,  4, 2, "2/4"  },
+  { 3, 4,  6, 2, "3/4"  },
+  { 4, 4,  8, 2, "4/4"  },
+  { 5, 4, 10, 2, "5/4"  },
+  { 6, 4, 12, 2, "6/4"  },
+  { 7, 4, 14, 2, "7/4"  },
+  { 3, 8,  3, 1, "3/8"  },
+  { 5, 8,  5, 1, "5/8"  },
+  { 6, 8,  6, 3, "6/8"  },
+  { 7, 8,  7, 1, "7/8"  },
+  { 9, 8,  9, 3, "9/8"  },
+  {12, 8, 12, 3, "12/8" }
+};
+
+static uint8_t gSongTimeSigIdx = DEFAULT_TIME_SIG_IDX;
+
+FLASHMEM uint8_t songTimeSigIndex() {
+  return gSongTimeSigIdx;
+}
+
+FLASHMEM void setSongTimeSigIndex(int idx, bool markDirty) {
+  int next = idx % (int)NUM_TIME_SIGS;
+  if (next < 0) next += (int)NUM_TIME_SIGS;
+  const TimeSigDef &td = TIME_SIG_TABLE[next];
+  bool changed = (gSongTimeSigIdx != (uint8_t)next);
+  gSongTimeSigIdx = (uint8_t)next;
+  uint32_t irq = saveIrq();
+  transport.barEighths = td.barEighths;
+  transport.metroPulseEighths = td.pulseEighths;
+  restoreIrq(irq);
+  if (changed && markDirty) {
+    markSongDirty();
+  }
+}
+
+FLASHMEM void stepSongTimeSig(int delta) {
+  if (delta == 0) return;
+  setSongTimeSigIndex((int)gSongTimeSigIdx + delta, true);
+}
+
+FLASHMEM const char *songTimeSigLabel(int idx) {
+  int i = (idx < 0) ? (int)gSongTimeSigIdx : (idx % (int)NUM_TIME_SIGS);
+  if (i < 0) i += (int)NUM_TIME_SIGS;
+  return TIME_SIG_TABLE[i].label;
+}
+
+FLASHMEM uint8_t songTimeSigNum() {
+  return TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].num;
+}
+
+FLASHMEM uint8_t songTimeSigDen() {
+  return TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].den;
+}
+
+FLASHMEM uint8_t songTimeSigBarEighths() {
+  return TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].barEighths;
+}
+
+FLASHMEM uint8_t songTimeSigPulseEighths() {
+  return TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].pulseEighths;
+}
+
+FLASHMEM uint8_t songTimeSigPulsesPerBar() {
+  const TimeSigDef &td = TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS];
+  return (uint8_t)max(1, (int)td.barEighths / max(1, (int)td.pulseEighths));
+}
+
+FLASHMEM int32_t songTimeSigSub32PerBar() {
+  return (int32_t)TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].barEighths * 4;
+}
+
+FLASHMEM int32_t songTimeSigSub32PerPulse() {
+  return (int32_t)TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].pulseEighths * 4;
+}
+
+FLASHMEM uint32_t songTimeSigBarTicks() {
+  return (uint32_t)TIME_SIG_TABLE[gSongTimeSigIdx % NUM_TIME_SIGS].barEighths * (MIDI_PPQN / 2u);
+}
+
+FLASHMEM uint32_t songOneBarFrames(float curBpm) {
+  return max(1u, midiTicksToFrames(songTimeSigBarTicks(), curBpm));
+}
+
 FLASHMEM void markSongDirty() {
   if (isPresetEditSessionActive() && recording.mode == Recording::Idle) return;
   songDirty = true;
@@ -269,7 +361,7 @@ FLASHMEM void storageForget() {
 }
 
 FLASHMEM uint32_t songMaxFrames() {
-  uint32_t minSpan = beatsToFrames(16 * BEATS_PER_BAR, bpm); // at least 16 bars visible
+  uint32_t minSpan = max(1u, midiTicksToFrames(16u * songTimeSigBarTicks(), bpm)); // at least 16 bars visible
   uint32_t m = max(minSpan, transport.tapeFrame + SAMPLE_RATE_HZ * 4);
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     if (tracks[t].recordedFrames > m) m = tracks[t].recordedFrames;
@@ -1291,10 +1383,12 @@ FLASHMEM static void resetSongToDefaults() {
   ps.countInBeats = 4;
   ps.punchEnabled = false;
   ps.punchInFrame = 0;
-  ps.punchOutFrame = beatsToFrames(4 * BEATS_PER_BAR, DEFAULT_BPM);
+  setSongTimeSigIndex(DEFAULT_TIME_SIG_IDX, false);
+  ps.punchOutFrame = midiTicksToFrames(4u * songTimeSigBarTicks(), DEFAULT_BPM);
   ps.masterChorus = 0;
   ps.masterDelay = 0;
   ps.masterDelayFeedback = 0;
+  setDelaySubdiv(DLY_SUBDIV_FREE, DEFAULT_BPM, true);
   ps.masterReverb = 0;
   ps.masterTape = 0;
   ps.masterComp = 0;
@@ -1770,8 +1864,14 @@ FLASHMEM bool saveSongAs(const char *newName) {
   sp.masterEqMidFreqEnc  = (uint8_t)(constrain((int)eq.midFreqIdx, 0, (int)MASTER_EQ_MID_FREQ_MAX_IDX) + 1);
   sp.masterEqHighHalfDb  = eq.highHalfDb;
   sp.masterEqHighFreqEnc = (uint8_t)(constrain((int)eq.highFreqIdx, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX) + 1);
-  sp.musicRootEnc        = (uint8_t)((musicRoot() % MUSIC_NUM_ROOTS) + 1);
-  sp.musicScaleEnc       = (uint8_t)((musicScale() % MUSIC_NUM_SCALES) + 1);
+  const uint8_t rootNib = (uint8_t)(((musicRoot() % MUSIC_NUM_ROOTS) + 1) & 0x0Fu);
+  const uint8_t tsNib   = (songTimeSigIndex() == DEFAULT_TIME_SIG_IDX)
+                              ? 0u
+                              : (uint8_t)((songTimeSigIndex() + 1u) & 0x0Fu);
+  sp.musicRootEnc        = (uint8_t)(rootNib | (tsNib << 4));
+  const uint8_t sclNib  = (uint8_t)(((musicScale() % MUSIC_NUM_SCALES) + 1) & 0x0Fu);
+  const uint8_t dlyNib  = (uint8_t)(getDelaySubdiv() & 0x0Fu);
+  sp.musicScaleEnc       = (uint8_t)(sclNib | (dlyNib << 4));
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     const Track &tr = tracks[t];
     DiskAudioTrackV3 &dst = sp.audio[t];
@@ -1878,6 +1978,7 @@ FLASHMEM bool loadSongByName(const char *name) {
   bool mutedFlags[NUM_AUDIO_TRACKS] = {};
   bool loadedDiskSong = false;
 
+  uint8_t loadedDelaySubdiv = DLY_SUBDIV_FREE;
   if (const DiskSongV3 *spPtr = readDiskSongFromFolder(clean)) {
     const DiskSongV3 &sp = *spPtr;
     loadedDiskSong = true;
@@ -1944,17 +2045,27 @@ FLASHMEM bool loadSongByName(const char *name) {
                          ? MASTER_EQ_HIGH_FREQ_DEF_IDX
                          : (uint8_t)constrain((int)sp.masterEqHighFreqEnc - 1, 0, (int)MASTER_EQ_HIGH_FREQ_MAX_IDX);
     setMasterEqParams(eq, true);
-    int loadedRoot  = (sp.musicRootEnc == 0)
+    const uint8_t rawRoot = (uint8_t)(sp.musicRootEnc & 0x0Fu);
+    const uint8_t rawTs   = (uint8_t)((sp.musicRootEnc >> 4) & 0x0Fu);
+    const uint8_t rawScl  = (uint8_t)(sp.musicScaleEnc & 0x0Fu);
+    const uint8_t rawDly  = (uint8_t)((sp.musicScaleEnc >> 4) & 0x0Fu);
+    int loadedRoot  = (rawRoot == 0)
                           ? 0
-                          : constrain((int)sp.musicRootEnc - 1, 0, (int)MUSIC_NUM_ROOTS - 1);
-    int loadedScale = (sp.musicScaleEnc == 0)
+                          : constrain((int)rawRoot - 1, 0, (int)MUSIC_NUM_ROOTS - 1);
+    int loadedScale = (rawScl == 0)
                           ? (int)SCALE_MAJOR
-                          : constrain((int)sp.musicScaleEnc - 1, 0, (int)MUSIC_NUM_SCALES - 1);
+                          : constrain((int)rawScl - 1, 0, (int)MUSIC_NUM_SCALES - 1);
+    int loadedTs    = (rawTs == 0 || rawTs > NUM_TIME_SIGS)
+                          ? (int)DEFAULT_TIME_SIG_IDX
+                          : ((int)rawTs - 1);
+    loadedDelaySubdiv = (rawDly < (uint8_t)DLY_SUBDIV_COUNT) ? rawDly : (uint8_t)DLY_SUBDIV_FREE;
     musicSetRoot(loadedRoot, false);
     musicSetScale(loadedScale, false);
+    setSongTimeSigIndex(loadedTs, false);
   }
 
   ps.bpm = constrain(ps.bpm, MIN_BPM, MAX_BPM);
+  setDelaySubdiv(loadedDelaySubdiv, ps.bpm, true);
   if ((uint8_t)ps.clockSource > (uint8_t)ClockSource::ExternalTrs) {
     ps.clockSource = ClockSource::Internal;
   }
@@ -3600,8 +3711,10 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
     transport.mode = TransportMode::WaitThreshold;
     transport.running = false;
   } else if (countIn && songSettings().countInBeats > 0) {
-    transport.countInTotalBeats = songSettings().countInBeats;
-    transport.countInRemainingBeats = songSettings().countInBeats;
+    int countInBars = constrain(((int)songSettings().countInBeats + 3) / 4, 1, 4);
+    int totalPulses = countInBars * (int)songTimeSigPulsesPerBar();
+    transport.countInTotalBeats = totalPulses;
+    transport.countInRemainingBeats = totalPulses;
     transport.mode = TransportMode::CountIn;
     transport.running = false;
   } else {

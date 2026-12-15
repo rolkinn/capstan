@@ -1,4 +1,4 @@
-// inst_sampler.cpp — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C3..B6)
+// inst_sampler.cpp — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C2..B5)
 #include "inst_sampler.h"
 #include "sampler_file_pool.h"
 #include "midi_seq.h"
@@ -21,17 +21,17 @@ PROGMEM static const char SAMPLER_PRESS_NAMES[NUM_SAMPLER_PRESS_MODES][8] = {
 };
 
 PROGMEM static const char SAMPLER_KEY_NAMES[SAMPLER_NUM_KEYS][4] = {
+  "C2",  "C#2", "D2",  "D#2", "E2",  "F2",  "F#2", "G2",  "G#2", "A2",  "A#2", "B2",
   "C3",  "C#3", "D3",  "D#3", "E3",  "F3",  "F#3", "G3",  "G#3", "A3",  "A#3", "B3",
   "C4",  "C#4", "D4",  "D#4", "E4",  "F4",  "F#4", "G4",  "G#4", "A4",  "A#4", "B4",
-  "C5",  "C#5", "D5",  "D#5", "E5",  "F5",  "F#5", "G5",  "G#5", "A5",  "A#5", "B5",
-  "C6",  "C#6", "D6",  "D#6", "E6",  "F6",  "F#6", "G6",  "G#6", "A6",  "A#6", "B6"
+  "C5",  "C#5", "D5",  "D#5", "E5",  "F5",  "F#5", "G5",  "G#5", "A5",  "A#5", "B5"
 };
 
 PROGMEM static const char SAMPLER_KEY_SHORT[SAMPLER_NUM_KEYS][3] = {
+  "C2", "C#", "D2", "D#", "E2", "F2", "F#", "G2", "G#", "A2", "A#", "B2",
   "C3", "C#", "D3", "D#", "E3", "F3", "F#", "G3", "G#", "A3", "A#", "B3",
   "C4", "C#", "D4", "D#", "E4", "F4", "F#", "G4", "G#", "A4", "A#", "B4",
-  "C5", "C#", "D5", "D#", "E5", "F5", "F#", "G5", "G#", "A5", "A#", "B5",
-  "C6", "C#", "D6", "D#", "E6", "F6", "F#", "G6", "G#", "A6", "A#", "B6"
+  "C5", "C#", "D5", "D#", "E5", "F5", "F#", "G5", "G#", "A5", "A#", "B5"
 };
 
 PROGMEM static const uint8_t SAMPLER_BLACK_KEY[12] = {
@@ -75,6 +75,7 @@ static uint64_t samplerFailedMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerRandomMask[NUM_INSTRUMENTS] = {};
 static uint64_t samplerMultiRandMask[NUM_INSTRUMENTS] = {};
 static int8_t samplerPadKey[NUM_INSTRUMENTS][SAMPLER_NUM_6PAD_BTNS];
+static uint8_t samplerChokeNib[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS / 2] = {}; // nibble-packed 0..4 per key (192 B DTCM)
 
 // Pre-indexed per-key "<stem>*.wav" randomize pool (zero trigger-time directory scans or header parses)
 static constexpr int SAMPLER_MAX_RAND_GROUPS   = 24;
@@ -1849,6 +1850,11 @@ FLASHMEM static void spillClipboardIfSlot(int instIdx) {
       uint64_t randStage = samplerRandomMask[instIdx];
       ok = (f.write(&randStage, sizeof(randStage)) == (int)sizeof(randStage));
     }
+    if (ok) {
+      uint8_t chokeStage[SAMPLER_NUM_KEYS / 2];
+      memcpy(chokeStage, samplerChokeNib[instIdx], sizeof(chokeStage));
+      ok = (f.write(chokeStage, sizeof(chokeStage)) == (int)sizeof(chokeStage));
+    }
     f.close();
     clipboardSamplerSrcSlot = ok ? -2 : -1;
   } else {
@@ -1866,6 +1872,8 @@ FLASHMEM bool samplerAssignSample(int instIdx, int keyIdx, const char *fullOrRel
     samplerFiles.clearKey(instIdx, keyIdx);
     samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
     samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
+    uint8_t &cb = samplerChokeNib[instIdx][keyIdx >> 1];
+    cb = (keyIdx & 1) ? (uint8_t)(cb & 0x0Fu) : (uint8_t)(cb & 0xF0u);
     freeKeyRandGroup(instIdx, keyIdx);
     return true;
   }
@@ -1931,6 +1939,8 @@ FLASHMEM void samplerClearKey(int instIdx, int keyIdx) {
   samplerFiles.clearKey(instIdx, keyIdx);
   samplerPopulatedMask[instIdx] &= ~(1ULL << keyIdx);
   samplerRandomMask[instIdx] &= ~(1ULL << keyIdx);
+  uint8_t &cb = samplerChokeNib[instIdx][keyIdx >> 1];
+  cb = (keyIdx & 1) ? (uint8_t)(cb & 0x0Fu) : (uint8_t)(cb & 0xF0u);
   freeKeyRandGroup(instIdx, keyIdx);
 }
 
@@ -2061,6 +2071,28 @@ FLASHMEM bool samplerClearKey6Pad(int instIdx, int keyIdx) {
   return cleared;
 }
 
+uint8_t samplerGetKeyChokeGroup(int instIdx, int keyIdx) {
+  if ((unsigned)instIdx >= (unsigned)NUM_INSTRUMENTS || (unsigned)keyIdx >= (unsigned)SAMPLER_NUM_KEYS) {
+    return 0u;
+  }
+  uint8_t b = samplerChokeNib[instIdx][keyIdx >> 1];
+  uint8_t g = (keyIdx & 1) ? (uint8_t)((b >> 4) & 0x0Fu) : (uint8_t)(b & 0x0Fu);
+  return (g <= SAMPLER_MAX_CHOKE_GROUP) ? g : 0u;
+}
+
+FLASHMEM void samplerSetKeyChokeGroup(int instIdx, int keyIdx, uint8_t group) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  if (keyIdx < 0 || keyIdx >= SAMPLER_NUM_KEYS) return;
+  spillClipboardIfSlot(instIdx);
+  uint8_t g = (group <= SAMPLER_MAX_CHOKE_GROUP) ? group : 0u;
+  uint8_t &b = samplerChokeNib[instIdx][keyIdx >> 1];
+  if (keyIdx & 1) {
+    b = (uint8_t)((b & 0x0Fu) | (g << 4));
+  } else {
+    b = (uint8_t)((b & 0xF0u) | g);
+  }
+}
+
 FLASHMEM void samplerRemoveClipboardFile() {
   if (clipboardSamplerSrcSlot == -2) {
     clipboardSamplerSrcSlot = -1;
@@ -2079,6 +2111,7 @@ FLASHMEM void samplerResetAll() {
   samplerFiles.clearAll();
   memset(samplerPopulatedMask, 0, sizeof(samplerPopulatedMask));
   memset(samplerPadKey, 0xFF, sizeof(samplerPadKey));
+  memset(samplerChokeNib, 0, sizeof(samplerChokeNib));
   resetAllRandGroups();
   clipboardSamplerSrcSlot = -1;
   samplerRemoveClipboardFile();
@@ -2094,6 +2127,7 @@ FLASHMEM void samplerClearSlot(int instIdx) {
   samplerPopulatedMask[instIdx] = 0;
   samplerRandomMask[instIdx] = 0;
   memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
+  memset(samplerChokeNib[instIdx], 0, sizeof(samplerChokeNib[instIdx]));
 }
 
 FLASHMEM void samplerCopySlot(int instIdx) {
@@ -2115,12 +2149,14 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
       samplerPopulatedMask[instIdx] = samplerPopulatedMask[clipboardSamplerSrcSlot];
       samplerRandomMask[instIdx] = samplerRandomMask[clipboardSamplerSrcSlot];
       memcpy(samplerPadKey[instIdx], samplerPadKey[clipboardSamplerSrcSlot], sizeof(samplerPadKey[instIdx]));
+      memcpy(samplerChokeNib[instIdx], samplerChokeNib[clipboardSamplerSrcSlot], sizeof(samplerChokeNib[instIdx]));
     }
     rebuildSlotRandGroups(instIdx);
   } else if (clipboardSamplerSrcSlot == -2) {
     memset(samplerKeyDirIdx[instIdx], 0xFF, sizeof(samplerKeyDirIdx[instIdx]));
     samplerFiles.clearSlot(instIdx);
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
+    memset(samplerChokeNib[instIdx], 0, sizeof(samplerChokeNib[instIdx]));
     samplerRandomMask[instIdx] = 0;
     bool filePoolOverflow = false;
     FsFile f = SD.sdfs.open(CLIP_SAMPLER_PATH, O_RDONLY);
@@ -2150,6 +2186,10 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
       if (f.read(&randStage, sizeof(randStage)) == (int)sizeof(randStage)) {
         samplerRandomMask[instIdx] = randStage;
       }
+      uint8_t chokeStage[SAMPLER_NUM_KEYS / 2];
+      if (f.read(chokeStage, sizeof(chokeStage)) == (int)sizeof(chokeStage)) {
+        memcpy(samplerChokeNib[instIdx], chokeStage, sizeof(chokeStage));
+      }
       f.close();
     }
     rebuildSamplerSlotMask(instIdx);
@@ -2165,6 +2205,7 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
     samplerPopulatedMask[instIdx] = 0;
     samplerRandomMask[instIdx] = 0;
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
+    memset(samplerChokeNib[instIdx], 0, sizeof(samplerChokeNib[instIdx]));
   }
 }
 
@@ -3049,6 +3090,134 @@ FLASHMEM bool samplerLoadRandomSingleInstData(FsFile &f, int instIdx) {
   return true;
 }
 
+struct DiskSamplerChokeSongChunk {
+  char magic[4];       // "SCH1"
+  uint16_t version;    // 1
+  uint8_t numInst;     // NUM_INSTRUMENTS (8)
+  uint8_t bytesPerInst; // SAMPLER_NUM_KEYS / 2 (24)
+  uint8_t chokeNib[NUM_INSTRUMENTS][SAMPLER_NUM_KEYS / 2];
+};
+
+struct DiskSamplerChokeSingleChunk {
+  char magic[4];       // "SC1H"
+  uint16_t version;    // 1
+  uint8_t bytesPerInst; // SAMPLER_NUM_KEYS / 2 (24)
+  uint8_t reserved;
+  uint8_t chokeNib[SAMPLER_NUM_KEYS / 2];
+};
+
+FLASHMEM static uint8_t clampChokePairByte(uint8_t raw) {
+  uint8_t lo = raw & 0x0Fu;
+  uint8_t hi = (raw >> 4) & 0x0Fu;
+  if (lo > SAMPLER_MAX_CHOKE_GROUP) lo = 0u;
+  if (hi > SAMPLER_MAX_CHOKE_GROUP) hi = 0u;
+  return (uint8_t)(lo | (hi << 4));
+}
+
+FLASHMEM bool samplerSaveChokeSongData(FsFile &f) {
+  if (!f.isOpen()) return false;
+  bool anyChoke = false;
+  for (int i = 0; i < NUM_INSTRUMENTS && !anyChoke; i++) {
+    if ((InstType)fmSynthPatch(i).type != InstType::Sampler) continue;
+    for (int b = 0; b < SAMPLER_NUM_KEYS / 2; b++) {
+      if (samplerChokeNib[i][b] != 0u) {
+        anyChoke = true;
+        break;
+      }
+    }
+  }
+  if (!anyChoke) return true;
+
+  DiskSamplerChokeSongChunk rec{};
+  memcpy(rec.magic, "SCH1", 4);
+  rec.version = 1;
+  rec.numInst = (uint8_t)NUM_INSTRUMENTS;
+  rec.bytesPerInst = (uint8_t)(SAMPLER_NUM_KEYS / 2);
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if ((InstType)fmSynthPatch(i).type == InstType::Sampler) {
+      for (int b = 0; b < SAMPLER_NUM_KEYS / 2; b++) {
+        rec.chokeNib[i][b] = clampChokePairByte(samplerChokeNib[i][b]);
+      }
+    }
+  }
+  return f.write(&rec, sizeof(rec)) == (int)sizeof(rec);
+}
+
+FLASHMEM bool samplerLoadChokeSongData(FsFile &f) {
+  memset(samplerChokeNib, 0, sizeof(samplerChokeNib));
+  if (!f.isOpen()) return false;
+
+  uint64_t startPos = f.curPosition();
+  DiskSamplerChokeSongChunk rec{};
+  int hdrRd = f.read(&rec, 8);
+  if (hdrRd < 8 || memcmp(rec.magic, "SCH1", 4) != 0 || rec.version != 1) {
+    if (hdrRd > 0) f.seekSet(startPos);
+    return true;
+  }
+
+  const int instCnt = min((int)rec.numInst, NUM_INSTRUMENTS);
+  const int bpi = (int)rec.bytesPerInst;
+  const int copyBytes = min(bpi, SAMPLER_NUM_KEYS / 2);
+  for (int i = 0; i < (int)rec.numInst; i++) {
+    uint8_t rowBuf[32] = {};
+    int readPos = 0;
+    while (readPos < bpi) {
+      int step = min((int)sizeof(rowBuf), bpi - readPos);
+      if (f.read(rowBuf, step) != step) return true;
+      if (i < instCnt && readPos == 0 && (InstType)fmSynthPatch(i).type == InstType::Sampler) {
+        for (int b = 0; b < min(step, copyBytes); b++) {
+          samplerChokeNib[i][b] = clampChokePairByte(rowBuf[b]);
+        }
+      }
+      readPos += step;
+    }
+  }
+  return true;
+}
+
+FLASHMEM bool samplerSaveChokeSingleInstData(FsFile &f, int instIdx) {
+  if (!f.isOpen() || instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+  bool anyChoke = false;
+  for (int b = 0; b < SAMPLER_NUM_KEYS / 2; b++) {
+    if (samplerChokeNib[instIdx][b] != 0u) {
+      anyChoke = true;
+      break;
+    }
+  }
+  if (!anyChoke) return true;
+
+  DiskSamplerChokeSingleChunk rec{};
+  memcpy(rec.magic, "SC1H", 4);
+  rec.version = 1;
+  rec.bytesPerInst = (uint8_t)(SAMPLER_NUM_KEYS / 2);
+  rec.reserved = 0;
+  for (int b = 0; b < SAMPLER_NUM_KEYS / 2; b++) {
+    rec.chokeNib[b] = clampChokePairByte(samplerChokeNib[instIdx][b]);
+  }
+  return f.write(&rec, sizeof(rec)) == (int)sizeof(rec);
+}
+
+FLASHMEM bool samplerLoadChokeSingleInstData(FsFile &f, int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return false;
+  memset(samplerChokeNib[instIdx], 0, sizeof(samplerChokeNib[instIdx]));
+  if (!f.isOpen()) return false;
+  if ((InstType)fmSynthPatch(instIdx).type != InstType::Sampler) return true;
+
+  uint64_t startPos = f.curPosition();
+  DiskSamplerChokeSingleChunk rec{};
+  int rd = f.read(&rec, sizeof(rec));
+  if (rd != (int)sizeof(rec) || memcmp(rec.magic, "SC1H", 4) != 0 || rec.version != 1) {
+    if (rd > 0) f.seekSet(startPos);
+    return true;
+  }
+  int copyBytes = min((int)rec.bytesPerInst, SAMPLER_NUM_KEYS / 2);
+  for (int b = 0; b < copyBytes; b++) {
+    samplerChokeNib[instIdx][b] = clampChokePairByte(rec.chokeNib[b]);
+  }
+  return true;
+}
+
 // ============================================================================
 // SD Card Sample Browser Modal Implementation (32-Entry Sliding Window)
 // ============================================================================
@@ -3501,9 +3670,11 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
   }
 
   SamplerStream &st = samplerStreams[sIdx];
+  const uint32_t vBit = 1u << (st.voiceIdx & 31u);
   if (!st.active || st.generation != sGen) {
     v.active = false;
     v.ampStage = EnvStage::Idle;
+    chokedVoiceMask &= ~vBit;
     return;
   }
 
@@ -3518,7 +3689,23 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
   int startIdx = (v.startSampleOffset < (uint8_t)numFrames) ? (int)v.startSampleOffset : 0;
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
-    if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
+    if (__builtin_expect((chokedVoiceMask & vBit) != 0u, 0)) {
+      v.fltAmt = er.fltAmt;
+      instAdvanceEnvelope(v.fltStage, v.fltEnv,
+                          er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
+      v.ampEnv -= (1.0f / 64.0f); // Click-free 64-sample (~1.45 ms) linear choke fadeout
+      if (v.ampEnv <= 0.0f || er.ampAmt <= 0.0001f) {
+        v.ampEnv = 0.0f;
+        v.ampStage = EnvStage::Idle;
+        v.active = false;
+        chokedVoiceMask &= ~vBit;
+        st.active = false;
+        st.prevOutL = 0;
+        st.prevOutR = 0;
+        st.declickRem = 0;
+        break;
+      }
+    } else if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
       st.active = false;
       st.prevOutL = 0;
       st.prevOutR = 0;
@@ -3536,6 +3723,7 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
       if (st.eofReached) {
         v.active = false;
         v.ampStage = EnvStage::Idle;
+        chokedVoiceMask &= ~vBit;
         st.active = false;
         st.prevOutL = 0;
         st.prevOutR = 0;

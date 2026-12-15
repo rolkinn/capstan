@@ -47,7 +47,8 @@ PROGMEM static const char HELP_BODY_TRANSPORT[] =
     "0|SHIFT+EDIT - on << and >> buttons to seek playhead to punch/loop in and out points\n"
     "0|EDIT+U/D - on play button will toggle between fwrd and rev 1.0x playback speeds\n"
     "0|EDIT+L/R - on play button will change playback speed\n"
-    "0|OPT+EDIT - on play button resets to 1.0x fwrd playback\n";
+    "0|OPT+EDIT - on play button resets to 1.0x fwrd playback\n"
+    "0|Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE in Song Settings)\n";
 
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
@@ -55,6 +56,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
     "0|2xOPT - change timeline zoom (except when noted)\n"
     "0|2xOPT - on VOL/BAL cycles through track FX\n"
+    "1|tap EDIT - on DFB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
     "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
     "0|on VOL box:\n"
@@ -70,6 +72,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
     "2|then SHIFT+OPT to confirm region and open track edit options\n"
     "2|OPT - at any point after this cancels operation\n"
+    "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
     "2|if COPY/CUT chosen:\n"
     "3|use EDIT to select destination track\n"
     "3|then define start point\n"
@@ -96,6 +99,7 @@ PROGMEM static const char HELP_BODY_MIDI[] =
     "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
     "2|then SHIFT+OPT to confirm region and open track edit options\n"
     "2|OPT - at any point after this cancels operation\n"
+    "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
     "2|if COPY/CUT chosen:\n"
     "3|use EDIT to select destination track\n"
     "3|then define start point\n"
@@ -110,8 +114,10 @@ PROGMEM static const char HELP_BODY_INSTRUMENT[] =
     "1|2-OP FM\n"
     "1|PHASE DIST\n"
     "1|SAMPLER\n"
+    "2|keys C2..B5 (C4 = 60); SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)\n"
     "1|NOISE TEXTURE DRONE\n"
-    "1|SOUNDFONT\n";
+    "1|SOUNDFONT\n"
+    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n";
 
 PROGMEM static const char HELP_TITLE_CHORD_INPUT[] = "CHORD/NOTE INPUT";
 PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
@@ -147,6 +153,7 @@ PROGMEM static const char HELP_BODY_PIANO_ROLL[] =
     "0|PLAY+U/D - cycle through chord voicings\n"
     "0|PLAY+L/R - cycle through chord inversions\n"
     "0|2xSHIFT - open top quick bar\n"
+    "1|STP supports straight and triplet grids (1/16T, 1/8T, 1/4T)\n"
     "0|if cursor on empty space:\n"
     "1|OPT+EDIT - reset all chord/voicings to single note entry\n";
 
@@ -158,7 +165,8 @@ PROGMEM static const char HELP_BODY_MASTER[] =
     "1|EDIT - toggle track SOLO on/off\n"
     "1|SHIFT+EDIT - toggle track MUTED on/off\n"
     "0|EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed\n"
-    "0|2xOPT - in bottom FX/EQ row will toggle between FX/EQ\n";
+    "0|2xOPT - in bottom FX/EQ row will toggle between FX/EQ\n"
+    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE\n";
 
 struct HelpPageDef {
   const char *title;

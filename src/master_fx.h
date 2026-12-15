@@ -79,9 +79,26 @@ const char *masterFxLabel(int slot);
 void setMasterFxSlot(int slot, uint8_t pct);
 
 // Per-effect parameter setters (0..100%) and master bus entry points
+enum DelaySubdiv : uint8_t {
+  DLY_SUBDIV_FREE  = 0, // Classic ~325 ms free-running analog/tape delay
+  DLY_SUBDIV_1_16  = 1, // 1/16 note (0.25 quarter beats)
+  DLY_SUBDIV_1_8T  = 2, // 1/8 triplet (1/3 quarter beats)
+  DLY_SUBDIV_1_8   = 3, // 1/8 note (0.50 quarter beats)
+  DLY_SUBDIV_1_8D  = 4, // Dotted 1/8 note (0.75 quarter beats)
+  DLY_SUBDIV_1_4   = 5, // 1/4 note (1.00 quarter beat)
+  DLY_SUBDIV_COUNT = 6
+};
+
 void setMasterChorus(uint8_t pct);
 void setMasterDelay(uint8_t pct);
 void setMasterDelayFeedback(uint8_t pct);
+DelaySubdiv getDelaySubdiv();
+void setDelaySubdiv(uint8_t subdiv, float bpmVal, bool snap = false);
+DelaySubdiv cycleDelaySubdiv(float bpmVal);
+void syncDelayTempoBpm(float bpmVal);
+const char *delayFbBoxLabel(bool compact = false);
+const char *delaySubdivToastLabel();
+uint16_t delayMinGateBlocks();
 void setMasterReverb(uint8_t pct);
 void setMasterTape(uint8_t pct);
 void setMasterComp(uint8_t pct);

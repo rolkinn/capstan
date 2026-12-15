@@ -148,9 +148,11 @@ struct Transport {
   volatile uint32_t now = 0;                       // monotonic sample counter since boot
   volatile uint32_t lastBlockMicros = 0;           // micros() captured at Audio ISR block start
 
-  // Count-in state
+  // Count-in & Time Signature state
   volatile int32_t countInRemainingBeats = 0;
   volatile int32_t countInTotalBeats = 4;
+  volatile uint8_t barEighths = 8;        // 4/4 = 8 eighth notes/bar (range 3..14)
+  volatile uint8_t metroPulseEighths = 2; // 2 = quarter (/4), 3 = dotted-quarter (6/8,9/8,12/8), 1 = eighth (3/8,5/8,7/8)
 
   // Shared Punch-In / Punch-Out & Loop window (in stereo frames, 44.1 kHz)
   volatile bool punchEnabled = false;
@@ -307,6 +309,7 @@ private:
   audio_block_t *inputQueue_[2];
   int tickInBeat_ = 0;
   uint32_t nextTickAt_ = 0;
+  void fireMetroHalfBeat(int half, bool rev);
   void onBeat();
 };
 

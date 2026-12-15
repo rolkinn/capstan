@@ -101,6 +101,7 @@ FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
 
 // 32-voice polyphonic pool: 8 voices max per instrument slot (I01..I08)
 static FmVoice voices[NUM_FM_VOICES];
+uint32_t chokedVoiceMask = 0;
 static uint32_t voiceCounter = 0;
 uint32_t instNoiseRng = 0x9E3779B9u;
 static int32_t instFxTailFrames = 0;
@@ -469,6 +470,7 @@ FLASHMEM void fmSynthResetAll() {
   memset(instTapePct, 0, sizeof(instTapePct));
   memset(instCompPct, 0, sizeof(instCompPct));
   memset(&clipboardPatch, 0, sizeof(clipboardPatch));
+  chokedVoiceMask = 0;
   clipboardTapePct = 0;
   clipboardCompPct = 0;
   clipboardValid = false;
@@ -620,6 +622,7 @@ FLASHMEM static void applySilenceInstInIsr(int instIdx) {
       voices[i].sustained = false;
       voices[i].ampStage = EnvStage::Release;
       voices[i].fltStage = EnvStage::Release;
+      chokedVoiceMask &= ~(1u << i);
     }
   }
   samplerSilenceInst(instIdx);
@@ -724,6 +727,30 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
     }
   }
 
+  // 1b. WAV Sampler Choke Groups: mute peer voices on the same instrument sharing the triggered key's choke group (1..4)
+  if (iType == InstType::Sampler) {
+    int trigKey = (int)note - (int)SAMPLER_BASE_NOTE;
+    uint8_t trigChoke = (trigKey >= 0 && trigKey < SAMPLER_NUM_KEYS)
+                            ? samplerGetKeyChokeGroup(instIdx, trigKey)
+                            : 0u;
+    if (trigChoke > 0u) {
+      for (int i = 0; i < NUM_FM_VOICES; i++) {
+        if (i == chosen) continue;
+        if (voices[i].active && voices[i].instIdx == (uint8_t)instIdx && voices[i].note != note) {
+          int peerKey = (int)voices[i].note - (int)SAMPLER_BASE_NOTE;
+          if (peerKey >= 0 && peerKey < SAMPLER_NUM_KEYS &&
+              samplerGetKeyChokeGroup(instIdx, peerKey) == trigChoke) {
+            voices[i].gate = false;
+            voices[i].sustained = false;
+            voices[i].ampStage = EnvStage::Release;
+            voices[i].fltStage = EnvStage::Release;
+            chokedVoiceMask |= (1u << i);
+          }
+        }
+      }
+    }
+  }
+
   // 2. If below per-instrument polyphony cap (8), pick any idle voice in the 32-voice global pool
   if (chosen < 0 && instActiveCount < VOICES_PER_INSTRUMENT) {
     for (int i = 0; i < NUM_FM_VOICES; i++) {
@@ -782,6 +809,7 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
   }
 
   FmVoice &v = voices[chosen];
+  chokedVoiceMask &= ~(1u << chosen);
   const bool wasActive = v.active;
   const InstType prevVoiceType = wasActive ? (InstType)patches[v.instIdx].type : InstType::None;
   const bool wasActiveSf2 = wasActive && (prevVoiceType == InstType::SoundFont);
@@ -1138,6 +1166,7 @@ FLASHMEM void fmSynthAllNotesOff() {
     voices[i].ampStage = EnvStage::Release;
     voices[i].fltStage = EnvStage::Release;
   }
+  chokedVoiceMask = 0;
   samplerStopAllStreams();
   sf2StopAllStreams();
   interrupts();
@@ -1561,7 +1590,7 @@ __attribute__((noinline)) static void finishInstFxTailBlock(int numFrames, float
     if (tailPeak < 1.5e-4f) {
       int32_t gateBlocks = 8;
       if (maxDly > 0 || maxVerb > 0) {
-        int32_t dlyGate = (maxDly > 0) ? (132 + (int32_t)maxDfb * 6) : 0;
+        int32_t dlyGate = (maxDly > 0) ? ((int32_t)delayMinGateBlocks() + (int32_t)maxDfb * 6) : 0;
         int32_t verbGate = (maxVerb > 0) ? (132 + (int32_t)maxVerb * 9) : 0;
         gateBlocks = max(dlyGate, verbGate);
       }
@@ -2110,6 +2139,7 @@ FLASHMEM bool fmSynthSaveSong(FsFile &f) {
   if (f.write(&fxExt, sizeof(fxExt)) != (int)sizeof(fxExt)) return false;
   if (!samplerSave6PadSongData(f)) return false;
   if (!samplerSaveRandomSongData(f)) return false;
+  if (!samplerSaveChokeSongData(f)) return false;
   f.truncate();
   f.sync();
   return true;
@@ -2150,6 +2180,7 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
     }
     samplerLoad6PadSongData(f);
     samplerLoadRandomSongData(f);
+    samplerLoadChokeSongData(f);
     return true;
   }
   if (df.version == 2) {
@@ -2232,6 +2263,9 @@ FLASHMEM static bool saveInstrumentFileToPath(int instIdx, const char *fullPath,
   }
   if (ok) {
     ok = samplerSaveRandomSingleInstData(f, instIdx);
+  }
+  if (ok) {
+    ok = samplerSaveChokeSingleInstData(f, instIdx);
   }
   f.truncate();
   f.sync();
@@ -2428,6 +2462,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   if ((InstType)patches[instIdx].type == InstType::Sampler) {
     samplerLoad6PadSingleInstData(f, instIdx);
     samplerLoadRandomSingleInstData(f, instIdx);
+    samplerLoadChokeSingleInstData(f, instIdx);
   }
   f.close();
   return true;
@@ -2725,8 +2760,8 @@ FLASHMEM static void instPreviewCommit() {
 
 FLASHMEM static uint8_t instPreviewPickNote(int slot) {
   if ((InstType)patches[slot].type == InstType::Sampler) {
-    if (samplerHasSample(slot, 12)) return (uint8_t)(SAMPLER_BASE_NOTE + 12); // "C4" on Capstan Sampler
-    if (samplerHasSample(slot, 24)) return (uint8_t)(SAMPLER_BASE_NOTE + 24); // "C5" (MIDI 60) fallback
+    if (samplerHasSample(slot, 24)) return (uint8_t)(SAMPLER_BASE_NOTE + 24); // "C4" (MIDI 60) on Capstan Sampler
+    if (samplerHasSample(slot, 12)) return (uint8_t)(SAMPLER_BASE_NOTE + 12); // "C3" (MIDI 48) fallback
     uint64_t mask = samplerKeyMask(slot);
     if (mask == 0) return 0xFFu;
     return (uint8_t)(SAMPLER_BASE_NOTE + __builtin_ctzll(mask));

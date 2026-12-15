@@ -805,6 +805,10 @@ FLASHMEM __attribute__((noinline)) static void pushTunerInputBlock(
 
 FLASHMEM __attribute__((noinline)) static void stepCountInSample(
     uint32_t spb, TransportMode &tMode, int &tickInBeat, uint32_t &nextTickAt) {
+  const uint32_t pE = max((uint32_t)1u, (uint32_t)transport.metroPulseEighths);
+  const uint32_t bE = max(pE, (uint32_t)transport.barEighths);
+  const int32_t pulsesPerBar = max((int32_t)1, (int32_t)(bE / pE));
+  const uint32_t pulseSamples = max(1u, (uint32_t)(((uint64_t)max(1u, spb) * pE) / 2ULL));
   if (transport.sampleInBeat == 0) {
     if (transport.countInRemainingBeats <= 0) {
       uint32_t curTf = transport.tapeFrame;
@@ -818,12 +822,12 @@ FLASHMEM __attribute__((noinline)) static void stepCountInSample(
       nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
       midiSendNow((curTf == 0) ? 0xFA : 0xFB);
     } else {
-      startClick(((transport.countInTotalBeats - transport.countInRemainingBeats) % BEATS_PER_BAR) == 0);
+      startClick(((transport.countInTotalBeats - transport.countInRemainingBeats) % pulsesPerBar) == 0);
       transport.countInRemainingBeats = transport.countInRemainingBeats - 1;
     }
   }
   if (tMode == TransportMode::CountIn) {
-    if (++transport.sampleInBeat >= spb) {
+    if (++transport.sampleInBeat >= pulseSamples) {
       transport.sampleInBeat = 0;
     }
   }
@@ -1111,14 +1115,22 @@ __attribute__((noinline)) static bool evaluateRecordingWindowSample(
   return (recTrk >= 0 && recording.activeInWindow);
 }
 
+void LooperEngine::fireMetroHalfBeat(int half, bool rev) {
+  const int32_t bE = max((int32_t)1, (int32_t)transport.barEighths);
+  const int32_t pE = max((int32_t)1, (int32_t)transport.metroPulseEighths);
+  const int32_t beat = transport.beat;
+  const int32_t eIdx = rev ? (beat * 2 + 2 - half) : (beat * 2 + half);
+  const int32_t eInBar = ((eIdx % bE) + bE) % bE;
+  if ((eInBar % pE) == 0) {
+    startClick(eInBar == 0);
+  }
+}
+
 void LooperEngine::onBeat() {
-  int32_t beat = transport.beat;
   tickInBeat_ = 0;
   nextTickAt_ = 0;
   if (metronomeOn) {
-    const bool rev = (transport.speedQuarter < 0);
-    const int32_t barBeat = rev ? (beat + 1) : beat;
-    startClick((barBeat % BEATS_PER_BAR) == 0);
+    fireMetroHalfBeat(0, transport.speedQuarter < 0);
   }
 }
 
@@ -1310,11 +1322,12 @@ void LooperEngine::update() {
   }
 
   // Sync Input FX & Audio Track Aux targets BEFORE fmSynthRenderBlock so shared tanks arbitrate with zero 1-block lag
+  const uint32_t countInPulseSpb = max(1u, (uint32_t)(((uint64_t)max(1u, spb) * max((uint8_t)1u, (uint8_t)transport.metroPulseEighths)) / 2ULL));
   const bool willRunThisBlock =
       (tMode == TransportMode::Running) ||
       (tMode == TransportMode::CountIn && transport.countInRemainingBeats <= 0 &&
        (transport.sampleInBeat == 0 ||
-        transport.sampleInBeat + (uint32_t)AUDIO_BLOCK_SAMPLES > max(1u, spb)));
+        transport.sampleInBeat + (uint32_t)AUDIO_BLOCK_SAMPLES > countInPulseSpb));
   updateAudioInputFxTargets(inputBusOn, smpRec);
   syncAudioTrackAuxTargets(willRunThisBlock ? audibleTrackMask : 0u);
 
@@ -1594,6 +1607,9 @@ void LooperEngine::update() {
               onBeat();
             }
             while (tickInBeat_ < 24 && transport.sampleInBeat >= nextTickAt_) {
+              if (tickInBeat_ == 12 && metronomeOn && transport.metroPulseEighths != 2) {
+                fireMetroHalfBeat(1, revNow);
+              }
               queueTick(blockMicros + (uint32_t)((i + AUDIO_BLOCK_SAMPLES) * usPerSample));
               tickInBeat_++;
               nextTickAt_ = (uint32_t)tickInBeat_ * spb / 24u;

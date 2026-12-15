@@ -1,12 +1,13 @@
-// inst_sampler.h — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C3..B6)
+// inst_sampler.h — SD Card WAV Sampler Instrument Engine (4-Octave Keyboard C2..B5)
 #pragma once
 #include "instruments.h"
 
 namespace looper {
 
-constexpr int SAMPLER_NUM_KEYS = 48;          // 4 octaves: C3..B6
-constexpr uint8_t SAMPLER_BASE_NOTE = 36;     // MIDI note 36 = C3 .. 83 = B6
+constexpr int SAMPLER_NUM_KEYS = 48;          // 4 octaves: C2..B5 (Scientific Pitch C4 = 60)
+constexpr uint8_t SAMPLER_BASE_NOTE = 36;     // MIDI note 36 = C2 .. 83 = B5
 constexpr int SAMPLER_NUM_6PAD_BTNS = 12;     // 0..5: L,U,R,D,OPT,EDIT; 6..11: SHIFT+L,U,R,D,OPT,EDIT
+constexpr uint8_t SAMPLER_MAX_CHOKE_GROUP = 4; // 0 = OFF, 1..4 = Choke Group 1..4
 constexpr int SAMPLER_DIR_MAX = 96;           // Max directory path length (up to 95 chars)
 constexpr int SAMPLER_FILE_MAX = 44;          // Max .WAV filename length (up to 43 chars)
 constexpr int SAMPLER_PATH_MAX = 140;         // Combined full path buffer size
@@ -97,7 +98,7 @@ const InstEngineOps &instSamplerEngine();
 // Press mode label ("STOP", "ONCE", "REP", "REPTHRU")
 const char *samplerPressModeName(uint8_t mode);
 
-// Key note name ("C3" .. "B6"), short black-key label ("C#" .. "A#"), and black/white query
+// Key note name ("C2" .. "B5"), short black-key label ("C#" .. "A#"), and black/white query
 const char *samplerKeyNoteName(int keyIdx);
 const char *samplerKeyShortLabel(int keyIdx);
 bool samplerIsBlackKey(int keyIdx);
@@ -123,7 +124,11 @@ void samplerToggleKeyRandomize(int instIdx, int keyIdx);
 int samplerKeyRandomVariantCount(int instIdx, int keyIdx);
 void samplerRefreshDirRandomVariants(const char *dirPath);
 
-// Per-slot 6-SMPLR button <-> piano key assignments (-1 = unassigned, 0..47 = keyIdx C3..B6)
+// Per-slot, per-key choke group (0 = OFF, 1..4 = Choke Group 1..4)
+uint8_t samplerGetKeyChokeGroup(int instIdx, int keyIdx);
+void samplerSetKeyChokeGroup(int instIdx, int keyIdx, uint8_t group);
+
+// Per-slot 6-SMPLR button <-> piano key assignments (-1 = unassigned, 0..47 = keyIdx C2..B5)
 int samplerGet6PadKey(int instIdx, int btnIdx);
 int samplerGetKey6PadBtn(int instIdx, int keyIdx);
 void samplerSet6PadKey(int instIdx, int btnIdx, int keyIdx);
@@ -169,6 +174,10 @@ bool samplerSaveRandomSongData(FsFile &f);
 bool samplerLoadRandomSongData(FsFile &f);
 bool samplerSaveRandomSingleInstData(FsFile &f, int instIdx);
 bool samplerLoadRandomSingleInstData(FsFile &f, int instIdx);
+bool samplerSaveChokeSongData(FsFile &f);
+bool samplerLoadChokeSongData(FsFile &f);
+bool samplerSaveChokeSingleInstData(FsFile &f, int instIdx);
+bool samplerLoadChokeSingleInstData(FsFile &f, int instIdx);
 
 // SD Card Sample Browser Modal state & actions
 constexpr int SAMPLER_BROWSER_VISIBLE_ROWS = 7;

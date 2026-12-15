@@ -375,7 +375,7 @@ FLASHMEM static void masterDrawPage(bool full) {
         uint8_t pct = getMasterFxPct(ps, c);
         snprintf(valStr, sizeof(valStr), "%u%%", (unsigned)pct);
         lbl = masterFxLabel(c);
-        active = (pct > 0);
+        active = (pct > 0) || (c == MASTER_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE);
       } else {
         formatMasterEqValue(c, valStr, sizeof(valStr));
         lbl = masterEqLabel(c);
@@ -830,6 +830,13 @@ FLASHMEM static void masterOnEditPress(bool shiftHeld) {
     uiForceRedraw();
     return;
   }
+  if (col == MASTER_FX_DFB) {
+    cycleDelaySubdiv(bpm);
+    saveSessionWhenIdle();
+    uiShowToast(delaySubdivToastLabel());
+    uiForceRedraw();
+    return;
+  }
   uint8_t cur = getMasterFxPct(ps, col);
   uint8_t next = (cur < 25)  ? 25
                : (cur < 50)  ? 50
@@ -920,6 +927,11 @@ FLASHMEM static void masterOnResetParam() {
       if (memcmp(&before, &masterEqParams(), sizeof(MasterEqParams)) != 0) {
         saveSessionWhenIdle();
       }
+    } else if (col == MASTER_FX_DFB && getMasterFxPct(songSettings(), col) == 0 &&
+               getDelaySubdiv() != DLY_SUBDIV_FREE) {
+      setDelaySubdiv(DLY_SUBDIV_FREE, bpm);
+      saveSessionWhenIdle();
+      uiShowToast(delaySubdivToastLabel());
     } else {
       setMasterFxPct(songSettings(), col, 0);
     }

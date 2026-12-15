@@ -476,7 +476,7 @@ __attribute__((noinline)) static void processMasterChorusSample(float &xL, float
 }
 
 // ============================================================================
-// 2. Stereo Delay ("DLAY" & "D.FB") — Analog / Tape-Style Delay (~325 ms)
+// 2. Stereo Delay ("DLAY" & "D.FB") — Analog / Tape-Style Delay (FREE ~325ms or Tempo-Synced BBD)
 // ============================================================================
 
 static constexpr int DELAY_BUF_LEN = 14440; // 327.4 ms capacity at 44.1 kHz (max tap with wow is 14,432 samples)
@@ -486,20 +486,42 @@ static constexpr float DELAY_BASE_R_SAMPLES = 14420.7f; // 327.0 ms Right tap (+
 static int16_t delayBufL[DELAY_BUF_LEN];
 DMAMEM static int16_t delayBufR[DELAY_BUF_LEN];
 
+PROGMEM static const char *const DELAY_SUBDIV_BOX_LABELS[DLY_SUBDIV_COUNT] = {
+  "D.FB", "1/16", "1/8T", "1/8", "1/8D", "1/4"
+};
+PROGMEM static const char *const DELAY_SUBDIV_COMPACT_LABELS[DLY_SUBDIV_COUNT] = {
+  "DFB", "/16", "8T", "/8", "8D", "/4"
+};
+PROGMEM static const char *const DELAY_SUBDIV_TOAST_LABELS[DLY_SUBDIV_COUNT] = {
+  "DELAY: FREE (325MS)",
+  "DELAY: 1/16 SYNC",
+  "DELAY: 1/8T SYNC",
+  "DELAY: 1/8 SYNC",
+  "DELAY: 1/8D SYNC",
+  "DELAY: 1/4 SYNC"
+};
+
 struct DelayState {
   int16_t *bufL = nullptr;
   int16_t *bufR = nullptr;
   int bufLen = DELAY_BUF_LEN;
-  float baseL = DELAY_BASE_L_SAMPLES;
-  float baseR = DELAY_BASE_R_SAMPLES;
+  float tgtBaseL = DELAY_BASE_L_SAMPLES;
+  float tgtBaseR = DELAY_BASE_R_SAMPLES;
+  float curBaseL = DELAY_BASE_L_SAMPLES;
+  float curBaseR = DELAY_BASE_R_SAMPLES;
   int writeIdx = 0;
   float wowPhase = 0.0f;
   float lpStateL = 0.0f, lpStateR = 0.0f;
   float hpStateL = 0.0f, hpStateR = 0.0f;
+  float accInL = 0.0f, accInR = 0.0f;
+  float prevTapL = 0.0f, prevTapR = 0.0f;
+  float curTapL = 0.0f, curTapR = 0.0f;
   float curWetMix = 0.0f;
   float curWowExc = 6.0f;
   uint8_t wetPct = 0;
   uint8_t fbPct = 0;
+  uint8_t clkShift = 0; // 0=1x (44.1k), 1=2x (22.05k), 2=4x (11.025k), 3=8x (5.5125k)
+  uint8_t clkPhase = 0;
   volatile bool enabled = false;
   volatile float wetMix = 0.0f;
   volatile float fbGain = 0.0f;
@@ -511,7 +533,11 @@ struct DelayState {
   volatile float satAsym = 0.010f;
 };
 
-static DelayState dly = { delayBufL, delayBufR, DELAY_BUF_LEN, DELAY_BASE_L_SAMPLES, DELAY_BASE_R_SAMPLES };
+static DelayState dly = { delayBufL, delayBufR, DELAY_BUF_LEN,
+                          DELAY_BASE_L_SAMPLES, DELAY_BASE_R_SAMPLES,
+                          DELAY_BASE_L_SAMPLES, DELAY_BASE_R_SAMPLES };
+static uint8_t curDelaySubdiv = DLY_SUBDIV_FREE;
+static float curDelayBpm = DEFAULT_BPM;
 static uint8_t masterDlyPct = 0;
 static uint8_t masterDfbPct = 0;
 static uint8_t instDlyPct = 0;
@@ -548,6 +574,12 @@ FLASHMEM static void resetDelayUnit(DelayState &u) {
   u.wowPhase = 0.0f;
   u.lpStateL = u.lpStateR = 0.0f;
   u.hpStateL = u.hpStateR = 0.0f;
+  u.accInL = u.accInR = 0.0f;
+  u.prevTapL = u.prevTapR = 0.0f;
+  u.curTapL = u.curTapR = 0.0f;
+  u.clkPhase = 0;
+  u.curBaseL = u.tgtBaseL;
+  u.curBaseR = u.tgtBaseR;
   u.curWetMix = u.wetMix;
   u.curWowExc = u.wowExcursion;
   restoreIrq(irq);
@@ -556,38 +588,119 @@ FLASHMEM static void resetDelayUnit(DelayState &u) {
   if (u.bufR) memset(u.bufR, 0, u.bufLen * sizeof(int16_t));
 }
 
+FLASHMEM static void recomputeDelayTiming(DelayState &u, bool snap) {
+  constexpr float STEREO_OFF = DELAY_BASE_R_SAMPLES - DELAY_BASE_L_SAMPLES; // +5.0 ms (220.5 samples)
+  float fullL = DELAY_BASE_L_SAMPLES;
+  if (curDelaySubdiv != DLY_SUBDIV_FREE) {
+    float beats = 0.5f;
+    switch (curDelaySubdiv) {
+      case DLY_SUBDIV_1_16: beats = 0.25f; break;
+      case DLY_SUBDIV_1_8T: beats = 1.0f / 3.0f; break;
+      case DLY_SUBDIV_1_8:  beats = 0.50f; break;
+      case DLY_SUBDIV_1_8D: beats = 0.75f; break;
+      case DLY_SUBDIV_1_4:  beats = 1.00f; break;
+      default:              beats = 0.50f; break;
+    }
+    float safeBpm = constrain(curDelayBpm, MIN_BPM, MAX_BPM);
+    float spb = (60.0f * (float)SAMPLE_RATE_HZ) / safeBpm;
+    fullL = beats * spb;
+  }
+
+  uint8_t shift = 0;
+  while (shift < 3u && ((fullL + STEREO_OFF) / (float)(1u << shift)) > 14416.0f) {
+    shift++;
+  }
+  const float divF = (float)(1u << shift);
+  const float tL = constrain(fullL / divF, 32.0f, 14416.0f);
+  const float tR = constrain((fullL + STEREO_OFF) / divF, 32.0f, 14420.7f);
+
+  const float fbNorm = (float)u.fbPct * 0.01f;
+  const float effSr = (float)SAMPLE_RATE_HZ / divF;
+  const float fcLp = min(5800.0f - 2400.0f * fbNorm, 0.42f * effSr);
+  const float fcHp = min(45.0f + 35.0f * fbNorm, 0.20f * effSr);
+  const float aLp = 1.0f - fastExp2f((-6.28318531f * 1.44269504f / effSr) * fcLp);
+  const float aHp = 1.0f - fastExp2f((-6.28318531f * 1.44269504f / effSr) * fcHp);
+  const float scale = (float)u.bufLen / (float)DELAY_BUF_LEN;
+  const float wowExc = ((6.0f + 5.0f * fbNorm) * scale) / divF;
+
+  uint32_t irq = saveIrq();
+  const bool shiftChanged = (shift != u.clkShift);
+  u.tgtBaseL = tL;
+  u.tgtBaseR = tR;
+  u.lpAlpha = aLp;
+  u.hpAlpha = aHp;
+  u.wowExcursion = wowExc;
+  if (snap || !u.enabled || shiftChanged) {
+    u.curBaseL = tL;
+    u.curBaseR = tR;
+    u.curWowExc = wowExc;
+    u.clkShift = shift;
+    u.clkPhase = 0;
+    u.accInL = u.accInR = 0.0f;
+    u.prevTapL = u.curTapL;
+    u.prevTapR = u.curTapR;
+  }
+  restoreIrq(irq);
+}
+
 FLASHMEM static void updateDelayUnitFeedback(DelayState &u, uint8_t fbPct) {
   fbPct = (uint8_t)constrain((int)fbPct, 0, 100);
   float fbNorm = (float)fbPct * 0.01f;
   float fb = 0.88f * fbNorm;
-  float scale = (float)u.bufLen / (float)DELAY_BUF_LEN;
-  float wowExc = (6.0f + 5.0f * fbNorm) * scale;
-
-  // Warm degradation scaling gently with feedback:
-  // LPF darkens from 5.8 kHz (0% FB) down to 3.4 kHz (100% FB)
-  // HPF tightens sub-bass from 45 Hz (0% FB) up to 80 Hz (100% FB)
-  float fcLp = 5800.0f - 2400.0f * fbNorm;
-  float fcHp = 45.0f + 35.0f * fbNorm;
-  float aLp = 1.0f - fastExp2f((-6.28318531f * 1.44269504f / (float)SAMPLE_RATE_HZ) * fcLp);
-  float aHp = 1.0f - fastExp2f((-6.28318531f * 1.44269504f / (float)SAMPLE_RATE_HZ) * fcHp);
-
   float drive = 1.05f + 0.30f * fbNorm;
   float invDrive = 1.0f / drive;
   float asym = 0.010f + 0.018f * fbNorm;
 
   uint32_t irq = saveIrq();
-  if (!u.enabled) {
-    u.curWowExc = wowExc;
-  }
   u.fbPct = fbPct;
   u.fbGain = fb;
-  u.wowExcursion = wowExc;
-  u.lpAlpha = aLp;
-  u.hpAlpha = aHp;
   u.satDrive = drive;
   u.satInvDrive = invDrive;
   u.satAsym = asym;
   restoreIrq(irq);
+
+  recomputeDelayTiming(u, !u.enabled);
+}
+
+FLASHMEM DelaySubdiv getDelaySubdiv() {
+  return (DelaySubdiv)curDelaySubdiv;
+}
+
+FLASHMEM void setDelaySubdiv(uint8_t subdiv, float bpmVal, bool snap) {
+  curDelaySubdiv = (subdiv < DLY_SUBDIV_COUNT) ? subdiv : (uint8_t)DLY_SUBDIV_FREE;
+  curDelayBpm = constrain(bpmVal, MIN_BPM, MAX_BPM);
+  recomputeDelayTiming(dly, snap);
+}
+
+FLASHMEM DelaySubdiv cycleDelaySubdiv(float bpmVal) {
+  uint8_t next = (uint8_t)((curDelaySubdiv + 1u) % DLY_SUBDIV_COUNT);
+  setDelaySubdiv(next, bpmVal, false);
+  return (DelaySubdiv)curDelaySubdiv;
+}
+
+FLASHMEM void syncDelayTempoBpm(float bpmVal) {
+  float clamped = constrain(bpmVal, MIN_BPM, MAX_BPM);
+  if (fabsf(clamped - curDelayBpm) < 0.05f) return;
+  curDelayBpm = clamped;
+  if (curDelaySubdiv != DLY_SUBDIV_FREE) {
+    recomputeDelayTiming(dly, false);
+  }
+}
+
+FLASHMEM const char *delayFbBoxLabel(bool compact) {
+  uint8_t idx = (curDelaySubdiv < DLY_SUBDIV_COUNT) ? curDelaySubdiv : 0u;
+  return compact ? DELAY_SUBDIV_COMPACT_LABELS[idx] : DELAY_SUBDIV_BOX_LABELS[idx];
+}
+
+FLASHMEM const char *delaySubdivToastLabel() {
+  uint8_t idx = (curDelaySubdiv < DLY_SUBDIV_COUNT) ? curDelaySubdiv : 0u;
+  return DELAY_SUBDIV_TOAST_LABELS[idx];
+}
+
+uint16_t delayMinGateBlocks() {
+  uint32_t fullSamples = (uint32_t)(dly.tgtBaseR * (float)(1u << dly.clkShift));
+  uint32_t blocks = (fullSamples / (uint32_t)AUDIO_BLOCK_SAMPLES) + 32u;
+  return (uint16_t)max((uint32_t)132u, min(blocks, (uint32_t)2048u));
 }
 
 FLASHMEM static void configureDelayUnit(DelayState &u, uint8_t pct, bool clearBuffers = true) {
@@ -601,6 +714,10 @@ FLASHMEM static void configureDelayUnit(DelayState &u, uint8_t pct, bool clearBu
     u.curWetMix = 0.0f;
     u.lpStateL = u.lpStateR = 0.0f;
     u.hpStateL = u.hpStateR = 0.0f;
+    u.accInL = u.accInR = 0.0f;
+    u.prevTapL = u.prevTapR = 0.0f;
+    u.curTapL = u.curTapR = 0.0f;
+    u.clkPhase = 0;
     restoreIrq(irq);
     if (wasEnabled && clearBuffers) {
       if (u.bufL) memset(u.bufL, 0, u.bufLen * sizeof(int16_t));
@@ -614,6 +731,8 @@ FLASHMEM static void configureDelayUnit(DelayState &u, uint8_t pct, bool clearBu
   if (!u.enabled) {
     u.curWetMix = mix;
     u.curWowExc = u.wowExcursion;
+    u.curBaseL = u.tgtBaseL;
+    u.curBaseR = u.tgtBaseR;
   }
   u.wetPct = pct;
   u.wetMix = mix;
@@ -628,12 +747,21 @@ __attribute__((noinline)) static void processDelayBlock(DelayState &u, float *bu
   int16_t *__restrict__ bL = u.bufL;
   int16_t *__restrict__ bR = u.bufR;
   const int bufLen = u.bufLen;
-  const float baseL = u.baseL;
-  const float baseR = u.baseR;
+  const float tgtBaseL = u.tgtBaseL;
+  const float tgtBaseR = u.tgtBaseR;
+  float curBaseL = u.curBaseL;
+  float curBaseR = u.curBaseR;
   int wIdx = u.writeIdx;
   float wowPhase = u.wowPhase;
   float lpStateL = u.lpStateL, lpStateR = u.lpStateR;
   float hpStateL = u.hpStateL, hpStateR = u.hpStateR;
+  float accInL = u.accInL, accInR = u.accInR;
+  float prevTapL = u.prevTapL, prevTapR = u.prevTapR;
+  float curTapL = u.curTapL, curTapR = u.curTapR;
+  const uint8_t clkShift = u.clkShift;
+  const uint8_t clkDiv = (uint8_t)(1u << clkShift);
+  const float invClkDiv = (clkShift == 0) ? 1.0f : (1.0f / (float)clkDiv);
+  uint8_t clkPhase = u.clkPhase;
   float curWetMix = u.curWetMix;
   float curWowExc = u.curWowExc;
   const float tgtWetMix = u.wetMix;
@@ -686,21 +814,8 @@ __attribute__((noinline)) static void processDelayBlock(DelayState &u, float *bu
       sR0 += sRStep;
       curWetMix += 0.002f * (tgtWetMix - curWetMix);
       curWowExc += 0.002f * (tgtWowExc - curWowExc);
-
-      const float dL = baseL + curWowExc * sL0;
-      const float dR = baseR + curWowExc * sR0;
-      const float rawTapL = readDelayTapQ14(bL, bufLen, wIdx, dL);
-      const float rawTapR = readDelayTapQ14(bR, bufLen, wIdx, dR);
-
-      const float hpL = rawTapL - hpStateL;
-      hpStateL += aHp * hpL;
-      lpStateL += aLp * (hpL - lpStateL);
-      const float tapL = warmDelaySaturate(lpStateL, drive, invDrive, asym);
-
-      const float hpR = rawTapR - hpStateR;
-      hpStateR += aHp * hpR;
-      lpStateR += aLp * (hpR - lpStateR);
-      const float tapR = warmDelaySaturate(lpStateR, drive, invDrive, asym);
+      curBaseL  += 0.0015f * (tgtBaseL - curBaseL);
+      curBaseR  += 0.0015f * (tgtBaseR - curBaseR);
 
       const float xL = bufL[i];
       const float xR = bufR[i];
@@ -717,14 +832,75 @@ __attribute__((noinline)) static void processDelayBlock(DelayState &u, float *bu
         }
       }
 
-      const float inL = 0.96f * srcL + 0.04f * srcR;
-      const float inR = 0.96f * srcR + 0.04f * srcL;
-      const float fbL = fb * (0.86f * tapL + 0.16f * tapR);
-      const float fbR = fb * (0.82f * tapR + 0.14f * tapL);
+      float tapL, tapR;
+      if (clkShift == 0) {
+        const float dL = curBaseL + curWowExc * sL0;
+        const float dR = curBaseR + curWowExc * sR0;
+        const float rawTapL = readDelayTapQ14(bL, bufLen, wIdx, dL);
+        const float rawTapR = readDelayTapQ14(bR, bufLen, wIdx, dR);
 
-      bL[wIdx] = floatToQ14(softLimitQ14(inL + fbL));
-      bR[wIdx] = floatToQ14(softLimitQ14(inR + fbR));
-      if (--wIdx < 0) wIdx = bufLen - 1;
+        const float hpL = rawTapL - hpStateL;
+        hpStateL += aHp * hpL;
+        lpStateL += aLp * (hpL - lpStateL);
+        tapL = warmDelaySaturate(lpStateL, drive, invDrive, asym);
+
+        const float hpR = rawTapR - hpStateR;
+        hpStateR += aHp * hpR;
+        lpStateR += aLp * (hpR - lpStateR);
+        tapR = warmDelaySaturate(lpStateR, drive, invDrive, asym);
+
+        const float inL = 0.96f * srcL + 0.04f * srcR;
+        const float inR = 0.96f * srcR + 0.04f * srcL;
+        const float fbL = fb * (0.86f * tapL + 0.16f * tapR);
+        const float fbR = fb * (0.82f * tapR + 0.14f * tapL);
+
+        bL[wIdx] = floatToQ14(softLimitQ14(inL + fbL));
+        bR[wIdx] = floatToQ14(softLimitQ14(inR + fbR));
+        if (--wIdx < 0) wIdx = bufLen - 1;
+      } else {
+        // Multi-rate Lo-Fi Dub BBD clock (2x / 4x / 8x) with boxcar input & linear tap interpolation
+        if (clkPhase == 0) {
+          prevTapL = curTapL;
+          prevTapR = curTapR;
+          const float dL = curBaseL + curWowExc * sL0;
+          const float dR = curBaseR + curWowExc * sR0;
+          const float rawTapL = readDelayTapQ14(bL, bufLen, wIdx, dL);
+          const float rawTapR = readDelayTapQ14(bR, bufLen, wIdx, dR);
+
+          const float hpL = rawTapL - hpStateL;
+          hpStateL += aHp * hpL;
+          lpStateL += aLp * (hpL - lpStateL);
+          curTapL = warmDelaySaturate(lpStateL, drive, invDrive, asym);
+
+          const float hpR = rawTapR - hpStateR;
+          hpStateR += aHp * hpR;
+          lpStateR += aLp * (hpR - lpStateR);
+          curTapR = warmDelaySaturate(lpStateR, drive, invDrive, asym);
+        }
+
+        accInL += srcL;
+        accInR += srcR;
+        const float frac = (float)(clkPhase + 1u) * invClkDiv;
+        tapL = prevTapL + frac * (curTapL - prevTapL);
+        tapR = prevTapR + frac * (curTapR - prevTapR);
+
+        if (++clkPhase >= clkDiv) {
+          clkPhase = 0;
+          const float avgL = accInL * invClkDiv;
+          const float avgR = accInR * invClkDiv;
+          accInL = 0.0f;
+          accInR = 0.0f;
+
+          const float inL = 0.96f * avgL + 0.04f * avgR;
+          const float inR = 0.96f * avgR + 0.04f * avgL;
+          const float fbL = fb * (0.86f * curTapL + 0.16f * curTapR);
+          const float fbR = fb * (0.82f * curTapR + 0.14f * curTapL);
+
+          bL[wIdx] = floatToQ14(softLimitQ14(inL + fbL));
+          bR[wIdx] = floatToQ14(softLimitQ14(inR + fbR));
+          if (--wIdx < 0) wIdx = bufLen - 1;
+        }
+      }
 
       const float wetG = 0.85f * curWetMix;
       const float wetL = wetG * tapL;
@@ -746,10 +922,19 @@ __attribute__((noinline)) static void processDelayBlock(DelayState &u, float *bu
 
   u.writeIdx = wIdx;
   u.wowPhase = wowPhase;
+  u.curBaseL = curBaseL;
+  u.curBaseR = curBaseR;
   u.lpStateL = lpStateL;
   u.lpStateR = lpStateR;
   u.hpStateL = hpStateL;
   u.hpStateR = hpStateR;
+  u.accInL = accInL;
+  u.accInR = accInR;
+  u.prevTapL = prevTapL;
+  u.prevTapR = prevTapR;
+  u.curTapL = curTapL;
+  u.curTapR = curTapR;
+  u.clkPhase = clkPhase;
   u.curWetMix = curWetMix;
   u.curWowExc = curWowExc;
 }
@@ -2435,6 +2620,9 @@ FLASHMEM const MasterFxOps &masterFxOpsFor(int slot) {
 }
 
 FLASHMEM const char *masterFxLabel(int slot) {
+  if (slot == MASTER_FX_DFB) {
+    return delayFbBoxLabel(false);
+  }
   return masterFxOpsFor(slot).shortLabel;
 }
 
@@ -3218,7 +3406,8 @@ __attribute__((noinline)) static void processAudioInputFxBlockSlow(
   if (usbWanted && usbHasSignal &&
       (fx.tape > 0 || (inlineStrip == 1 && (inCtx.inlineChor || inCtx.inlineDly || inCtx.inlineVerb)))) {
     int32_t dlyT = (inlineStrip == 1 && inCtx.inlineDly)
-                       ? (int32_t)(SAMPLE_RATE_HZ * (0.6f + 0.044f * (float)fx.delayFeedback))
+                       ? max((int32_t)(SAMPLE_RATE_HZ * (0.6f + 0.044f * (float)fx.delayFeedback)),
+                             (int32_t)(dly.tgtBaseR * (float)(1u << dly.clkShift)) * 2)
                        : 0;
     int32_t revT = (inlineStrip == 1 && inCtx.inlineVerb)
                        ? (int32_t)(SAMPLE_RATE_HZ * (0.8f + 0.25f * (float)fx.reverb))
@@ -3329,7 +3518,9 @@ __attribute__((noinline)) static void processAudioInputFxBlockSlow(
     if (usbHasSignal || usbOutPeak >= 1.5e-4f) {
       usbInputSilentBlocks = 0;
     } else if (usbInputTailSamples > 0) {
-      uint16_t gateBlocks = (inlineStrip == 1 && (inCtx.inlineDly || inCtx.inlineVerb)) ? 132u : 8u;
+      uint16_t gateBlocks = (inlineStrip == 1 && (inCtx.inlineDly || inCtx.inlineVerb))
+                                ? (inCtx.inlineDly ? delayMinGateBlocks() : (uint16_t)132u)
+                                : (uint16_t)8u;
       if (++usbInputSilentBlocks >= gateBlocks) {
         usbInputTailSamples = 0;
         usbInputSilentBlocks = 0;
@@ -3578,11 +3769,12 @@ FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint
   if (maxDly > 0) {
     tailHoldDlyPct = maxDly;
     tailHoldDfbPct = maxDfb;
-    int32_t reqTail = (int32_t)(SAMPLE_RATE_HZ * (0.6f + 0.044f * (float)maxDfb));
+    int32_t reqTail = max((int32_t)(SAMPLE_RATE_HZ * (0.6f + 0.044f * (float)maxDfb)),
+                          (int32_t)(dly.tgtBaseR * (float)(1u << dly.clkShift)) * 2);
     if (reqTail > trackDlyTailSamples) trackDlyTailSamples = reqTail;
   } else if (trackDlyTailSamples > 0) {
     trackDlyTailSamples = max((int32_t)0, trackDlyTailSamples - (int32_t)AUDIO_BLOCK_SAMPLES);
-    const uint16_t dlyGateBlocks = (uint16_t)(132u + (uint32_t)tailHoldDfbPct * 6u);
+    const uint16_t dlyGateBlocks = (uint16_t)((uint32_t)delayMinGateBlocks() + (uint32_t)tailHoldDfbPct * 6u);
     if (trackAuxSilentBlocks >= dlyGateBlocks) trackDlyTailSamples = 0;
     if (trackDlyTailSamples > 0) {
       maxDly = tailHoldDlyPct;

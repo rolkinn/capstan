@@ -83,7 +83,7 @@ FLASHMEM uint8_t uiTimelineRrSlot() {
 FLASHMEM void computeTimelineFrameCtx(TimelineFrameCtx &ctx, int innerW, int playCol) {
   ctx.curFrame = (int64_t)transport.tapeFrame;
   ctx.zoom = timelineZoom;
-  ctx.bpmKey = (uint32_t)(bpm * 10.0f + 0.5f);
+  ctx.bpmKey = ((uint32_t)songTimeSigIndex() << 24) | (uint32_t)(bpm * 10.0f + 0.5f);
   ctx.winFrames = timelineWindowFrames(ctx.zoom, bpm);
   ctx.halfWinFrames = ctx.winFrames / 2u;
   if (transport.mode == looper::TransportMode::Running) {
@@ -186,17 +186,17 @@ FLASHMEM void formatTime(uint32_t frames, char *out, size_t sz) {
   snprintf(out, sz, "%02lu:%02lu.%03lu", (unsigned long)mm, (unsigned long)ss, (unsigned long)ms);
 }
 
-// Format stereo frame index as BBB.B.E.S.T (Bars.Beats.8ths.16ths.32nds in 4/4)
-// where Beats = 1..4, 8ths = 1..8, 16ths = 1..16, 32nds = 1..32 within each bar.
+// Format stereo frame index as BBB.B.E.S.T (Bars.Beats.8ths.16ths.32nds in active time signature)
 FLASHMEM void formatBarBeat(uint32_t frames, float curBpm, char *out, size_t sz) {
   int64_t total32nds = framesTo32nds(frames, curBpm);
-  constexpr int32_t SUB32_PER_BAR = BEATS_PER_BAR * 8; // 32 thirty-second notes per 4/4 bar
-  int32_t bar = (int32_t)(total32nds / SUB32_PER_BAR) + 1;
-  int32_t sub32InBar = (int32_t)(total32nds % SUB32_PER_BAR); // 0..31
-  int32_t beatInBar = (sub32InBar / 8) + 1;                   // 1..4  (1/4 bar)
-  int32_t eighthInBar = (sub32InBar / 4) + 1;                 // 1..8  (1/8 bar)
-  int32_t sixteenthInBar = (sub32InBar / 2) + 1;              // 1..16 (1/16 bar)
-  int32_t thirtySecondInBar = sub32InBar + 1;                 // 1..32 (1/32 bar)
+  const int32_t sub32PerBar = max((int32_t)1, songTimeSigSub32PerBar());
+  const int32_t sub32PerPulse = max((int32_t)1, songTimeSigSub32PerPulse());
+  int32_t bar = (int32_t)(total32nds / sub32PerBar) + 1;
+  int32_t sub32InBar = (int32_t)(total32nds % sub32PerBar);
+  int32_t beatInBar = (sub32InBar / sub32PerPulse) + 1;
+  int32_t eighthInBar = (sub32InBar / 4) + 1;
+  int32_t sixteenthInBar = (sub32InBar / 2) + 1;
+  int32_t thirtySecondInBar = sub32InBar + 1;
   snprintf(out, sz, "%03ld.%ld.%ld.%ld.%ld",
            (long)bar, (long)beatInBar, (long)eighthInBar, (long)sixteenthInBar, (long)thirtySecondInBar);
 }
@@ -484,7 +484,8 @@ FLASHMEM static void drawHeaderBar(bool full) {
   const uint16_t pageAccent = (pg == Page::Midi) ? COLOR_MIDI : ACCENT;
 
   uint64_t hk = hashMix(hashStr(hashInit(), combined), c);
-  hk = hashMix(hk, (uint64_t)(selField + 2) | ((uint64_t)(optHlField + 2) << 4) | ((uint64_t)pageAccent << 8));
+  hk = hashMix(hk, (uint64_t)(selField + 2) | ((uint64_t)(optHlField + 2) << 4) |
+                   ((uint64_t)pageAccent << 8) | ((uint64_t)songTimeSigIndex() << 24));
   if (hk != prevHeaderKey) {
     prevHeaderKey = hk;
     int cw = textWidth(combined);
@@ -518,10 +519,11 @@ FLASHMEM static void drawHeaderBar(bool full) {
         uint32_t ss = totalSec % 60;
 
         int64_t total32nds = framesTo32nds(tf, bpm);
-        constexpr int32_t SUB32_PER_BAR = BEATS_PER_BAR * 8;
-        int32_t bar = (int32_t)(total32nds / SUB32_PER_BAR) + 1;
-        int32_t sub32InBar = (int32_t)(total32nds % SUB32_PER_BAR);
-        int32_t beatInBar = (sub32InBar / 8) + 1;
+        const int32_t sub32PerBar = max((int32_t)1, songTimeSigSub32PerBar());
+        const int32_t sub32PerPulse = max((int32_t)1, songTimeSigSub32PerPulse());
+        int32_t bar = (int32_t)(total32nds / sub32PerBar) + 1;
+        int32_t sub32InBar = (int32_t)(total32nds % sub32PerBar);
+        int32_t beatInBar = (sub32InBar / sub32PerPulse) + 1;
         int32_t eighthInBar = (sub32InBar / 4) + 1;
         int32_t sixteenthInBar = (sub32InBar / 2) + 1;
         int32_t thirtySecondInBar = sub32InBar + 1;
@@ -898,7 +900,8 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
       sk = hashMix(sk, cellDim[c] ? 1 : 0);
     }
     sk = hashMix(sk, (uint64_t)(infoSelCell + 2) | ((uint64_t)pageAccent << 8) |
-                     ((uint64_t)winOn << 24) | ((uint64_t)barBeatMode << 25));
+                     ((uint64_t)winOn << 24) | ((uint64_t)barBeatMode << 25) |
+                     ((uint64_t)songTimeSigIndex() << 28));
 
     if (full || sk != prevStripKey) {
       prevStripKey = sk;
@@ -931,10 +934,11 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
 
           if (barBeatMode) {
             int64_t total32nds = framesTo32nds(punchFrames[b], bpm);
-            constexpr int32_t SUB32_PER_BAR = BEATS_PER_BAR * 8;
-            int32_t bar = (int32_t)(total32nds / SUB32_PER_BAR) + 1;
-            int32_t sub32InBar = (int32_t)(total32nds % SUB32_PER_BAR);
-            int32_t beatInBar = (sub32InBar / 8) + 1;
+            const int32_t sub32PerBar = max((int32_t)1, songTimeSigSub32PerBar());
+            const int32_t sub32PerPulse = max((int32_t)1, songTimeSigSub32PerPulse());
+            int32_t bar = (int32_t)(total32nds / sub32PerBar) + 1;
+            int32_t sub32InBar = (int32_t)(total32nds % sub32PerBar);
+            int32_t beatInBar = (sub32InBar / sub32PerPulse) + 1;
             int32_t eighthInBar = (sub32InBar / 4) + 1;
             int32_t sixteenthInBar = (sub32InBar / 2) + 1;
             int32_t thirtySecondInBar = sub32InBar + 1;
@@ -2102,10 +2106,14 @@ FLASHMEM void drawTimelineTicksInWindow(Surface &s, int innerX, int innerY, int 
   int64_t cfStart = max((int64_t)0, winStartF);
   int64_t cfEnd   = min((int64_t)looper::MAX_REC_FRAMES, winEndF);
 
+  const uint32_t barTicks = looper::songTimeSigBarTicks();
+  const uint32_t pulseTicks = (uint32_t)looper::songTimeSigPulseEighths() * (looper::MIDI_PPQN / 2u);
+  const uint32_t pulsesPerBar = looper::songTimeSigPulsesPerBar();
+
   uint32_t smallTimeFrames = looper::SAMPLE_RATE_HZ;
   uint32_t largeTimeMult   = 5;
-  uint32_t smallBeatTicks  = looper::MIDI_PPQN;
-  uint32_t largeBeatMult   = looper::BEATS_PER_BAR;
+  uint32_t smallBeatTicks  = pulseTicks;
+  uint32_t largeBeatMult   = pulsesPerBar;
 
   switch (zoom) {
     case looper::ZOOM_1_BEAT:
@@ -2117,26 +2125,26 @@ FLASHMEM void drawTimelineTicksInWindow(Surface &s, int innerX, int innerY, int 
     case looper::ZOOM_4_BARS:
       smallTimeFrames = looper::SAMPLE_RATE_HZ / 10;
       largeTimeMult   = 10;
-      smallBeatTicks  = looper::MIDI_PPQN;
-      largeBeatMult   = looper::BEATS_PER_BAR;
+      smallBeatTicks  = pulseTicks;
+      largeBeatMult   = pulsesPerBar;
       break;
     case looper::ZOOM_16_BARS:
       smallTimeFrames = looper::SAMPLE_RATE_HZ;
       largeTimeMult   = 5;
-      smallBeatTicks  = looper::MIDI_PPQN;
-      largeBeatMult   = looper::BEATS_PER_BAR;
+      smallBeatTicks  = pulseTicks;
+      largeBeatMult   = pulsesPerBar;
       break;
     case looper::ZOOM_32_BARS:
       smallTimeFrames = 5 * looper::SAMPLE_RATE_HZ;
       largeTimeMult   = 2;
-      smallBeatTicks  = looper::BEATS_PER_BAR * looper::MIDI_PPQN;
+      smallBeatTicks  = barTicks;
       largeBeatMult   = 4;
       break;
     case looper::ZOOM_FULL:
     default:
       smallTimeFrames = 30 * looper::SAMPLE_RATE_HZ;
       largeTimeMult   = 2;
-      smallBeatTicks  = 16 * looper::BEATS_PER_BAR * looper::MIDI_PPQN;
+      smallBeatTicks  = 16u * barTicks;
       largeBeatMult   = 2;
       break;
   }

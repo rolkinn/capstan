@@ -18,7 +18,6 @@ static uint32_t hlStartFrame = 0;
 static uint32_t hlEndFrame = 0;
 static bool editingEnd = false;
 static int teMenuCursor = TE_OP_SET_PUNCH;
-static int teQuantCursor = 0;
 static int teGenCursor = TE_OP_GENERATE;
 static int teBottomCursor = TE_OP_COPY;
 static int teAudioEditCursor = TE_OP_REV;
@@ -26,17 +25,6 @@ static int teMidiCropTrimCursor = TE_OP_CROP;
 static int teClearCursor = TE_OP_CLR_NOTES;
 static int teClipIoCursor = TE_OP_LOAD_CLIP;
 static char teHdrTitleBuf[12] = "";
-
-static constexpr int QUANT_OPT_COUNT = 4;
-PROGMEM static const char *const QUANT_LABELS[QUANT_OPT_COUNT] = {
-  "4th", "8th", "16th", "32nd"
-};
-PROGMEM static const uint32_t QUANT_GRID_TICKS[QUANT_OPT_COUNT] = {
-  MIDI_PPQN,       // 4th  (480 ticks)
-  MIDI_PPQN / 2u,  // 8th  (240 ticks)
-  MIDI_PPQN / 4u,  // 16th (120 ticks)
-  MIDI_PPQN / 8u   // 32nd (60 ticks)
-};
 
 // Clipboard state for COPY / CUT -> PASTE workflow (backed by SD temp files)
 static bool clipValid = false;
@@ -46,9 +34,8 @@ static int clipSourceTrack = 0;
 static uint32_t clipStartFrame = 0;
 static uint32_t clipEndFrame = 0;
 
-// Reveal timer (hides overlay briefly to show duplicate or quantized events, then brings overlay back)
+// Reveal timer (hides overlay briefly to show duplicate events, then brings overlay back)
 static constexpr uint32_t DUPL_REVEAL_MS = 420;
-static constexpr uint32_t QUANT_REVEAL_MS = 1500;
 static uint32_t duplRevealUntilMs = 0;
 static int revealReturnCursor = TE_OP_DUPL;
 
@@ -113,9 +100,9 @@ FLASHMEM static uint32_t twoBarsAfterFrame(uint32_t frame, bool useBarGrid) {
   uint32_t clamped = min(frame, (uint32_t)MAX_REC_FRAMES - 1u);
   if (useBarGrid) {
     int64_t idx32 = max((int64_t)0, (int64_t)(framesToBeats(clamped, bpm) * 8.0 + 1e-6));
-    return max(clamped + 1u, frameForBar32ndIndex(idx32 + 64)); // +2 bars (64 x 32nds)
+    return max(clamped + 1u, frameForBar32ndIndex(idx32 + (int64_t)songTimeSigSub32PerBar() * 2LL));
   }
-  uint32_t twoBars = max(1u, beatsToFrames(2 * BEATS_PER_BAR, bpm));
+  uint32_t twoBars = max(1u, songOneBarFrames(bpm) * 2u);
   return max(clamped + 1u, min((uint32_t)MAX_REC_FRAMES, clamped + twoBars));
 }
 
@@ -123,10 +110,10 @@ FLASHMEM static uint32_t twoBarsBeforeFrame(uint32_t frame, bool useBarGrid) {
   uint32_t clamped = constrain(frame, 1u, (uint32_t)MAX_REC_FRAMES);
   if (useBarGrid) {
     int64_t idx32 = max((int64_t)1, (int64_t)(framesToBeats(clamped, bpm) * 8.0 + 1e-6));
-    int64_t prev32 = max((int64_t)0, idx32 - 64); // -2 bars (64 x 32nds)
+    int64_t prev32 = max((int64_t)0, idx32 - (int64_t)songTimeSigSub32PerBar() * 2LL);
     return min(clamped - 1u, frameForBar32ndIndex(prev32));
   }
-  uint32_t twoBars = max(1u, beatsToFrames(2 * BEATS_PER_BAR, bpm));
+  uint32_t twoBars = max(1u, songOneBarFrames(bpm) * 2u);
   uint32_t sub = (clamped > twoBars) ? (clamped - twoBars) : 0u;
   return min(clamped - 1u, sub);
 }
@@ -206,15 +193,7 @@ FLASHMEM static void opExecSetPunch(const TrackEditContext &ctx) {
 
 FLASHMEM static void opExecQuantize(const TrackEditContext &ctx) {
   if (ctx.page != Page::Midi) return;
-  int qIdx = constrain(teQuantCursor, 0, QUANT_OPT_COUNT - 1);
-  if (ctx.endFrame > ctx.startFrame) {
-    midiSeqQuantizeRegion(ctx.track, ctx.startFrame, ctx.endFrame, QUANT_GRID_TICKS[qIdx], bpm);
-  }
-
-  teMenuCursor = TE_OP_QUANTIZE;
-  revealReturnCursor = TE_OP_QUANTIZE;
-  tePhase = TrackEditPhase::DuplReveal;
-  duplRevealUntilMs = millis() + QUANT_REVEAL_MS;
+  openMidiGenModal(MidiGenKind::Quantize, ctx.track, ctx.startFrame, ctx.endFrame);
   inputSwallowModalKeys();
   uiForceRedraw();
 }
@@ -796,7 +775,7 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
 
   // Vertical navigation between rows:
   //   Row 0: SET PUNCH/LOOP REGION
-  //   Row 1 (MIDI only): QUANT (4th / 8th / 16th / 32nd)
+  //   Row 1 (MIDI only): QUANTIZE (opens live-audition Quantize modal)
   //   Row 2 (MIDI only): GENERATE / MUTATE / HUMANIZE
   //   Row 3 on MIDI / Row 1 on Audio: COPY / CUT / PASTE / DUPL
   //   Row 4 on MIDI ([ CROP ] [ TRIM ]) / Row 2 on Audio ([ REV ] [ CLR ] [ CROP ] [ TRIM ])
@@ -859,14 +838,6 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
 
   // Horizontal navigation within the active row
   if (dx != 0) {
-    if (cur == TE_OP_QUANTIZE && TRACK_EDIT_OPS[TE_OP_QUANTIZE].isEnabled(ctx)) {
-      int nextQ = constrain(teQuantCursor + dx, 0, QUANT_OPT_COUNT - 1);
-      if (nextQ != teQuantCursor) {
-        teQuantCursor = nextQ;
-        uiForceRedraw();
-      }
-      return;
-    }
     if (isMidi && cur >= TE_OP_GENERATE && cur <= TE_OP_HUMANIZE) {
       int cand = cur + dx;
       while (cand >= TE_OP_GENERATE && cand <= TE_OP_HUMANIZE) {
@@ -1017,7 +988,6 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
   const int pw = ovW - 2 * px;
   const int ph = rowH - SY(4);
   const int gap = SX(4);
-  const int colW = (pw - 4 * gap) / 5; // 5 equal column slots across the row
 
   // 2. Row 0: [ SET PUNCH REGION ]
   {
@@ -1046,37 +1016,29 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
     }
   }
 
-  // 3. Row 1 (MIDI only): QUANT  [ 4th ] [ 8th ] [ 16th ] [ 32nd ]
+  // 3. Row 1 (MIDI only): [ QUANTIZE ] (opens live-audition Grid / Strength / Swing modal)
   if (isMidi) {
     const TrackEditOpDesc &op = TRACK_EDIT_OPS[TE_OP_QUANTIZE];
     const bool enabled = op.isEnabled(ctx);
     const bool sel = enabled && (teMenuCursor == TE_OP_QUANTIZE);
-    const int qCur = constrain(teQuantCursor, 0, QUANT_OPT_COUNT - 1);
     const int ry = hdrY + hdrH + rowH;
 
-    uint64_t rk = hashStr(hashInit(), "QUANT");
-    rk = hashMix(rk, (uint64_t)pageAccent | ((uint64_t)enabled << 16) |
-                     ((uint64_t)sel << 17) | ((uint64_t)qCur << 20));
+    uint16_t pillBg = !enabled ? BG : (sel ? pageAccent : PANEL);
+    uint16_t pillFg = !enabled ? MID : (sel ? BG : INK);
+    uint16_t pillBd = !enabled ? DARK : (sel ? INK : MID);
+
+    uint64_t rk = hashStr(hashInit(), op.label);
+    rk = hashMix(rk, (uint64_t)pillBg | ((uint64_t)pillFg << 16) |
+                     ((uint64_t)pillBd << 32) | ((uint64_t)enabled << 48) |
+                     ((uint64_t)sel << 49));
     if (full || rk != prevTeRowKey[1]) {
       prevTeRowKey[1] = rk;
       Surface s(ovW, rowH);
       s.fillRect(0, 0, ovW, rowH, PANEL);
       s.fillRect(0, 0, PX, rowH, pageAccent);
       s.fillRect(ovW - PX, 0, PX, rowH, pageAccent);
-
       const int py = max(1, (rowH - ph) / 2);
-      uint16_t lblFg = !enabled ? MID : (sel ? pageAccent : INK);
-      s.drawText(px + SX(2), TY(rowH), "QUANT", lblFg);
-
-      for (int q = 0; q < QUANT_OPT_COUNT; q++) {
-        const bool qSel = sel && (q == qCur);
-        const uint16_t qBg = !enabled ? BG : (qSel ? pageAccent : PANEL);
-        const uint16_t qFg = !enabled ? MID : (qSel ? BG : INK);
-        const uint16_t qBd = !enabled ? DARK : (qSel ? INK : MID);
-        const int bx = px + (q + 1) * (colW + gap);
-        const int bw = (q == QUANT_OPT_COUNT - 1) ? (px + pw - bx) : colW;
-        s.drawPill(bx, py, bw, ph, QUANT_LABELS[q], qFg, qBg, qBd);
-      }
+      s.drawPill(px, py, pw, ph, op.label, pillFg, pillBg, pillBd);
       s.blit(ovX, ry);
     }
   }

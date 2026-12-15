@@ -27,7 +27,7 @@ FLASHMEM static bool audioParamCellFxSlot(AudioParamMode mode, int cell,
       return false;
     case AUD_PMODE_DLY_DFB:
       if (cell == AUD_CELL_VOL) { outSlot = AUD_FX_DLAY;  outLbl = "DLY"; return true; }
-      if (cell == AUD_CELL_PAN) { outSlot = AUD_FX_DFB;   outLbl = "DFB"; return true; }
+      if (cell == AUD_CELL_PAN) { outSlot = AUD_FX_DFB;   outLbl = delayFbBoxLabel(true); return true; }
       return false;
     case AUD_PMODE_RVB_TAPE:
       if (cell == AUD_CELL_VOL) { outSlot = AUD_FX_RVRB;  outLbl = "RVB"; return true; }
@@ -359,8 +359,9 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       uint8_t pctR = getAudioTrackFx(t, slotR);
       char rStr[8];
       formatAudioFxVal(pctR, rStr, sizeof(rStr));
+      bool activeR = (pctR > 0) || (slotR == AUD_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE);
       drawTwoLineParamBox(SX(286), y, SX(32), h, lblR, rStr,
-                          selC == AUD_CELL_PAN, pctR > 0, ACCENT,
+                          selC == AUD_CELL_PAN, activeR, ACCENT,
                           SY(7), SY(21), prevAudioTrackKey[visSlot][AUD_CELL_PAN], full);
     }
   }
@@ -676,6 +677,12 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
     setTrackMix(t, tr.volume, 0);
     saveSessionWhenIdle();
     uiForceRedraw();
+  } else if (!shiftHeld && audioParamMode() == AUD_PMODE_DLY_DFB && audioCell == AUD_CELL_PAN) {
+    cycleDelaySubdiv(bpm);
+    saveSessionWhenIdle();
+    audioInvalidateCache();
+    uiShowToast(delaySubdivToastLabel());
+    uiForceRedraw();
   }
 }
 
@@ -707,6 +714,11 @@ FLASHMEM static void audioOnResetParam() {
         if (getAudioTrackFx(t, fxSlot) != 0) {
           setAudioTrackFx(t, fxSlot, 0);
           saveSessionWhenIdle();
+        } else if (fxSlot == AUD_FX_DFB && getDelaySubdiv() != DLY_SUBDIV_FREE) {
+          setDelaySubdiv(DLY_SUBDIV_FREE, bpm);
+          saveSessionWhenIdle();
+          audioInvalidateCache();
+          uiShowToast(delaySubdivToastLabel());
         }
       } else if (audioCell == AUD_CELL_VOL) {
         setTrackMix(t, VOLUME_UNITY, tracks[t].balance);

@@ -1,4 +1,4 @@
-// midi_gen.h — MIDI Region GENERATE (4 Archetypes), MUTATE & HUMANIZE Modals with Live Loop Audition
+// midi_gen.h — MIDI Region GENERATE (4 Archetypes), MUTATE, HUMANIZE & QUANTIZE Modals with Live Loop Audition
 #pragma once
 #include "pages.h"
 #include "music_scale.h"
@@ -7,7 +7,8 @@ enum class MidiGenKind : uint8_t {
   None     = 0,
   Generate = 1,
   Mutate   = 2,
-  Humanize = 3
+  Humanize = 3,
+  Quantize = 4
 };
 
 enum MidiGenArchetype : uint8_t {

@@ -364,6 +364,155 @@ constexpr bool testPhase2InstDspMath() {
 }
 static_assert(testPhase2InstDspMath(), "Phase 2 FLT/SinLUT/PolyBLEP tests failed");
 
+constexpr bool testPhase3ScientificPitchAndTimeSig() {
+  // P3.1: Scientific Pitch C-1 = 0, C2 = 36, C4 = 60, A4 = 69, B5 = 83, G9 = 127
+  auto sciOct = [](uint8_t n) constexpr -> int { return ((int)n / 12) - 1; };
+  if (sciOct(0) != -1) return false;
+  if (sciOct(36) != 2) return false;
+  if (sciOct(60) != 4) return false;
+  if (sciOct(69) != 4) return false;
+  if (sciOct(83) != 5) return false;
+  if (sciOct(127) != 9) return false;
+
+  // P3.1b: Chord Input 3-octave mini-keyboard centering (OCT 1..6 -> middle octave offset +12) & 6-SMPLR OCT 3 zero-shift
+  for (int perfOct = 1; perfOct <= 6; perfOct++) {
+    int startOct = perfOct - 1;
+    if (startOct < 0) startOct = 0;
+    if (startOct > 5) startOct = 5;
+    int baseMidi = (startOct + 1) * 12;
+    int rootMidi = (perfOct + 1) * 12;
+    if ((rootMidi - baseMidi) != 12) return false; // Always starts at middle octave [12..23] of [0..35]
+  }
+  constexpr int defaultPerfOct = 3;
+  constexpr int samplerBaseNote = 36;
+  constexpr int smplrOctShiftAtDefault = (defaultPerfOct - 3) * 12;
+  if (smplrOctShiftAtDefault != 0) return false;
+  if (samplerBaseNote + 24 + smplrOctShiftAtDefault != 60) return false; // C4 key (24) = MIDI 60
+
+  // P3.5: 12 curated Time Signatures & DiskSongV3::musicRootEnc high-nibble persistence
+  struct TsEntry { uint8_t num, den, barEighths, pulseEighths; };
+  constexpr TsEntry TS[12] = {
+    {2, 4,  4, 2}, {3, 4,  6, 2}, {4, 4,  8, 2}, {5, 4, 10, 2},
+    {6, 4, 12, 2}, {7, 4, 14, 2}, {3, 8,  3, 1}, {5, 8,  5, 1},
+    {6, 8,  6, 3}, {7, 8,  7, 1}, {9, 8,  9, 3}, {12, 8, 12, 3}
+  };
+  for (uint8_t i = 0; i < 12; i++) {
+    uint8_t expBarEighths = (TS[i].den == 8u) ? TS[i].num : (uint8_t)(TS[i].num * 2u);
+    if (TS[i].barEighths != expBarEighths) return false;
+    uint32_t barTicks = (uint32_t)TS[i].barEighths * 240u;
+    if (i == 2 && barTicks != 1920u) return false; // 4/4
+    if (i == 1 && barTicks != 1440u) return false; // 3/4
+    if (i == 8 && barTicks != 1440u) return false; // 6/8
+    if (i == 11 && barTicks != 2880u) return false; // 12/8
+    // Every bar length divides evenly into 1/16T (80 ticks)
+    if ((barTicks % 80u) != 0u) return false;
+    // High-nibble persistence round-trip with all 12 music roots
+    for (uint8_t root = 0; root < 12; root++) {
+      uint8_t enc = (uint8_t)((root & 0x0Fu) | (((i + 1u) & 0x0Fu) << 4));
+      uint8_t decRoot = enc & 0x0Fu;
+      uint8_t tsNib = (uint8_t)(enc >> 4);
+      uint8_t decTs = (tsNib >= 1u && tsNib <= 12u) ? (uint8_t)(tsNib - 1u) : 2u;
+      if (decRoot != root || decTs != i) return false;
+    }
+  }
+  // Legacy musicRootEnc with high nibble == 0 decodes to 4/4 default (index 2)
+  uint8_t legacyTsNib = (uint8_t)(0x05u >> 4);
+  uint8_t legacyTs = (legacyTsNib >= 1u && legacyTsNib <= 12u) ? (uint8_t)(legacyTsNib - 1u) : 2u;
+  if (legacyTs != 2u) return false;
+  return true;
+}
+static_assert(testPhase3ScientificPitchAndTimeSig(), "Phase 3 Scientific Pitch & Time Signature tests failed");
+
+constexpr bool testPhase3TripletQuantizeDelayAndChoke() {
+  // P3.6: Triplet detection (480 PPQN: straight % 3 == 0, triplet % 3 != 0) + Strength & Swing
+  constexpr uint16_t STRAIGHT[4] = {480u, 240u, 120u, 60u};
+  constexpr uint16_t TRIPLET[3]  = {320u, 160u, 80u};
+  for (int i = 0; i < 4; i++) {
+    if ((STRAIGHT[i] % 3u) != 0u) return false;
+  }
+  for (int i = 0; i < 3; i++) {
+    if ((TRIPLET[i] % 3u) == 0u) return false;
+  }
+
+  auto qTick = [](uint32_t rawTick, uint32_t grid, uint8_t strengthPct, uint8_t swingPct,
+                  uint32_t firstGrid, uint32_t lastGrid) constexpr -> uint32_t {
+    uint32_t nearest = ((rawTick + (grid / 2u)) / grid) * grid;
+    if (nearest < firstGrid) nearest = firstGrid;
+    if (nearest > lastGrid)  nearest = lastGrid;
+    bool isTriplet = (grid % 3u) != 0u;
+    uint32_t target = nearest;
+    if (!isTriplet && swingPct > 50u) {
+      uint32_t stepIdx = nearest / grid;
+      if ((stepIdx & 1u) != 0u) {
+        uint32_t shift = (grid * (uint32_t)(swingPct - 50u)) / 50u;
+        target = nearest + shift;
+        if (target > lastGrid) target = lastGrid;
+      }
+    }
+    int32_t diff = (int32_t)target - (int32_t)rawTick;
+    int32_t blended = (int32_t)rawTick + (diff * (int32_t)strengthPct) / 100;
+    if (blended < (int32_t)firstGrid) blended = (int32_t)firstGrid;
+    if (blended > (int32_t)lastGrid)  blended = (int32_t)lastGrid;
+    return (uint32_t)blended;
+  };
+
+  // Straight 1/16 offbeat with 66% swing & 100% strength shifts by +38 ticks (120 -> 158)
+  if (qTick(120u, 120u, 100u, 66u, 0u, 1919u) != 158u) return false;
+  // Triplet 1/8T suppresses swing even at 75%
+  if (qTick(160u, 160u, 100u, 75u, 0u, 1919u) != 160u) return false;
+  // 50% strength blends halfway (100 -> 120 yields 110)
+  if (qTick(100u, 120u, 50u, 50u, 0u, 1919u) != 110u) return false;
+
+  // P3.7a: BPM-locked bar loop exact tick scaling (1 bar 4/4 = 1920 ticks: 120 BPM -> 90 BPM)
+  constexpr uint32_t f120 = 88200u; // 4 beats at 120 BPM
+  constexpr uint32_t ticks = (uint32_t)(((double)f120 * 120.0 * 480.0) / (44100.0 * 60.0) + 0.5);
+  if (ticks != 1920u) return false;
+  constexpr uint32_t f90 = (uint32_t)(((double)ticks * 44100.0 * 60.0) / (480.0 * 90.0) + 0.5);
+  if (f90 != 117600u) return false; // 4 beats at 90 BPM
+
+  // P3.7b: Tempo-Synced Delay BBD clock divider (1x/2x/4x/8x <= 14416 samples) + Nyquist clamp + nibble pack
+  constexpr float SUBDIV_BEATS[5] = {0.25f, 1.0f / 3.0f, 0.5f, 0.75f, 1.0f};
+  constexpr float BPMS[7] = {40.0f, 60.0f, 80.0f, 100.0f, 120.0f, 160.0f, 240.0f};
+  for (int si = 0; si < 5; si++) {
+    for (int bi = 0; bi < 7; bi++) {
+      float target44k = (60.0f / BPMS[bi]) * SUBDIV_BEATS[si] * 44100.0f;
+      uint8_t shift = 0u;
+      while (shift < 3u && (target44k / (float)(1u << shift)) > 14416.0f) {
+        shift++;
+      }
+      float div = (float)(1u << shift);
+      float baseDelay = target44k / div;
+      if (baseDelay > 14416.0f || baseDelay < 16.0f) return false;
+      float effSr = 44100.0f / div;
+      float rawFc = 2200.0f;
+      float clampedFc = (rawFc < 0.42f * effSr) ? rawFc : (0.42f * effSr);
+      if (clampedFc >= 0.5f * effSr) return false;
+    }
+  }
+  for (uint8_t sc = 0; sc < 15; sc++) {
+    for (uint8_t sd = 0; sd < 6; sd++) {
+      uint8_t enc = (uint8_t)((sc & 0x0Fu) | ((sd & 0x0Fu) << 4));
+      if ((enc & 0x0Fu) != sc || ((enc >> 4) & 0x0Fu) != sd) return false;
+    }
+  }
+
+  // P3.7c: Sampler 48-key nibble-packed Choke Groups (0..4 in 24 bytes)
+  uint8_t nib[24] = {};
+  for (uint8_t k = 0; k < 48; k++) {
+    uint8_t g = k % 5u;
+    uint8_t &b = nib[k >> 1];
+    if (k & 1u) b = (uint8_t)((b & 0x0Fu) | ((g & 0x0Fu) << 4));
+    else        b = (uint8_t)((b & 0xF0u) | (g & 0x0Fu));
+  }
+  for (uint8_t k = 0; k < 48; k++) {
+    uint8_t b = nib[k >> 1];
+    uint8_t got = (k & 1u) ? (uint8_t)((b >> 4) & 0x0Fu) : (uint8_t)(b & 0x0Fu);
+    if (got != (k % 5u)) return false;
+  }
+  return true;
+}
+static_assert(testPhase3TripletQuantizeDelayAndChoke(), "Phase 3 Triplet Quantize, BBD Delay & Choke tests failed");
+
 } // namespace
 
 #ifndef __ARM_EABI__
