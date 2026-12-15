@@ -43,6 +43,7 @@ static volatile uint16_t tunerBlockPeak = 0;
 static int16_t tunerPrevM1              = 0;
 
 static uint16_t songTunerRefTenths = DEFAULT_TUNER_REF_TENTHS;
+volatile float songTunerRefRatio = 1.0f;
 
 // Main-loop detector & smoothing state
 static uint32_t lastDetectMs = 0;
@@ -191,13 +192,15 @@ FLASHMEM uint16_t tunerRefTenths() {
 }
 
 FLASHMEM void setTunerRefTenths(uint16_t tenths) {
-  if (tenths == 0) {
-    songTunerRefTenths = DEFAULT_TUNER_REF_TENTHS;
-  } else {
-    songTunerRefTenths = (uint16_t)constrain((int)tenths,
-                                             (int)MIN_TUNER_REF_TENTHS,
-                                             (int)MAX_TUNER_REF_TENTHS);
-  }
+  uint16_t clamped = (tenths == 0)
+                         ? DEFAULT_TUNER_REF_TENTHS
+                         : (uint16_t)constrain((int)tenths,
+                                               (int)MIN_TUNER_REF_TENTHS,
+                                               (int)MAX_TUNER_REF_TENTHS);
+  songTunerRefTenths = clamped;
+  songTunerRefRatio = (clamped == DEFAULT_TUNER_REF_TENTHS)
+                          ? 1.0f
+                          : ((float)clamped * (1.0f / (float)DEFAULT_TUNER_REF_TENTHS));
 }
 
 FLASHMEM const char *tunerSourceLabel(TunerSource src) {

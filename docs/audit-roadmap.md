@@ -147,7 +147,7 @@ Update this table at the end of every completed phase after running `python buil
 |---|---|---|---|---|---|
 | **Baseline (`v2.3`)** | Verified | — | — | Audit completed; `docs/audit-roadmap.md` initialized | ITCM: `163,512 B` (`328 B` free) · DTCM free: `73,248 B` (M01) / `58,176 B` (M02) · RAM2 free: `6,880 B` |
 | **Phase 0** | Completed | `P0.1`, `P0.2`, `P0.3`, `P0.4`, `P0.5`, `P0.6`, `P0.8a` | `P0.7` (`ModalOps` deferred), `P0.8b` (doc/skill baseline sync deferred) | 1: Option A (`128`-slot `SamplerFilePool`); 2: Option A (`LooperEngine::update` unified in Phase 0); 3: Option A (per-fn `.flashmem.fn.*` sections, `patch.py` untouched); 4: Option A (`P0.8a` `constexpr` C++17 + ELF/Python unit tests now) | ITCM: `151,688 B` (`12,152 B` free, M01) / `151,816 B` (`12,024 B` free, M02) · DTCM free: `84,096 B` (M01) / `69,024 B` (M02) · RAM2 free: `10,976 B` |
-| **Phase 1** | Pending | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Phase 1** | Completed | `P1.1`, `P1.2`, `P1.3`, `P1.4`, `P1.5` | — | 1: Option A (per-inst `TapeUnit[8]` + `CompUnit[8]` + weighted Aux); 2: Option A (inline uncontended `LIN`/`USB`/`smpRec` + zero-bleed contended capture + `AUX FX: MON ONLY` badge); 3: Option A (shorten earlier legato Note-Offs + `preserveLegato` in Humanize/Mutate); 4: Option A (live `A4 REF` on Fm2Op/PD/NoiseDrone + pitched SF2 `scaleTuning > 0`) | ITCM: `152,680 B` (`11,160 B` free, M01) / `152,744 B` (`11,096 B` free, M02) · DTCM free: `79,168 B` (M01) / `64,064 B` (M02) · RAM2 free: `8,928 B` |
 | **Phase 2** | Pending | *TBD* | *TBD* | *TBD* | *TBD* |
 | **Phase 3** | Pending | *TBD* | *TBD* | *TBD* | *TBD* |
 | **Phase 4** | Pending | *TBD* | *TBD* | *TBD* | *TBD* |

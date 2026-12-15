@@ -187,6 +187,90 @@ static_assert(willRunThisBlockModel(false, true, 0, 0, 22050), "CountIn at sampl
 static_assert(!willRunThisBlockModel(false, true, 0, 22050 - 128, 22050), "Wrap on last sample starts Running on next block");
 static_assert(willRunThisBlockModel(false, true, 0, 22050 - 127, 22050), "Wrap before last sample starts Running mid-block");
 
+// ---- 4. Phase 1 Invariants (P1.1 Per-Inst Aux, P1.2 Input FX Arb, P1.5 A4 REF) ----
+struct InstAuxGainsModel {
+  float chorSend;
+  float dlySend;
+  float verbSend;
+  float dryTrim;
+};
+
+constexpr InstAuxGainsModel computeInstAuxGains(uint8_t instChor, uint8_t instDly, uint8_t instVerb,
+                                                uint8_t masterChor, uint8_t masterDly, uint8_t masterVerb) {
+  int effChor = (int)instChor - (int)masterChor;
+  if (effChor < 0) effChor = 0;
+  int effDly = (int)instDly - (int)masterDly;
+  if (effDly < 0) effDly = 0;
+  int effVerb = (int)instVerb - (int)masterVerb;
+  if (effVerb < 0) effVerb = 0;
+
+  float c = (effChor > 0) ? ((float)effChor * 0.01f) : 0.0f;
+  float d = (effDly > 0) ? ((float)effDly * 0.01f) : 0.0f;
+  float v = (effVerb > 0) ? ((float)effVerb * 0.01f) : 0.0f;
+  float dry = 1.0f;
+  if (effChor > 0) dry *= (1.0f - 0.50f * c);
+  if (effVerb > 0) dry *= (1.0f - 0.30f * v);
+  return InstAuxGainsModel{c, d, v, dry};
+}
+
+constexpr bool testPhase1InstAuxIsolation() {
+  // Dry instrument (0% Aux) remains strictly isolated (0.0 sends, 1.0 dryTrim) even with Master FX or wet sibling
+  constexpr InstAuxGainsModel dryInst = computeInstAuxGains(0, 0, 0, 20, 30, 40);
+  if (dryInst.chorSend != 0.0f || dryInst.dlySend != 0.0f || dryInst.verbSend != 0.0f) return false;
+  if (cfabs(dryInst.dryTrim - 1.0f) > 1e-6f) return false;
+
+  // Wet sibling (0% Chor, 60% Dly, 80% Verb) with 0% Master FX gets full weighted sends
+  constexpr InstAuxGainsModel wetInst = computeInstAuxGains(0, 60, 80, 0, 0, 0);
+  if (wetInst.chorSend != 0.0f) return false;
+  if (cfabs(wetInst.dlySend - 0.60f) > 1e-6f) return false;
+  if (cfabs(wetInst.verbSend - 0.80f) > 1e-6f) return false;
+  if (cfabs(wetInst.dryTrim - (1.0f - 0.30f * 0.80f)) > 1e-6f) return false;
+
+  // Master excess subtraction: inst <= master clamps excess to 0, inst > master sends difference
+  constexpr InstAuxGainsModel excessInst = computeInstAuxGains(50, 40, 80, 50, 60, 30);
+  if (excessInst.chorSend != 0.0f || excessInst.dlySend != 0.0f) return false;
+  if (cfabs(excessInst.verbSend - 0.50f) > 1e-6f) return false;
+  if (cfabs(excessInst.dryTrim - (1.0f - 0.30f * 0.50f)) > 1e-6f) return false;
+  return true;
+}
+static_assert(testPhase1InstAuxIsolation(), "Phase 1 per-instrument Aux isolation & excess subtraction failed");
+
+constexpr int selectInputInlineStripModel(bool preferLineInline, bool preferUsbInline,
+                                          bool lineActive, bool usbActive) {
+  if (preferLineInline) return 0;
+  if (preferUsbInline) return 1;
+  if (lineActive) return 0;
+  return usbActive ? 1 : 0;
+}
+
+constexpr uint8_t effMasterForArbModel(uint8_t masterPct, bool smpRecActive, uint8_t inputPct) {
+  return (smpRecActive && inputPct > 0u) ? 0u : masterPct;
+}
+
+static_assert(selectInputInlineStripModel(true, false, false, true) == 0, "LIN/smpRec pins inlineStrip to 0 even if USB active");
+static_assert(selectInputInlineStripModel(false, true, true, true) == 1, "USB pins inlineStrip to 1 even if Line active");
+static_assert(selectInputInlineStripModel(false, false, false, true) == 1, "Unpinned USB-only selects strip 1");
+static_assert(effMasterForArbModel(75u, true, 40u) == 0u, "Stopped smpRec with active Input Aux preempts Master tank");
+static_assert(effMasterForArbModel(75u, true, 0u) == 75u, "Stopped smpRec with 0% Input Aux preserves Master tank");
+static_assert(effMasterForArbModel(75u, false, 40u) == 75u, "Non-smpRec respects active Master tank");
+
+constexpr float tunerRefRatioModel(uint16_t tenths) {
+  uint16_t c = (tenths < 4000u) ? 4000u : ((tenths > 4800u) ? 4800u : tenths);
+  return (c == 4400u) ? 1.0f : ((float)c * (1.0f / 4400.0f));
+}
+
+constexpr float sf2TunerMultiplierModel(uint16_t tenths, int16_t scaleTuning) {
+  return (scaleTuning > 0) ? tunerRefRatioModel(tenths) : 1.0f;
+}
+
+static_assert(tunerRefRatioModel(4400u) == 1.0f, "A4=440.0 Hz produces exact 1.0f ratio");
+static_assert(cfabs(tunerRefRatioModel(4320u) - (432.0f / 440.0f)) < 1e-6f, "A4=432.0 Hz ratio accurate");
+static_assert(cfabs(tunerRefRatioModel(4420u) - (442.0f / 440.0f)) < 1e-6f, "A4=442.0 Hz ratio accurate");
+static_assert(cfabs(tunerRefRatioModel(3500u) - (400.0f / 440.0f)) < 1e-6f, "A4 REF clamps below 400.0 Hz");
+static_assert(cfabs(tunerRefRatioModel(5200u) - (480.0f / 440.0f)) < 1e-6f, "A4 REF clamps above 480.0 Hz");
+static_assert(sf2TunerMultiplierModel(4320u, 0) == 1.0f, "SF2 unpitched zone (scaleTuning == 0) stays at 1.0x");
+static_assert(cfabs(sf2TunerMultiplierModel(4320u, 100) - (432.0f / 440.0f)) < 1e-6f, "SF2 pitched zone scales with A4 REF");
+
 } // namespace
 
 #ifndef __ARM_EABI__

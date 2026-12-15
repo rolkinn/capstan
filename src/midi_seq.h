@@ -119,7 +119,8 @@ bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t endFrame, ui
 bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,
                        uint32_t &outStartTick, uint32_t &outEndTick, uint8_t &outVelocity);
 bool midiSeqInsertNoteFast(int track, uint8_t note, uint32_t startTick, uint32_t endTick,
-                           uint8_t velocity, uint32_t maxAllowedTick, bool *outPoolFull = nullptr);
+                           uint8_t velocity, uint32_t maxAllowedTick,
+                           bool *outPoolFull = nullptr, bool preserveLegato = false);
 void midiSeqFinalizeBatchEdit(int track, float bpm);
 bool midiSeqInsertNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, uint8_t velocity, float bpm);
 bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float bpm);

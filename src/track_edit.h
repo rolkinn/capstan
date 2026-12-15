@@ -70,7 +70,7 @@ void trackEditOpenActionMenu();
 void trackEditBeginPastePositioning(int targetTrack);
 void trackEditOpenPasteMenu();
 void trackEditCancel();
-void trackEditReset();
+void trackEditReset(bool restorePreview = true);
 void trackEditTick();
 
 void trackEditModalDir(uint8_t dir);

@@ -25,7 +25,7 @@ const char *midiGenHeaderTitle();
 void openMidiGenModal(MidiGenKind kind, int track, uint32_t startFrame, uint32_t endFrame);
 void cancelMidiGenModal();
 void applyMidiGenModal();
-void resetMidiGenModal();
+void resetMidiGenModal(bool restorePreview = true);
 void invalidateMidiGenModalCache();
 
 void midiGenToggleLoopAudition();

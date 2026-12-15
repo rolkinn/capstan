@@ -2,6 +2,7 @@
 // Hybrid RAM1 Attack/Micro-Loop Pre-Roll Cache + Shared Ring-Locked SDIO Streamer
 #include "inst_sf2.h"
 #include "inst_sampler.h"
+#include "tuner.h"
 #include "storage.h"
 #include "paged_dir_scanner.h"
 #include "ui.h"
@@ -3301,6 +3302,9 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
                           : 0.0f;
   float totalTuneCents = (float)tuneX100 + sv.livePitchCents + vibCents + modEnvPitch;
   float pitchMul = ((defOvrMask & SF2_DEF_OVR_PITCHWHEEL) == 0u) ? rt.pitchBendRatio : 1.0f;
+  if (z.scaleTuning > 0u) {
+    pitchMul *= tunerRefRatio();
+  }
   if (totalTuneCents != 0.0f) {
     pitchMul *= sf2FastExp2(constrain(totalTuneCents * (1.0f / 1200.0f), -10.0f, 4.0f));
   }

@@ -1,5 +1,6 @@
 // inst_fm2op.cpp — Modular 2-Operator FM Synthesizer Instrument Engine
 #include "inst_fm2op.h"
+#include "tuner.h"
 #include <Arduino.h>
 #include <math.h>
 #include <stdio.h>
@@ -138,8 +139,9 @@ static inline uint32_t cyclesToPhase32(float cycles) {
 static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
                              int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
-  float aRatio = fmSynthRatioFloat(p.op[0].ratioX100) * rt.pitchBendRatio;
-  float bRatio = fmSynthRatioFloat(p.op[1].ratioX100) * rt.pitchBendRatio;
+  const float pitchMul = rt.pitchBendRatio * tunerRefRatio();
+  float aRatio = fmSynthRatioFloat(p.op[0].ratioX100) * pitchMul;
+  float bRatio = fmSynthRatioFloat(p.op[1].ratioX100) * pitchMul;
   uint32_t aStep = (uint32_t)((float)v.baseStep * aRatio);
   uint32_t bStep = (uint32_t)((float)v.baseStep * bRatio);
 

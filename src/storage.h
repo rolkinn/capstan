@@ -57,6 +57,7 @@ const char *currentSongName();
 bool songIsSaved();
 bool songHasUnsavedChanges();
 void markSongDirty();
+void setSongDirtyState(bool dirty);
 
 int songCount();
 const char *songNameAt(int index);

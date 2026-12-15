@@ -66,6 +66,7 @@ static uint32_t    genStartFrame = 0;
 static uint32_t    genEndFrame = 0;
 static bool        hasBackupClip = false;
 static bool        hasUndoSnapshot = false;
+static bool        savedSongDirty = false;
 
 static bool     savedLoopOn = false;
 static bool     savedPunchOn = false;
@@ -150,8 +151,9 @@ FLASHMEM static void restoreSavedLoopState() {
 }
 
 static inline void genEmitNote(uint8_t note, uint32_t t0, uint32_t t1,
-                               uint8_t vel, uint32_t maxTick, bool &poolFull) {
-  midiSeqInsertNoteFast(genTrack, note, t0, t1, vel, maxTick, &poolFull);
+                               uint8_t vel, uint32_t maxTick, bool &poolFull,
+                               bool preserveLegato = false) {
+  midiSeqInsertNoteFast(genTrack, note, t0, t1, vel, maxTick, &poolFull, preserveLegato);
 }
 
 FLASHMEM static void runChordProgressionGen(uint32_t startTick, uint32_t endTick, uint32_t maxTick, bool &poolFull) {
@@ -573,7 +575,7 @@ FLASHMEM static void runTransformFromBaseline(uint32_t startTick, uint32_t endTi
     uint32_t abs1 = min(endTick, abs0 + (uint32_t)max((int64_t)1, newDur));
     if (abs1 <= abs0) abs1 = abs0 + 1u;
     genEmitNote((uint8_t)constrain(newNote, 0, 127),
-                abs0, abs1, (uint8_t)constrain(newVel, 1, 127), maxTick, poolFull);
+                abs0, abs1, (uint8_t)constrain(newVel, 1, 127), maxTick, poolFull, true);
   };
 
   while (offset < totalEvents) {
@@ -700,6 +702,7 @@ FLASHMEM void openMidiGenModal(MidiGenKind kind, int track, uint32_t startFrame,
   savedPunchIn = ps.punchInFrame;
   savedPunchOut = ps.punchOutFrame;
   auditionLoopApplied = false;
+  savedSongDirty = songHasUnsavedChanges();
 
   hasUndoSnapshot = midiSeqSaveTrackUndoSnapshot(genTrack);
   hasBackupClip = (kind != MidiGenKind::Generate || !hasUndoSnapshot)
@@ -754,9 +757,13 @@ FLASHMEM void cancelMidiGenModal() {
   } else if (hasBackupClip && genEndFrame > genStartFrame) {
     midiSeqRestoreClipLive(genTrack, genStartFrame, genEndFrame - genStartFrame, bpm);
   }
+  if (!savedSongDirty) {
+    setSongDirtyState(false);
+  }
   storageRemoveClipboardFiles();
   hasUndoSnapshot = false;
   hasBackupClip = false;
+  savedSongDirty = false;
   genKind = MidiGenKind::None;
   appSeekTape(genStartFrame);
   trackEditOpenActionMenu();
@@ -772,6 +779,7 @@ FLASHMEM void applyMidiGenModal() {
   storageRemoveClipboardFiles();
   hasUndoSnapshot = false;
   hasBackupClip = false;
+  savedSongDirty = false;
   genKind = MidiGenKind::None;
   appSeekTape(genStartFrame);
   trackEditCancel();
@@ -781,11 +789,28 @@ FLASHMEM void applyMidiGenModal() {
   uiForceRedraw();
 }
 
-FLASHMEM void resetMidiGenModal() {
+FLASHMEM void resetMidiGenModal(bool restorePreview) {
   if (!isMidiGenModalOpen()) return;
-  restoreSavedLoopState();
+  if (restorePreview) {
+    if (transport.mode != TransportMode::Stopped) {
+      appStopTransport();
+    }
+    restoreSavedLoopState();
+    if (hasUndoSnapshot) {
+      midiSeqRestoreTrackUndoSnapshot(genTrack, bpm);
+    } else if (hasBackupClip && genEndFrame > genStartFrame) {
+      midiSeqRestoreClipLive(genTrack, genStartFrame, genEndFrame - genStartFrame, bpm);
+    }
+    if (!savedSongDirty) {
+      setSongDirtyState(false);
+    }
+  } else {
+    auditionLoopApplied = false;
+  }
+  storageRemoveClipboardFiles();
   hasUndoSnapshot = false;
   hasBackupClip = false;
+  savedSongDirty = false;
   genKind = MidiGenKind::None;
   invalidateMidiGenModalCache();
 }

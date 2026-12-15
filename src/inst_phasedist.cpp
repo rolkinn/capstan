@@ -1,5 +1,6 @@
 // inst_phasedist.cpp — Modular Phase Distortion Synthesizer Instrument Engine
 #include "inst_phasedist.h"
+#include "tuner.h"
 #include <Arduino.h>
 #include <math.h>
 #include <stdio.h>
@@ -318,9 +319,10 @@ static inline float pdFastExp2f(float x) {
 static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt,
                                  int32_t *__restrict__ outL, int32_t *__restrict__ outR, int numFrames) {
   const FmInstEnvRates &er = instCachedEnvRates((int)v.instIdx);
-  uint32_t step1 = (uint32_t)((float)v.baseStep * rt.pitchBendRatio);
+  const float pitchMul = rt.pitchBendRatio * tunerRefRatio();
+  uint32_t step1 = (uint32_t)((float)v.baseStep * pitchMul);
   float tuneSt = pdSynthTuneSemitones(p.op[1].ratioX100);
-  float ratio2 = pdFastExp2f(tuneSt * (1.0f / 12.0f)) * rt.pitchBendRatio;
+  float ratio2 = pdFastExp2f(tuneSt * (1.0f / 12.0f)) * pitchMul;
   uint32_t step2 = (uint32_t)((float)v.baseStep * ratio2);
 
   // Line 1 (DCO1 -> DCW1 -> DCA1)

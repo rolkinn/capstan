@@ -407,6 +407,239 @@ def test_music_scale_tables():
     check(True, "All 15 SCALE_DEFS masks, cardinalities, ascending offsets, and 7 diatonic mode rotations are valid")
 
 
+def test_phase1_per_inst_aux_and_input_fx_arb():
+    # P1.1: Verify weighted per-instrument Aux isolation and Master excess subtraction
+    def calc_inst_aux(inst_pcts, master_pcts):
+        # inst_pcts: list of (chor, dly, verb); master_pcts: (chor, dly, verb)
+        m_c, m_d, m_v = master_pcts
+        out = []
+        for ic, idly, iv in inst_pcts:
+            ec = max(0, ic - m_c)
+            ed = max(0, idly - m_d)
+            ev = max(0, iv - m_v)
+            c = ec * 0.01
+            d = ed * 0.01
+            v = ev * 0.01
+            dry = 1.0
+            if ec > 0:
+                dry *= (1.0 - 0.50 * c)
+            if ev > 0:
+                dry *= (1.0 - 0.30 * v)
+            out.append((c, d, v, dry))
+        return out
+
+    # Slot 0 dry (0/0/0), Slot 1 wet (0/60/80), Slot 2 mild (40/20/10) with Master (0/0/0)
+    gains = calc_inst_aux([(0, 0, 0), (0, 60, 80), (40, 20, 10)], (0, 0, 0))
+    if gains[0] != (0.0, 0.0, 0.0, 1.0):
+        raise UnitTestFailure(f"Dry instrument leaked into Aux send: {gains[0]}")
+    if abs(gains[1][1] - 0.60) > 1e-9 or abs(gains[1][2] - 0.80) > 1e-9:
+        raise UnitTestFailure(f"Wet sibling Aux send mismatch: {gains[1]}")
+    # Combined weighted reverb feed from dry=1.0 and wet=0.5 must contain zero contribution from dry
+    dry_sig, wet_sig = 1.0, 0.5
+    verb_bus = dry_sig * gains[0][2] + wet_sig * gains[1][2]
+    if abs(verb_bus - 0.40) > 1e-9:
+        raise UnitTestFailure(f"Weighted Reverb Aux sum mismatch: {verb_bus}")
+
+    # Master excess subtraction when Master Reverb=30, Master Delay=50
+    gains_m = calc_inst_aux([(0, 0, 0), (0, 60, 80), (0, 40, 20)], (0, 50, 30))
+    if gains_m[0] != (0.0, 0.0, 0.0, 1.0):
+        raise UnitTestFailure(f"Dry slot leaked under Master excess subtraction: {gains_m[0]}")
+    if abs(gains_m[1][1] - 0.10) > 1e-9 or abs(gains_m[1][2] - 0.50) > 1e-9:
+        raise UnitTestFailure(f"Excess Aux subtraction mismatch for slot 1: {gains_m[1]}")
+    if gains_m[2][1] != 0.0 or gains_m[2][2] != 0.0 or gains_m[2][3] != 1.0:
+        raise UnitTestFailure(f"Sub-master Aux slot should clamp to 0 excess: {gains_m[2]}")
+
+    # P1.2: Verify inlineStrip pinning and stopped smpRec Master tank preemption (single-step guarantee)
+    def arb_input_aux(in_pct, master_pct, trk_pct, inst_pct, smp_rec):
+        eff_master = 0 if (smp_rec and in_pct > 0) else master_pct
+        input_owns = (in_pct > 0) and (eff_master == 0) and (trk_pct == 0) and (inst_pct == 0)
+        master_owns = (eff_master > 0) or (trk_pct > 0) or (inst_pct > 0)
+        if input_owns and master_owns:
+            raise UnitTestFailure("Single-step violation: both Input and Master claimed shared Aux tank")
+        return input_owns, master_owns
+
+    if arb_input_aux(50, 60, 0, 0, True) != (True, False):
+        raise UnitTestFailure("Stopped smpRec failed to preempt Master Aux tank")
+    if arb_input_aux(50, 60, 0, 0, False) != (False, True):
+        raise UnitTestFailure("Normal mode should yield contended Aux tank to Master")
+    if arb_input_aux(50, 0, 40, 0, True) != (False, True):
+        raise UnitTestFailure("Active track Aux must still prevent double-step during smpRec")
+    if arb_input_aux(50, 0, 0, 0, False) != (True, False):
+        raise UnitTestFailure("Uncontended LIN/USB Input Aux must claim inline ownership")
+
+    check(True, "Phase 1 per-instrument Aux isolation, Master excess subtraction, and Input FX tank arbitration invariants hold")
+
+
+def test_phase1_midi_legato_overlap_resolution():
+    # Exact Python mirror of resolveOverlappingPitchNotesForInsert() + midiSeqInsertNoteFast() in src/midi_seq.cpp
+    NOTE_OFF = 0x80
+    NOTE_ON = 0x90
+
+    def is_note_on(ev):
+        return (ev[1] & 0xF0) == NOTE_ON and ev[3] > 0
+
+    def is_note_off(ev):
+        return (ev[1] & 0xF0) == NOTE_OFF or ((ev[1] & 0xF0) == NOTE_ON and ev[3] == 0)
+
+    def event_order_key(ev):
+        # At equal tick, Note-Off must precede Note-On
+        return (ev[0], 0 if is_note_off(ev) else 1)
+
+    def insert_sorted(events, new_ev):
+        k = event_order_key(new_ev)
+        idx = len(events)
+        for i, ev in enumerate(events):
+            if event_order_key(ev) > k:
+                idx = i
+                break
+        events.insert(idx, new_ev)
+
+    def insert_note(events, start_tick, end_tick, pitch, vel, preserve_legato=False):
+        if end_tick <= start_tick:
+            end_tick = start_tick + 1
+        io_end = end_tick
+        io_vel = vel
+        has_open = False
+        open_idx = -1
+        open_tick = 0
+        next_on_after_start = 0xFFFFFFFF
+
+        i = 0
+        while i < len(events):
+            ev = events[i]
+            if ev[2] == pitch:
+                if is_note_on(ev):
+                    if ev[0] > start_tick and ev[0] < next_on_after_start:
+                        next_on_after_start = ev[0]
+                    has_open = True
+                    open_idx = i
+                    open_tick = ev[0]
+                elif is_note_off(ev) and has_open:
+                    t1 = ev[0]
+                    if open_tick < start_tick and t1 > start_tick:
+                        # Shorten earlier legato note to end cleanly at start_tick
+                        ev_off = (start_tick, ev[1], ev[2], ev[3])
+                        events.pop(i)
+                        insert_sorted(events, ev_off)
+                        has_open = False
+                        open_idx = -1
+                        i = 0
+                        continue
+                    elif open_tick == start_tick:
+                        if preserve_legato:
+                            if events[open_idx][3] > io_vel:
+                                io_vel = events[open_idx][3]
+                            if t1 > io_end:
+                                io_end = t1
+                        events.pop(i)
+                        events.pop(open_idx)
+                        has_open = False
+                        open_idx = -1
+                        i = 0
+                        continue
+                    elif (not preserve_legato) and open_tick > start_tick and open_tick < io_end:
+                        events.pop(i)
+                        events.pop(open_idx)
+                        has_open = False
+                        open_idx = -1
+                        i = 0
+                        continue
+                    has_open = False
+                    open_idx = -1
+            i += 1
+
+        if preserve_legato and next_on_after_start != 0xFFFFFFFF and io_end > next_on_after_start:
+            io_end = next_on_after_start
+        if io_end <= start_tick:
+            io_end = start_tick + 1
+
+        insert_sorted(events, (start_tick, NOTE_ON, pitch, io_vel))
+        insert_sorted(events, (io_end, NOTE_OFF, pitch, 0))
+        return events
+
+    def extract_and_verify_pairs(events, pitch):
+        pairs = []
+        open_ev = None
+        last_tick = -1
+        for ev in events:
+            if ev[0] < last_tick:
+                raise UnitTestFailure(f"Non-monotonic event ticks: {events}")
+            last_tick = ev[0]
+            if ev[2] != pitch:
+                continue
+            if is_note_on(ev):
+                if open_ev is not None:
+                    raise UnitTestFailure(f"Overlapping Note-On on pitch {pitch}: {events}")
+                open_ev = ev
+            elif is_note_off(ev):
+                if open_ev is None:
+                    raise UnitTestFailure(f"Dangling Note-Off on pitch {pitch}: {events}")
+                if ev[0] <= open_ev[0]:
+                    raise UnitTestFailure(f"Zero/negative duration note: {open_ev} -> {ev}")
+                pairs.append((open_ev[0], ev[0], open_ev[3]))
+                open_ev = None
+        if open_ev is not None:
+            raise UnitTestFailure(f"Unclosed Note-On on pitch {pitch}: {events}")
+        return pairs
+
+    # Case 1: Earlier overlapping note shortened to start_tick (not deleted!)
+    evs = []
+    insert_note(evs, 0, 480, 60, 100, preserve_legato=False)
+    insert_note(evs, 240, 720, 60, 90, preserve_legato=False)
+    pairs = extract_and_verify_pairs(evs, 60)
+    if pairs != [(0, 240, 100), (240, 720, 90)]:
+        raise UnitTestFailure(f"Legato shortening failed: expected [(0,240,100),(240,720,90)], got {pairs}")
+
+    # Case 2: Standard insert overwrites covered later note in [start, end)
+    evs2 = []
+    insert_note(evs2, 300, 400, 60, 80, preserve_legato=False)
+    insert_note(evs2, 240, 720, 60, 110, preserve_legato=False)
+    pairs2 = extract_and_verify_pairs(evs2, 60)
+    if pairs2 != [(240, 720, 110)]:
+        raise UnitTestFailure(f"Standard overwrite failed: got {pairs2}")
+
+    # Case 3: Humanize/Mutate preserveLegato=True clamps out-of-order earlier shift to nextOnAfterStart
+    evs3 = []
+    insert_note(evs3, 240, 480, 60, 95, preserve_legato=True)
+    insert_note(evs3, 100, 400, 60, 85, preserve_legato=True)
+    pairs3 = extract_and_verify_pairs(evs3, 60)
+    if pairs3 != [(100, 240, 85), (240, 480, 95)]:
+        raise UnitTestFailure(f"preserveLegato clamping failed: got {pairs3}")
+
+    # Case 4: Humanize/Mutate preserveLegato=True merges same-tick collision by max vel & max endTick
+    evs4 = []
+    insert_note(evs4, 240, 480, 60, 110, preserve_legato=True)
+    insert_note(evs4, 240, 600, 60, 80, preserve_legato=True)
+    pairs4 = extract_and_verify_pairs(evs4, 60)
+    if pairs4 != [(240, 600, 110)]:
+        raise UnitTestFailure(f"preserveLegato same-tick merge failed: got {pairs4}")
+
+    # Case 5: Different pitches never interfere
+    evs5 = []
+    insert_note(evs5, 0, 480, 60, 100, preserve_legato=True)
+    insert_note(evs5, 240, 720, 64, 90, preserve_legato=True)
+    if extract_and_verify_pairs(evs5, 60) != [(0, 480, 100)] or extract_and_verify_pairs(evs5, 64) != [(240, 720, 90)]:
+        raise UnitTestFailure("Cross-pitch interference detected")
+
+    check(True, "Phase 1 MIDI legato overlap shortening, preserveLegato clamping, same-tick merging, and Note-Off ordering verified")
+
+
+def test_phase1_tuner_ref_scaling():
+    def ref_ratio(tenths):
+        c = max(4000, min(4800, tenths))
+        return 1.0 if c == 4400 else c / 4400.0
+
+    if ref_ratio(4400) != 1.0:
+        raise UnitTestFailure("440.0 Hz must return exact 1.0 ratio")
+    if abs(ref_ratio(4320) - (432.0 / 440.0)) > 1e-12:
+        raise UnitTestFailure("432.0 Hz ratio mismatch")
+    if abs(ref_ratio(4420) - (442.0 / 440.0)) > 1e-12:
+        raise UnitTestFailure("442.0 Hz ratio mismatch")
+    if abs(ref_ratio(3900) - (400.0 / 440.0)) > 1e-12 or abs(ref_ratio(4900) - (480.0 / 440.0)) > 1e-12:
+        raise UnitTestFailure("A4 REF clamping out of [400.0, 480.0] Hz failed")
+    check(True, "Phase 1 A4 REF tuning ratio (exact 1.0 at 440.0 Hz, 432/442 Hz accuracy, [400..480] Hz clamping) verified")
+
+
 def run_all_unit_tests(selected_targets: list[str] | None = None):
     print("\n=== 5. Automated Unit Tests (Constexpr C++17 & ELF/Behavioral Suites) ===")
     targets = selected_targets if selected_targets else ["model01", "model02"]
@@ -414,6 +647,9 @@ def run_all_unit_tests(selected_targets: list[str] | None = None):
     test_elf_progmem_sin_lut(targets)
     test_sampler_pool_fuzz_and_smp2_roundtrip()
     test_music_scale_tables()
+    test_phase1_per_inst_aux_and_input_fx_arb()
+    test_phase1_midi_legato_overlap_resolution()
+    test_phase1_tuner_ref_scaling()
 
 
 def main():

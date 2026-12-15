@@ -913,7 +913,6 @@ FLASHMEM __attribute__((noinline)) static void handleForwardTapeLimitStopSlow(
 __attribute__((noinline)) static uint32_t packRecordingInputSample(
     bool smpRec, int16_t recSmpL, int16_t recSmpR,
     AudioRecSrc targetSrc, bool allowRecLine, bool allowRecUsb,
-    bool srcLineGetsAuxWet, float srcLineAuxL, float srcLineAuxR,
     int32_t lineL, int32_t lineR, int32_t uL, int32_t uR,
     int32_t midiL, int32_t midiR, float srcAudioL, float srcAudioR,
     float preFxL, float preFxR, float postFxL, float postFxR,
@@ -931,8 +930,8 @@ __attribute__((noinline)) static uint32_t packRecordingInputSample(
         break;
       case AudioRecSrc::Line:
         if (allowRecLine) {
-          rawSrcL = srcLineGetsAuxWet ? (int32_t)srcLineAuxL : lineL;
-          rawSrcR = srcLineGetsAuxWet ? (int32_t)srcLineAuxR : lineR;
+          rawSrcL = lineL;
+          rawSrcR = lineR;
         }
         break;
       case AudioRecSrc::Usb:
@@ -1170,20 +1169,29 @@ void LooperEngine::update() {
       (tMode == TransportMode::CountIn && transport.countInRemainingBeats <= 0 &&
        (transport.sampleInBeat == 0 ||
         transport.sampleInBeat + (uint32_t)AUDIO_BLOCK_SAMPLES > max(1u, spb)));
-  updateAudioInputFxTargets(inputBusOn);
+  updateAudioInputFxTargets(inputBusOn, smpRec);
   syncAudioTrackAuxTargets(willRunThisBlock ? audibleTrackMask : 0u);
 
   int32_t fmL[AUDIO_BLOCK_SAMPLES];
   int32_t fmR[AUDIO_BLOCK_SAMPLES];
   int32_t midiCapL[AUDIO_BLOCK_SAMPLES];
   int32_t midiCapR[AUDIO_BLOCK_SAMPLES];
-  uint32_t instAuxPacked[AUDIO_BLOCK_SAMPLES];
-  bool hasInstAuxSend = false;
+  float auxChorBufL[AUDIO_BLOCK_SAMPLES];
+  float auxChorBufR[AUDIO_BLOCK_SAMPLES];
+  float auxDlyBufL[AUDIO_BLOCK_SAMPLES];
+  float auxDlyBufR[AUDIO_BLOCK_SAMPLES];
+  float auxVerbBufL[AUDIO_BLOCK_SAMPLES];
+  float auxVerbBufR[AUDIO_BLOCK_SAMPLES];
+  uint8_t instDeferMask = 0u;
+  InstAuxCascadeSums instDeferSums{};
   const bool hasFm = fmSynthRenderBlock(fmL, fmR, AUDIO_BLOCK_SAMPLES,
                                         capMidiTrk,
                                         (capMidiTrk >= 0) ? midiCapL : nullptr,
                                         (capMidiTrk >= 0) ? midiCapR : nullptr,
-                                        instAuxPacked, &hasInstAuxSend);
+                                        auxChorBufL, auxChorBufR,
+                                        auxDlyBufL,  auxDlyBufR,
+                                        auxVerbBufL, auxVerbBufR,
+                                        &instDeferMask, &instDeferSums);
 
   const float liTrim = micMode ? 1.0f : lineInDigitalTrim;
   int16_t lineBufL[AUDIO_BLOCK_SAMPLES];
@@ -1212,13 +1220,17 @@ void LooperEngine::update() {
   prepareAudioTrackFxBlock(fxCtx,
                            willRunThisBlock ? processTrackMask : 0u,
                            willRunThisBlock ? audibleTrackMask : 0u,
-                           hasInstAuxSend, &inFxCtx);
+                           instDeferMask, &instDeferSums, &inFxCtx);
 
   // Process Audio Input FX chain (DRIVE -> CHORUS -> DELAY -> REVERB -> TAPE -> COMP) pre-monitor & pre-record
+  const bool preferLineInline = smpRec ? (useLine && !useUsb)
+                                       : (allowRecLine && targetSrc == AudioRecSrc::Line);
+  const bool preferUsbInline  = smpRec ? (useUsb && !useLine)
+                                       : (allowRecUsb && targetSrc == AudioRecSrc::Usb);
   processAudioInputFxBlock(inFxCtx, inputBusOn,
                            lineWanted, lineBufL, lineBufR,
                            usbIn, usbWanted, usbFrames,
-                           targetSrc == AudioRecSrc::Usb);
+                           preferLineInline, preferUsbInline);
   const bool usbEffective = usbIn || inFxCtx.usbTailActive;
   const bool monUsb = monUsbWant && usbEffective;
 
@@ -1272,9 +1284,6 @@ void LooperEngine::update() {
   const bool srcAudioGetsAuxWet = (srcAudioTrkBlock >= 0) &&
                                   !fxCtx.hasInstAux && !inFxCtx.hasAuxSend &&
                                   (fxCtx.auxSendMask == (uint8_t)(1u << srcAudioTrkBlock));
-  const bool srcLineGetsAuxWet = (targetSrc == AudioRecSrc::Line) && allowRecLine &&
-                                 inFxCtx.hasAuxSend && monLine && !masterExportActive &&
-                                 !fxCtx.hasInstAux && (fxCtx.auxSendMask == 0);
 
   int16_t tunerAudioMono[AUDIO_BLOCK_SAMPLES];
   float mixBufL[AUDIO_BLOCK_SAMPLES];
@@ -1307,12 +1316,6 @@ void LooperEngine::update() {
     float recTrackBufR[AUDIO_BLOCK_SAMPLES];
     float srcAudioBufL[AUDIO_BLOCK_SAMPLES];
     float srcAudioBufR[AUDIO_BLOCK_SAMPLES];
-    float auxChorBufL[AUDIO_BLOCK_SAMPLES];
-    float auxChorBufR[AUDIO_BLOCK_SAMPLES];
-    float auxDlyBufL[AUDIO_BLOCK_SAMPLES];
-    float auxDlyBufR[AUDIO_BLOCK_SAMPLES];
-    float auxVerbBufL[AUDIO_BLOCK_SAMPLES];
-    float auxVerbBufR[AUDIO_BLOCK_SAMPLES];
 
     const bool autoMuteRec = recording.autoMute;
     const bool expOut = expOutBlock;
@@ -1351,12 +1354,27 @@ void LooperEngine::update() {
         lineMonR *= inFxCtx.dryTrim;
       }
       if (runAnyTrackAux) {
-        auxChorBufL[i] = aChorL;
-        auxChorBufR[i] = aChorR;
-        auxDlyBufL[i]  = aDlyL;
-        auxDlyBufR[i]  = aDlyR;
-        auxVerbBufL[i] = aVerbL;
-        auxVerbBufR[i] = aVerbR;
+        if (instDeferMask & 1u) {
+          auxChorBufL[i] += aChorL;
+          auxChorBufR[i] += aChorR;
+        } else {
+          auxChorBufL[i] = aChorL;
+          auxChorBufR[i] = aChorR;
+        }
+        if (instDeferMask & 2u) {
+          auxDlyBufL[i]  += aDlyL;
+          auxDlyBufR[i]  += aDlyR;
+        } else {
+          auxDlyBufL[i]  = aDlyL;
+          auxDlyBufR[i]  = aDlyR;
+        }
+        if (instDeferMask & 4u) {
+          auxVerbBufL[i] += aVerbL;
+          auxVerbBufR[i] += aVerbR;
+        } else {
+          auxVerbBufL[i] = aVerbL;
+          auxVerbBufR[i] = aVerbR;
+        }
       }
       mixBufL[i] = (lineMonL + (float)synL) * masterGain;
       mixBufR[i] = (lineMonR + (float)synR) * masterGain;
@@ -1631,11 +1649,10 @@ void LooperEngine::update() {
       float mixR = mixBufR[i];
       float srcAudioL = (srcAudioTrkBlock >= 0) ? srcAudioBufL[i] : 0.0f;
       float srcAudioR = (srcAudioTrkBlock >= 0) ? srcAudioBufR[i] : 0.0f;
-      float srcLineAuxL = 0.0f, srcLineAuxR = 0.0f;
 
       if (runAnyTrackAux) {
         float auxWetL = 0.0f, auxWetR = 0.0f;
-        processAudioTrackAuxSample(fxCtx, fxCtx.hasInstAux ? instAuxPacked[i] : 0u,
+        processAudioTrackAuxSample(fxCtx,
                                    auxChorBufL[i], auxChorBufR[i],
                                    auxDlyBufL[i], auxDlyBufR[i],
                                    auxVerbBufL[i], auxVerbBufR[i],
@@ -1646,11 +1663,6 @@ void LooperEngine::update() {
           const float invMg = 1.0f / masterGain;
           srcAudioL += auxWetL * invMg;
           srcAudioR += auxWetR * invMg;
-        }
-        if (srcLineGetsAuxWet) {
-          const float invMg = 1.0f / masterGain;
-          srcLineAuxL = (float)lineL * inFxCtx.dryTrim + auxWetL * invMg;
-          srcLineAuxR = (float)lineR * inFxCtx.dryTrim + auxWetR * invMg;
         }
       }
 
@@ -1685,7 +1697,6 @@ void LooperEngine::update() {
         inputRing[at % INPUT_FRAMES] = packRecordingInputSample(
             smpRec, recSampleL[i], recSampleR[i],
             targetSrc, allowRecLine, allowRecUsb,
-            srcLineGetsAuxWet, srcLineAuxL, srcLineAuxR,
             lineL, lineR, uL, uR,
             (capMidiTrk >= 0) ? midiCapL[i] : 0, (capMidiTrk >= 0) ? midiCapR[i] : 0,
             srcAudioL, srcAudioR, preFxL, preFxR, postFxL, postFxR,
@@ -1699,8 +1710,12 @@ void LooperEngine::update() {
 
   if (batchMasterFx) {
     processMasterFxBlock(mixBufL, mixBufR, AUDIO_BLOCK_SAMPLES,
-                         fxCtx.hasInstAux ? instAuxPacked : nullptr,
-                         fxCtx.instChorSend, fxCtx.instDlySend, fxCtx.instVerbSend);
+                         (instDeferMask & 1u) ? auxChorBufL : nullptr,
+                         (instDeferMask & 1u) ? auxChorBufR : nullptr,
+                         (instDeferMask & 2u) ? auxDlyBufL  : nullptr,
+                         (instDeferMask & 2u) ? auxDlyBufR  : nullptr,
+                         (instDeferMask & 4u) ? auxVerbBufL : nullptr,
+                         (instDeferMask & 4u) ? auxVerbBufR : nullptr);
   }
   for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
     const float rawPostFxL = mixBufL[i];

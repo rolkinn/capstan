@@ -98,10 +98,9 @@ void bypassMasterEqGains();
 void resetMasterFxState();
 void processMasterFx(float &mixL, float &mixR);
 void processMasterFxBlock(float *mixL, float *mixR, int numFrames,
-                          const uint32_t *instAuxPacked = nullptr,
-                          float instChorSend = 0.0f,
-                          float instDlySend = 0.0f,
-                          float instVerbSend = 0.0f);
+                          const float *chorAuxL = nullptr, const float *chorAuxR = nullptr,
+                          const float *dlyAuxL = nullptr,  const float *dlyAuxR = nullptr,
+                          const float *verbAuxL = nullptr, const float *verbAuxR = nullptr);
 
 // Shared rational C1 soft-knee ceiling & 32-sample (0.73 ms) zero-overshoot lookahead linear limiter
 float softKneeClip(float x, float knee, float ceiling);
@@ -144,13 +143,43 @@ struct LookaheadMonitorLimiter {
   float run(float inL, float inR, float &outL, float &outR);
 };
 
-// Shared Instrument FX Bus (Drive -> Chorus -> Delay -> Reverb -> Tape -> Comp)
+// Per-Instrument FX Chain (Per-Slot Drive -> Tape -> Comp + Weighted Chorus -> Delay -> Reverb Aux Sends)
 // Uses the exact same Chorus, Delay, Delay Feedback, Reverb, Tape, and Comp implementations as Master FX,
-// plus per-instrument warm oversaturated Drive distortion.
+// with independent Drive, Tape, and Comp insert state per slot (I01..I08) and weighted pure-wet Aux sends.
 constexpr int CHORUS_BUF_LEN = 688; // ~15.6 ms max delay capacity at 44.1 kHz
+
+struct InstAuxCascadeSums {
+  float sumC = 0.0f;
+  float sumD = 0.0f;
+  float sumCD = 0.0f;
+  float sumCV = 0.0f;
+  float sumDV = 0.0f;
+};
+
+struct InstAuxBlockCtx {
+  bool inlineChor = false;
+  bool inlineDly = false;
+  bool inlineVerb = false;
+  bool deferChor = false;
+  bool deferDly = false;
+  bool deferVerb = false;
+  float dryTrim[NUM_INSTRUMENTS] = {};
+  float chorSend[NUM_INSTRUMENTS] = {};
+  float dlySend[NUM_INSTRUMENTS] = {};
+  float verbSend[NUM_INSTRUMENTS] = {};
+  float chorToDly = 0.0f;
+  float chorToVerb = 0.0f;
+  float dlyToVerb = 0.0f;
+  InstAuxCascadeSums deferSums;
+};
+
 void resetInstFxState();
 void resetInstBusFxTanks();
 void resetInstDriveState(int instIdx);
+void resetInstSlotInsertState(int instIdx);
+void syncInstSlotInsertParams(int instIdx, uint8_t tapePct, uint8_t compPct);
+void processInstSlotInsertBlock(int instIdx, uint8_t tapePct, uint8_t compPct,
+                                int32_t *bufL, int32_t *bufR, int numFrames);
 float processInstDriveSample(int instIdx, uint8_t drivePct, float x);
 float processInstDriveChannelSample(int instIdx, int ch, uint8_t drivePct, float x);
 void processInstDriveBlock(int instIdx, uint8_t drivePct, int32_t *bufL, int32_t *bufR, int numFrames);
@@ -158,6 +187,18 @@ void setInstFxParams(uint8_t chorusPct, uint8_t delayPct, uint8_t delayFbPct, ui
                      uint8_t tapePct = 0, uint8_t compPct = 0);
 bool isInstFxChainEnabled();
 bool instNeedsSharedAuxSend();
+void prepareInstAuxBlock(InstAuxBlockCtx &ictx, uint8_t sendInstMask,
+                         const uint8_t chorPct[NUM_INSTRUMENTS],
+                         const uint8_t dlyPct[NUM_INSTRUMENTS],
+                         const uint8_t verbPct[NUM_INSTRUMENTS]);
+void runInstInlineAuxBlock(const InstAuxBlockCtx &ictx,
+                           float *chorBufL, float *chorBufR,
+                           float *dlyBufL,  float *dlyBufR,
+                           float *verbBufL, float *verbBufR,
+                           int numFrames,
+                           int32_t *outL, int32_t *outR,
+                           int32_t *capOutL, int32_t *capOutR,
+                           float &outTailPeak);
 void processInstFxSample(float &xL, float &xR,
                          float *outPureAuxWetL = nullptr,
                          float *outPureAuxWetR = nullptr,
@@ -177,9 +218,6 @@ struct AudioTrackFxBlockCtx {
   bool runDlyAux;
   bool runVerbAux;
   bool hasInstAux;
-  float instChorSend;
-  float instDlySend;
-  float instVerbSend;
   float dryTrim[NUM_AUDIO_TRACKS];
   float chorSend[NUM_AUDIO_TRACKS];
   float dlySend[NUM_AUDIO_TRACKS];
@@ -204,12 +242,13 @@ struct AudioInputFxBlockCtx {
 void resetAudioInputFxState();
 void syncAudioInputFxParams(const AudioTrackFxParams &fx);
 void setAudioInputOutGain(uint8_t volStep, float targetGain, bool snap = false);
-void updateAudioInputFxTargets(bool inputBusEnabled);
+void updateAudioInputFxTargets(bool inputBusEnabled, bool smpRecActive = false);
+bool isAudioInputAuxMonitorOnly();
 void processAudioInputFxBlock(AudioInputFxBlockCtx &inCtx,
                               bool inputBusEnabled,
                               bool lineActive, int16_t *lineBufL, int16_t *lineBufR,
                               bool usbStreamActive, bool usbWanted, uint32_t *usbFrames,
-                              bool preferUsbInline);
+                              bool preferLineInline, bool preferUsbInline);
 
 void resetAudioTrackFxState(int trackIdx);
 void resetAllAudioTrackFxState();
@@ -217,9 +256,10 @@ void syncAudioTrackFxParams(int trackIdx, const AudioTrackFxParams &fx);
 bool anyAudioTrackDelayOrReverbActive();
 void syncAudioTrackAuxTargets(uint8_t audibleTrackMask);
 void prepareAudioTrackFxBlock(AudioTrackFxBlockCtx &ctx, uint8_t processTrackMask, uint8_t audibleTrackMask,
-                              bool instAuxAvailable, AudioInputFxBlockCtx *inCtx = nullptr);
+                              uint8_t instDeferMask, const InstAuxCascadeSums *instDeferSums = nullptr,
+                              AudioInputFxBlockCtx *inCtx = nullptr);
 void processAudioTrackInsertBlock(int trackIdx, bool stereo, float *sl, float *sr, int numFrames);
-void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx, uint32_t instPackedSample,
+void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx,
                                 float chorInL, float chorInR,
                                 float dlyInL, float dlyInR,
                                 float verbInL, float verbInR,

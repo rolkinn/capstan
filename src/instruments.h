@@ -8,6 +8,8 @@
 
 namespace looper {
 
+struct InstAuxCascadeSums;
+
 constexpr int NUM_INST_TYPES = 5;  // 0: 2-Op FM, 1: Phase Dist, 2: Sampler, 3: Noise Texture Drone, 4: SoundFont (.sf2)
 
 enum class InstType : uint8_t {
@@ -390,7 +392,11 @@ bool fmSynthHasActiveOutput();
 // Audio ISR block renderer (called from LooperEngine::update() at 44.1 kHz, 128 samples)
 bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
                         int captureMidiTrack = -1, int32_t *capOutL = nullptr, int32_t *capOutR = nullptr,
-                        uint32_t *instAuxOut = nullptr, bool *outHasInstAux = nullptr);
+                        float *auxChorL = nullptr, float *auxChorR = nullptr,
+                        float *auxDlyL = nullptr,  float *auxDlyR = nullptr,
+                        float *auxVerbL = nullptr, float *auxVerbR = nullptr,
+                        uint8_t *outInstDeferMask = nullptr,
+                        InstAuxCascadeSums *outInstDeferSums = nullptr);
 
 // SD Card Persistence: Song instruments (`INST.DAT`) and individual `.FMI` files
 bool fmSynthSaveSong(FsFile &f);

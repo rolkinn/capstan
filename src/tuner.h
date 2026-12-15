@@ -55,8 +55,10 @@ void tunerPushMono16(const int16_t *mono, int numFrames);
 void tunerPushSilenceBlock(int numFrames);
 
 // Per-song A4 reference frequency in tenths of Hz (4000..4800)
+extern volatile float songTunerRefRatio;
 uint16_t tunerRefTenths();
 void setTunerRefTenths(uint16_t tenths);
+static inline float tunerRefRatio() { return songTunerRefRatio; }
 
 // Main-loop Tuner lifecycle & 20 Hz YIN / 30 Hz UI readout update
 void tunerActivate(TunerSource src, bool muteOutput);

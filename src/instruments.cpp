@@ -96,7 +96,7 @@ static bool clipboardValid = false;
 // Per-instrument runtime state (pitch bend, CC, telemetry) and cached envelope rates
 static FmInstRuntime instRt[NUM_INSTRUMENTS];
 static float instCurLevel[NUM_INSTRUMENTS];
-static float instFxCurOutLvl = 1.0f;
+static uint8_t instInsertTailBlocks[NUM_INSTRUMENTS] = {};
 FmInstEnvRates instEnvRates[NUM_INSTRUMENTS];
 
 // 32-voice polyphonic pool: 8 voices max per instrument slot (I01..I08)
@@ -283,6 +283,7 @@ uint8_t instGetTape(int instIdx) {
 FLASHMEM void instSetTape(int instIdx, int pct) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   instTapePct[instIdx] = (uint8_t)constrain(pct, 0, (int)INST_FX_MAX);
+  syncInstSlotInsertParams(instIdx, instTapePct[instIdx], instCompPct[instIdx]);
 }
 
 uint8_t instGetComp(int instIdx) {
@@ -293,6 +294,7 @@ uint8_t instGetComp(int instIdx) {
 FLASHMEM void instSetComp(int instIdx, int pct) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   instCompPct[instIdx] = (uint8_t)constrain(pct, 0, (int)INST_FX_MAX);
+  syncInstSlotInsertParams(instIdx, instTapePct[instIdx], instCompPct[instIdx]);
 }
 
 FLASHMEM bool fmSynthIsSlotEmpty(int instIdx) {
@@ -338,6 +340,7 @@ FLASHMEM void fmSynthResetToDefault(int instIdx, bool keepName) {
   }
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
+  instInsertTailBlocks[instIdx] = 0;
   tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   syncInstCurLevel(instIdx);
@@ -346,6 +349,7 @@ FLASHMEM void fmSynthResetToDefault(int instIdx, bool keepName) {
 FLASHMEM void fmSynthCreateInSlot(int instIdx, InstType type) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   fmSynthSilenceInst(instIdx);
+  instInsertTailBlocks[instIdx] = 0;
   tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   samplerClearSlot(instIdx);
@@ -370,6 +374,7 @@ FLASHMEM void fmSynthCreateInSlot(int instIdx, InstType type) {
 FLASHMEM void fmSynthDeleteSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   fmSynthSilenceInst(instIdx);
+  instInsertTailBlocks[instIdx] = 0;
   tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
   samplerClearSlot(instIdx);
@@ -399,10 +404,12 @@ FLASHMEM bool fmSynthCopySlot(int instIdx) {
 FLASHMEM bool fmSynthPasteSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || !clipboardValid) return false;
   fmSynthSilenceInst(instIdx);
+  instInsertTailBlocks[instIdx] = 0;
   resetInstDriveState(instIdx);
   patches[instIdx] = clipboardPatch;
   instTapePct[instIdx] = clipboardTapePct;
   instCompPct[instIdx] = clipboardCompPct;
+  syncInstSlotInsertParams(instIdx, instTapePct[instIdx], instCompPct[instIdx]);
   syncInstCurLevel(instIdx);
   samplerPasteSlot(instIdx);
   sf2PasteSlot(instIdx);
@@ -458,7 +465,7 @@ FLASHMEM void fmSynthResetAll() {
   lastFxMidiTrack = -1;
   lastCapMidiTrack = -1;
   lastExclusiveCapTrack = -1;
-  instFxCurOutLvl = 1.0f;
+  memset(instInsertTailBlocks, 0, sizeof(instInsertTailBlocks));
   instBusLimiter.reset();
   instCapLimiter.reset();
   latchedDroneMask = 0;
@@ -1231,6 +1238,9 @@ FLASHMEM bool fmSynthHasActiveOutput() {
   for (int i = 0; i < NUM_FM_VOICES; i++) {
     if (voices[i].active) return true;
   }
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    if (instInsertTailBlocks[i] > 0) return true;
+  }
   return instFxTailFrames > 0 || instLimTailFrames > 0;
 }
 
@@ -1354,19 +1364,10 @@ __attribute__((noinline)) static void scaleInstLevelBlock(int32_t *bufL, int32_t
   }
 }
 
-__attribute__((noinline)) static void noteInstFxTailSend(
-    int inst, const InstFxParams &fx, uint8_t tapePct, uint8_t compPct, int numFrames,
-    uint8_t &maxChor, uint8_t &maxDly, uint8_t &maxDfb, uint8_t &maxVerb,
-    uint8_t &maxTape, uint8_t &maxComp) {
+__attribute__((noinline)) static void noteInstAuxTailSend(int inst, const InstFxParams &fx, int numFrames) {
   if (inst >= 0 && inst < NUM_INSTRUMENTS) {
     tailFxInstMask |= (uint8_t)(1u << inst);
   }
-  if (fx.chorus > maxChor) maxChor = fx.chorus;
-  if (fx.delay > maxDly) maxDly = fx.delay;
-  if (fx.delayFeedback > maxDfb) maxDfb = fx.delayFeedback;
-  if (fx.reverb > maxVerb) maxVerb = fx.reverb;
-  if (tapePct > maxTape) maxTape = tapePct;
-  if (compPct > maxComp) maxComp = compPct;
   if (fx.delay > 0 || fx.reverb > 0) {
     int32_t dlyTail = (fx.delay > 0)
                           ? (int32_t)(SAMPLE_RATE_HZ * (0.6f + 0.044f * (float)fx.delayFeedback))
@@ -1376,11 +1377,8 @@ __attribute__((noinline)) static void noteInstFxTailSend(
                           : 0;
     int32_t reqTail = max(dlyTail, revTail);
     if (reqTail > instFxTailFrames) instFxTailFrames = reqTail;
-  } else {
-    int32_t minTail = (tapePct > 0) ? (2 * numFrames) : numFrames;
-    if (fx.chorus > 0) {
-      minTail = max(minTail, (int32_t)CHORUS_BUF_LEN);
-    }
+  } else if (fx.chorus > 0) {
+    int32_t minTail = max((int32_t)numFrames, (int32_t)CHORUS_BUF_LEN);
     if (instFxTailFrames < minTail) {
       instFxTailFrames = minTail;
     }
@@ -1388,17 +1386,98 @@ __attribute__((noinline)) static void noteInstFxTailSend(
   instFxSilentBlocks = 0;
 }
 
+__attribute__((noinline)) static void routeInstToAuxAndMix(
+    int inst, const int32_t *bufL, const int32_t *bufR, int numFrames,
+    const InstAuxBlockCtx &ictx,
+    float *auxChorL, float *auxChorR, bool &wroteChor,
+    float *auxDlyL,  float *auxDlyR,  bool &wroteDly,
+    float *auxVerbL, float *auxVerbR, bool &wroteVerb,
+    int32_t *outL, int32_t *outR,
+    int32_t *capOutL, int32_t *capOutR) {
+  constexpr float INV_I16 = 1.0f / 32768.0f;
+  constexpr float MASTER_NORM_INV_I16 = 0.70794578f / 32768.0f;
+
+  if (ictx.chorSend[inst] > 0.0f && (ictx.inlineChor || ictx.deferChor) && auxChorL && auxChorR) {
+    const float sc = ictx.chorSend[inst] * (ictx.deferChor ? MASTER_NORM_INV_I16 : INV_I16);
+    if (!wroteChor) {
+      for (int i = 0; i < numFrames; i++) {
+        auxChorL[i] = (float)bufL[i] * sc;
+        auxChorR[i] = (float)bufR[i] * sc;
+      }
+      wroteChor = true;
+    } else {
+      for (int i = 0; i < numFrames; i++) {
+        auxChorL[i] += (float)bufL[i] * sc;
+        auxChorR[i] += (float)bufR[i] * sc;
+      }
+    }
+  }
+  if (ictx.dlySend[inst] > 0.0f && (ictx.inlineDly || ictx.deferDly) && auxDlyL && auxDlyR) {
+    const float sc = ictx.dlySend[inst] * (ictx.deferDly ? MASTER_NORM_INV_I16 : INV_I16);
+    if (!wroteDly) {
+      for (int i = 0; i < numFrames; i++) {
+        auxDlyL[i] = (float)bufL[i] * sc;
+        auxDlyR[i] = (float)bufR[i] * sc;
+      }
+      wroteDly = true;
+    } else {
+      for (int i = 0; i < numFrames; i++) {
+        auxDlyL[i] += (float)bufL[i] * sc;
+        auxDlyR[i] += (float)bufR[i] * sc;
+      }
+    }
+  }
+  if (ictx.verbSend[inst] > 0.0f && (ictx.inlineVerb || ictx.deferVerb) && auxVerbL && auxVerbR) {
+    const float sc = ictx.verbSend[inst] * (ictx.deferVerb ? MASTER_NORM_INV_I16 : INV_I16);
+    if (!wroteVerb) {
+      for (int i = 0; i < numFrames; i++) {
+        auxVerbL[i] = (float)bufL[i] * sc;
+        auxVerbR[i] = (float)bufR[i] * sc;
+      }
+      wroteVerb = true;
+    } else {
+      for (int i = 0; i < numFrames; i++) {
+        auxVerbL[i] += (float)bufL[i] * sc;
+        auxVerbR[i] += (float)bufR[i] * sc;
+      }
+    }
+  }
+
+  const float dTrim = ictx.dryTrim[inst];
+  if (fabsf(dTrim - 1.0f) > 1e-4f) {
+    for (int i = 0; i < numFrames; i++) {
+      int32_t dL = (int32_t)((float)bufL[i] * dTrim);
+      int32_t dR = (int32_t)((float)bufR[i] * dTrim);
+      outL[i] += dL;
+      outR[i] += dR;
+      if (capOutL && capOutR) {
+        capOutL[i] += dL;
+        capOutR[i] += dR;
+      }
+    }
+  } else {
+    for (int i = 0; i < numFrames; i++) {
+      outL[i] += bufL[i];
+      outR[i] += bufR[i];
+      if (capOutL && capOutR) {
+        capOutL[i] += bufL[i];
+        capOutR[i] += bufR[i];
+      }
+    }
+  }
+}
+
 FLASHMEM __attribute__((noinline)) static void renderSharedCapInstBlock(
     int inst, int captureMidiTrack, int numFrames,
     const FmPatch &p, const FmInstRuntime &rt, const InstEngineOps *ops,
     int tunerInst, bool tunerMuteInst, uint8_t iTape, uint8_t iComp,
-    bool hasDrive, bool hasBusFx, bool silentInst,
+    bool hasDrive, bool hasAuxFx, bool silentInst,
     bool hasLevelScale, float startLvl, float targetLvl, bool rampingLvl,
-    float fxOutStart, float fxOutTarget, float invFrames,
-    bool &anyFxSend, bool &capUsedFxSend,
-    uint8_t &maxChor, uint8_t &maxDly, uint8_t &maxDfb, uint8_t &maxVerb,
-    uint8_t &maxTape, uint8_t &maxComp,
-    int32_t *fxSendL, int32_t *fxSendR,
+    float invFrames, const InstAuxBlockCtx &ictx,
+    bool &anyAuxSend, bool &capUsedAuxSend,
+    float *auxChorL, float *auxChorR, bool &wroteChor,
+    float *auxDlyL,  float *auxDlyR,  bool &wroteDly,
+    float *auxVerbL, float *auxVerbR, bool &wroteVerb,
     int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR) {
   int32_t otherL[AUDIO_BLOCK_SAMPLES] = {};
   int32_t otherR[AUDIO_BLOCK_SAMPLES] = {};
@@ -1430,12 +1509,15 @@ FLASHMEM __attribute__((noinline)) static void renderSharedCapInstBlock(
     applyInstDriveBlock(NUM_INSTRUMENTS + inst, p.fx.drive, capInstL, capInstR, numFrames);
     applyInstDriveBlock(inst, p.fx.drive, otherL, otherR, numFrames);
   }
+  if (iTape > 0 || iComp > 0) {
+    processInstSlotInsertBlock(inst, iTape, iComp, capInstL, capInstR, numFrames);
+  }
 
   const float lvlStep = rampingLvl ? ((targetLvl - startLvl) * invFrames) : 0.0f;
+  if (hasLevelScale) {
+    scaleInstLevelBlock(capInstL, capInstR, numFrames, startLvl, lvlStep);
+  }
   if (inst == tunerInst && tunerMuteInst) {
-    if (hasLevelScale) {
-      scaleInstLevelBlock(capInstL, capInstR, numFrames, startLvl, lvlStep);
-    }
     instCurLevel[inst] = targetLvl;
     for (int i = 0; i < numFrames; i++) {
       capOutL[i] += capInstL[i];
@@ -1444,39 +1526,26 @@ FLASHMEM __attribute__((noinline)) static void renderSharedCapInstBlock(
     return;
   }
 
-  // Route non-captured voices directly to monitor bus (isolated from capture stem & exclusive FX bus)
+  // Route non-captured voices directly to monitor bus (isolated from capture stem & exclusive Aux bus)
   if (hasLevelScale) {
     scaleInstLevelBlock(otherL, otherR, numFrames, startLvl, lvlStep);
   }
+  instCurLevel[inst] = targetLvl;
   for (int i = 0; i < numFrames; i++) {
     outL[i] += otherL[i];
     outR[i] += otherR[i];
   }
 
-  if (hasBusFx && !silentInst) {
-    const float preTgt = (fxOutTarget > 1e-5f) ? (targetLvl / fxOutTarget) : 0.0f;
-    const float preSt  = (fxOutStart  > 1e-5f) ? min(2.0f, startLvl / fxOutStart) : preTgt;
-    if (fabsf(preTgt - 1.0f) > 1e-4f || fabsf(preSt - 1.0f) > 1e-4f) {
-      scaleInstLevelBlock(capInstL, capInstR, numFrames, preSt, (preTgt - preSt) * invFrames);
-    }
-    instCurLevel[inst] = targetLvl;
-    if (!anyFxSend) {
-      memset(fxSendL, 0, numFrames * sizeof(int32_t));
-      memset(fxSendR, 0, numFrames * sizeof(int32_t));
-      anyFxSend = true;
-    }
-    capUsedFxSend = true;
-    noteInstFxTailSend(inst, p.fx, iTape, iComp, numFrames,
-                       maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp);
-    for (int i = 0; i < numFrames; i++) {
-      fxSendL[i] += capInstL[i];
-      fxSendR[i] += capInstR[i];
-    }
+  if (hasAuxFx && !silentInst) {
+    anyAuxSend = true;
+    capUsedAuxSend = true;
+    noteInstAuxTailSend(inst, p.fx, numFrames);
+    routeInstToAuxAndMix(inst, capInstL, capInstR, numFrames, ictx,
+                         auxChorL, auxChorR, wroteChor,
+                         auxDlyL,  auxDlyR,  wroteDly,
+                         auxVerbL, auxVerbR, wroteVerb,
+                         outL, outR, capOutL, capOutR);
   } else {
-    if (hasLevelScale) {
-      scaleInstLevelBlock(capInstL, capInstR, numFrames, startLvl, lvlStep);
-    }
-    instCurLevel[inst] = targetLvl;
     for (int i = 0; i < numFrames; i++) {
       outL[i] += capInstL[i];
       outR[i] += capInstR[i];
@@ -1487,7 +1556,7 @@ FLASHMEM __attribute__((noinline)) static void renderSharedCapInstBlock(
 }
 
 __attribute__((noinline)) static void finishInstFxTailBlock(int numFrames, float tailPeak,
-                                                                     uint8_t maxDly, bool measuredPeak) {
+                                                            uint8_t maxDly, bool measuredPeak) {
   instFxTailFrames = max((int32_t)0, instFxTailFrames - (int32_t)numFrames);
   if (measuredPeak) {
     if (tailPeak < 1.5e-4f) {
@@ -1503,159 +1572,7 @@ __attribute__((noinline)) static void finishInstFxTailBlock(int numFrames, float
     instFxSilentBlocks = 0;
     tailFxInstMask = 0;
     lastFxMidiTrack = -1;
-    setInstFxParams(0, 0, 0, 0, 0, 0);
-  }
-}
-
-__attribute__((noinline)) static void packInstAuxBlock(const int32_t *sendL, const int32_t *sendR,
-                                                                int numFrames, uint32_t *instAuxOut,
-                                                                bool *outHasInstAux) {
-  if (!instAuxOut || !outHasInstAux) return;
-  int n = min(numFrames, (int)AUDIO_BLOCK_SAMPLES);
-  for (int i = 0; i < n; i++) {
-    int16_t sL = (int16_t)constrain((sendL[i] + 1) >> 1, -32768, 32767);
-    int16_t sR = (int16_t)constrain((sendR[i] + 1) >> 1, -32768, 32767);
-    instAuxOut[i] = (uint16_t)sL | ((uint32_t)(uint16_t)sR << 16);
-  }
-  *outHasInstAux = true;
-}
-
-__attribute__((noinline)) static bool computeInstFxMaxOutLvl(
-    bool anyActive, int tunerInst, bool tunerMuteInst, uint8_t allowedFxMask, float &outMaxLvl) {
-  float maxLvl = 0.0f;
-  bool anyFxBus = false;
-  const uint8_t effTailMask = tailFxInstMask & allowedFxMask;
-  if (instFxTailFrames > 0 && effTailMask != 0u) {
-    for (int ti = 0; ti < NUM_INSTRUMENTS; ti++) {
-      if ((effTailMask & (uint8_t)(1u << ti)) == 0u) continue;
-      if (patches[ti].type == (uint8_t)InstType::None) continue;
-      if (ti == tunerInst && tunerMuteInst) continue;
-      float tgt = INST_LEVEL_LUT[constrain(instPatchLevel(patches[ti]), 0, (int)VOLUME_MAX)];
-      if (tgt > maxLvl) maxLvl = tgt;
-      anyFxBus = true;
-    }
-  }
-  if (anyActive) {
-    uint8_t activeInstMask = 0;
-    for (int vIdx = 0; vIdx < NUM_FM_VOICES; vIdx++) {
-      if (voices[vIdx].active && voices[vIdx].instIdx < NUM_INSTRUMENTS) {
-        activeInstMask |= (uint8_t)(1u << voices[vIdx].instIdx);
-      }
-    }
-    activeInstMask &= allowedFxMask;
-    for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
-      if ((activeInstMask & (uint8_t)(1u << inst)) == 0) continue;
-      if (inst == tunerInst && tunerMuteInst) continue;
-      const FmPatch &p = patches[inst];
-      if (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0 ||
-          instTapePct[inst] > 0 || instCompPct[inst] > 0) {
-        float tgt = INST_LEVEL_LUT[constrain(instPatchLevel(p), 0, (int)VOLUME_MAX)];
-        if (tgt > maxLvl) maxLvl = tgt;
-        anyFxBus = true;
-      }
-    }
-  }
-  outMaxLvl = anyFxBus ? maxLvl : 1.0f;
-  return anyFxBus;
-}
-
-__attribute__((noinline)) static void runInstFxBusBlock(
-    bool anyFxSend, bool wantCap, bool exclusiveCapFx, uint8_t allowedFxMask, int captureMidiTrack,
-    bool capUsedFxSend, bool otherUsedFxSend, int numFrames,
-    uint8_t maxChor, uint8_t maxDly, uint8_t maxDfb, uint8_t maxVerb,
-    uint8_t maxTape, uint8_t maxComp,
-    float fxOutStart, float fxOutTarget, float invFrames,
-    int32_t *fxSendL, int32_t *fxSendR,
-    int32_t *outL, int32_t *outR, int32_t *capOutL, int32_t *capOutR,
-    uint32_t *instAuxOut, bool *outHasInstAux) {
-  if (anyFxSend) {
-    lastFxMidiTrack = (capUsedFxSend && !otherUsedFxSend) ? (int8_t)captureMidiTrack : (int8_t)-1;
-  }
-  const bool routeFxToCap = wantCap && exclusiveCapFx &&
-                            ((capUsedFxSend && !otherUsedFxSend) ||
-                             (!anyFxSend && lastFxMidiTrack == (int8_t)captureMidiTrack));
-
-  const uint8_t effTailMask = tailFxInstMask & allowedFxMask;
-  if (instFxTailFrames > 0 && effTailMask != 0u) {
-    for (int ti = 0; ti < NUM_INSTRUMENTS; ti++) {
-      if ((effTailMask & (uint8_t)(1u << ti)) == 0u) continue;
-      if (patches[ti].type == (uint8_t)InstType::None) continue;
-      const InstFxParams &tfx = patches[ti].fx;
-      if (tfx.chorus > maxChor) maxChor = tfx.chorus;
-      if (tfx.delay > maxDly) maxDly = tfx.delay;
-      if (tfx.delayFeedback > maxDfb) maxDfb = tfx.delayFeedback;
-      if (tfx.reverb > maxVerb) maxVerb = tfx.reverb;
-      if (instTapePct[ti] > maxTape) maxTape = instTapePct[ti];
-      if (instCompPct[ti] > maxComp) maxComp = instCompPct[ti];
-    }
-  }
-  setInstFxParams(maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp);
-
-  const bool instChainActive = isInstFxChainEnabled();
-  const bool needSharedAux   = anyFxSend && instNeedsSharedAuxSend();
-  const bool scaleFxOut      = (fabsf(fxOutTarget - 1.0f) > 1e-4f) || (fabsf(fxOutStart - 1.0f) > 1e-4f);
-  const float fxGStep        = scaleFxOut ? ((fxOutTarget - fxOutStart) * invFrames) : 0.0f;
-  float fxG                  = fxOutStart;
-  float tailPeak = 0.0f;
-  if (!instChainActive) {
-    if (anyFxSend) {
-      if (scaleFxOut) {
-        scaleInstLevelBlock(fxSendL, fxSendR, numFrames, fxOutStart, fxGStep);
-      }
-      if (needSharedAux) {
-        packInstAuxBlock(fxSendL, fxSendR, numFrames, instAuxOut, outHasInstAux);
-      }
-      for (int i = 0; i < numFrames; i++) {
-        outL[i] += fxSendL[i];
-        outR[i] += fxSendR[i];
-        if (routeFxToCap) {
-          capOutL[i] += fxSendL[i];
-          capOutR[i] += fxSendR[i];
-        }
-      }
-    }
-  } else {
-    float xBufL[AUDIO_BLOCK_SAMPLES];
-    float xBufR[AUDIO_BLOCK_SAMPLES];
-    if (anyFxSend) {
-      for (int i = 0; i < numFrames; i++) {
-        xBufL[i] = (float)fxSendL[i] * (1.0f / 32768.0f);
-        xBufR[i] = (float)fxSendR[i] * (1.0f / 32768.0f);
-      }
-    } else {
-      memset(xBufL, 0, (size_t)numFrames * sizeof(float));
-      memset(xBufR, 0, (size_t)numFrames * sizeof(float));
-    }
-
-    processInstFxBlock(xBufL, xBufR, numFrames, nullptr, nullptr, nullptr);
-    for (int i = 0; i < numFrames; i++) {
-      float xL = xBufL[i];
-      float xR = xBufR[i];
-      float absSum = fabsf(xL) + fabsf(xR);
-      if (absSum > tailPeak) tailPeak = absSum;
-      if (scaleFxOut) {
-        fxG += fxGStep;
-        xL *= fxG;
-        xR *= fxG;
-      }
-      int32_t wetL = (int32_t)(xL * 32768.0f);
-      int32_t wetR = (int32_t)(xR * 32768.0f);
-      fxSendL[i] = wetL;
-      fxSendR[i] = wetR;
-      outL[i] += wetL;
-      outR[i] += wetR;
-      if (routeFxToCap) {
-        capOutL[i] += wetL;
-        capOutR[i] += wetR;
-      }
-    }
-    if (needSharedAux) {
-      packInstAuxBlock(fxSendL, fxSendR, numFrames, instAuxOut, outHasInstAux);
-    }
-  }
-  instFxCurOutLvl = fxOutTarget;
-  if (!anyFxSend && instFxTailFrames > 0) {
-    finishInstFxTailBlock(numFrames, tailPeak, maxDly, instChainActive);
+    setInstFxParams(0, 0, 0, 0);
   }
 }
 
@@ -1684,8 +1601,7 @@ FLASHMEM __attribute__((noinline)) static bool prepareCapInstMaskSlow(
     if (inst == tunerInst && tunerMuteInst) continue;
     const FmPatch &p = patches[inst];
     if (p.type == (uint8_t)InstType::None) continue;
-    if (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0 ||
-        instTapePct[inst] > 0 || instCompPct[inst] > 0) {
+    if (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0) {
       return true;
     }
   }
@@ -1694,8 +1610,13 @@ FLASHMEM __attribute__((noinline)) static bool prepareCapInstMaskSlow(
 
 bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
                         int captureMidiTrack, int32_t *capOutL, int32_t *capOutR,
-                        uint32_t *instAuxOut, bool *outHasInstAux) {
-  if (outHasInstAux) *outHasInstAux = false;
+                        float *auxChorL, float *auxChorR,
+                        float *auxDlyL,  float *auxDlyR,
+                        float *auxVerbL, float *auxVerbR,
+                        uint8_t *outInstDeferMask,
+                        InstAuxCascadeSums *outInstDeferSums) {
+  if (outInstDeferMask) *outInstDeferMask = 0u;
+  if (outInstDeferSums) *outInstDeferSums = InstAuxCascadeSums{};
   if (synthEvTail != synthEvHead) {
     fmSynthProcessQueuedEvents();
   }
@@ -1714,14 +1635,28 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
   }
 
   bool anyActive = false;
+  uint8_t activeCapMask = 0;
+  uint8_t activeOtherMask = 0;
   for (int vIdx = 0; vIdx < NUM_FM_VOICES; vIdx++) {
-    if (voices[vIdx].active) {
+    if (voices[vIdx].active && voices[vIdx].instIdx < NUM_INSTRUMENTS) {
       anyActive = true;
-      break;
+      const uint8_t bit = (uint8_t)(1u << voices[vIdx].instIdx);
+      if (wantCap && voices[vIdx].midiTrack == (uint8_t)captureMidiTrack) {
+        activeCapMask |= bit;
+      } else {
+        activeOtherMask |= bit;
+      }
+    }
+  }
+  uint8_t insertTailMask = 0;
+  for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
+    if (instInsertTailBlocks[inst] > 0) {
+      insertTailMask |= (uint8_t)(1u << inst);
     }
   }
   const bool hasWavPreview = samplerHasActivePreview();
-  if (!anyActive && !hasWavPreview && instFxTailFrames <= 0 && instLimTailFrames <= 0 && !isInstFxChainEnabled()) {
+  if (!anyActive && insertTailMask == 0u && !hasWavPreview &&
+      instFxTailFrames <= 0 && instLimTailFrames <= 0 && !isInstFxChainEnabled()) {
     if (!wantCap) {
       lastCapMidiTrack = -1;
       lastExclusiveCapTrack = -1;
@@ -1756,36 +1691,71 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
   memset(outL, 0, numFrames * sizeof(int32_t));
   memset(outR, 0, numFrames * sizeof(int32_t));
 
-  int32_t fxSendL[AUDIO_BLOCK_SAMPLES];
-  int32_t fxSendR[AUDIO_BLOCK_SAMPLES];
-  bool anyFxSend = false;
-  bool capUsedFxSend = false;
-  bool otherUsedFxSend = false;
-  uint8_t maxChor = 0, maxDly = 0, maxDfb = 0, maxVerb = 0, maxTape = 0, maxComp = 0;
-  float fxOutTarget = 1.0f;
   const uint8_t allowedFxMask = exclusiveCapFx ? capInstMask : (uint8_t)0xFFu;
-  const bool anyFxBusInst = computeInstFxMaxOutLvl(anyActive, tunerInst, tunerMuteInst, allowedFxMask, fxOutTarget);
-  const float fxOutStart  = anyFxBusInst ? instFxCurOutLvl : 1.0f;
-  const float invFrames   = 1.0f / (float)max(1, numFrames);
+  uint8_t sendAuxMask = 0u;
+  uint8_t chorPct[NUM_INSTRUMENTS] = {};
+  uint8_t dlyPct[NUM_INSTRUMENTS] = {};
+  uint8_t verbPct[NUM_INSTRUMENTS] = {};
+  uint8_t maxChor = 0, maxDly = 0, maxDfb = 0, maxVerb = 0;
 
-  if (anyActive) {
-    for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
-      bool hasCapVoice = false;
-      bool hasOtherVoice = false;
-      for (int vIdx = 0; vIdx < NUM_FM_VOICES; vIdx++) {
-        if (voices[vIdx].active && voices[vIdx].instIdx == (uint8_t)inst) {
-          if (wantCap && voices[vIdx].midiTrack == (uint8_t)captureMidiTrack) {
-            hasCapVoice = true;
-          } else {
-            hasOtherVoice = true;
-          }
-        }
+  const uint8_t soundingMask = activeCapMask | activeOtherMask | insertTailMask;
+  const uint8_t effTailMask = (instFxTailFrames > 0) ? (tailFxInstMask & allowedFxMask) : 0u;
+  for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
+    const uint8_t bit = (uint8_t)(1u << inst);
+    const FmPatch &p = patches[inst];
+    if (p.type == (uint8_t)InstType::None) continue;
+    const bool hasAux = (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0);
+    if (!hasAux) continue;
+    const bool mutedByTuner = (inst == tunerInst && tunerMuteInst);
+    const bool allowedHere = ((activeCapMask & bit) != 0u) || ((allowedFxMask & bit) != 0u);
+    if (!mutedByTuner && allowedHere && (soundingMask & bit) != 0u) {
+      const int instLvl = constrain(instPatchLevel(p), 0, (int)VOLUME_MAX);
+      const float targetLvl = INST_LEVEL_LUT[instLvl];
+      const bool silentInst = (fabsf(targetLvl - instCurLevel[inst]) <= 1e-4f) && (instLvl <= 0);
+      if (!silentInst) {
+        sendAuxMask |= bit;
+        chorPct[inst] = p.fx.chorus;
+        dlyPct[inst]  = p.fx.delay;
+        verbPct[inst] = p.fx.reverb;
+        if (p.fx.chorus > maxChor) maxChor = p.fx.chorus;
+        if (p.fx.delay  > maxDly)  maxDly  = p.fx.delay;
+        if (p.fx.delay > 0 && p.fx.delayFeedback > maxDfb) maxDfb = p.fx.delayFeedback;
+        if (p.fx.reverb > maxVerb) maxVerb = p.fx.reverb;
       }
-      if (!hasCapVoice && !hasOtherVoice) continue;
+    }
+    if ((effTailMask & bit) != 0u) {
+      if (p.fx.chorus > maxChor) maxChor = p.fx.chorus;
+      if (p.fx.delay  > maxDly)  maxDly  = p.fx.delay;
+      if (p.fx.delay > 0 && p.fx.delayFeedback > maxDfb) maxDfb = p.fx.delayFeedback;
+      if (p.fx.reverb > maxVerb) maxVerb = p.fx.reverb;
+    }
+  }
+
+  setInstFxParams(maxChor, maxDly, maxDfb, maxVerb);
+  InstAuxBlockCtx ictx;
+  prepareInstAuxBlock(ictx, sendAuxMask, chorPct, dlyPct, verbPct);
+
+  bool anyAuxSend = false;
+  bool capUsedAuxSend = false;
+  bool otherUsedAuxSend = false;
+  bool wroteChor = false;
+  bool wroteDly = false;
+  bool wroteVerb = false;
+  const float invFrames = 1.0f / (float)max(1, numFrames);
+
+  if (anyActive || insertTailMask != 0u) {
+    for (int inst = 0; inst < NUM_INSTRUMENTS; inst++) {
+      const uint8_t bit = (uint8_t)(1u << inst);
+      const bool hasCapVoice = (activeCapMask & bit) != 0u;
+      const bool hasOtherVoice = (activeOtherMask & bit) != 0u;
+      const bool hasVoice = hasCapVoice || hasOtherVoice;
+      const bool drainInsertTail = (!hasVoice && instInsertTailBlocks[inst] > 0);
+      if (!hasVoice && !drainInsertTail) continue;
 
       const FmPatch &p = patches[inst];
       const InstEngineOps *ops = instEngineForType((InstType)p.type);
       if (!ops || !ops->renderVoice) {
+        instInsertTailBlocks[inst] = 0;
         for (int vIdx = 0; vIdx < NUM_FM_VOICES; vIdx++) {
           if (voices[vIdx].instIdx == (uint8_t)inst) {
             voices[vIdx].active = false;
@@ -1797,9 +1767,9 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
       const uint8_t iTape = instTapePct[inst];
       const uint8_t iComp = instCompPct[inst];
       const bool hasDrive = (p.fx.drive > 0);
-      const bool hasBusFx = (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0 ||
-                             iTape > 0 || iComp > 0);
-      const bool otherUsesBusFx = hasBusFx && !exclusiveCapFx;
+      const bool hasInsert = (iTape > 0 || iComp > 0);
+      const bool hasAuxFx = (p.fx.chorus > 0 || p.fx.delay > 0 || p.fx.reverb > 0);
+      const bool otherUsesAuxFx = hasAuxFx && !exclusiveCapFx;
       const int instLvl = constrain(instPatchLevel(p), 0, (int)VOLUME_MAX);
       const float targetLvl = INST_LEVEL_LUT[instLvl];
       const float startLvl = instCurLevel[inst];
@@ -1808,7 +1778,42 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
       const bool silentInst = (!rampingLvl && instLvl <= 0);
       const FmInstRuntime &rt = instRt[inst];
 
-      if (inst != tunerInst && !hasCapVoice && !hasDrive && !otherUsesBusFx && !hasLevelScale) {
+      if (drainInsertTail) {
+        instInsertTailBlocks[inst]--;
+        if (iTape == 0 || silentInst || (inst == tunerInst && tunerMuteInst)) continue;
+        int32_t instL[AUDIO_BLOCK_SAMPLES] = {};
+        int32_t instR[AUDIO_BLOCK_SAMPLES] = {};
+        processInstSlotInsertBlock(inst, iTape, iComp, instL, instR, numFrames);
+        if (hasLevelScale) {
+          const float gStep = rampingLvl ? ((targetLvl - startLvl) * invFrames) : 0.0f;
+          scaleInstLevelBlock(instL, instR, numFrames, startLvl, gStep);
+          instCurLevel[inst] = targetLvl;
+        }
+        if ((sendAuxMask & bit) != 0u) {
+          anyAuxSend = true;
+          otherUsedAuxSend = true;
+          noteInstAuxTailSend(inst, p.fx, numFrames);
+          routeInstToAuxAndMix(inst, instL, instR, numFrames, ictx,
+                               auxChorL, auxChorR, wroteChor,
+                               auxDlyL,  auxDlyR,  wroteDly,
+                               auxVerbL, auxVerbR, wroteVerb,
+                               outL, outR, nullptr, nullptr);
+        } else {
+          for (int i = 0; i < numFrames; i++) {
+            outL[i] += instL[i];
+            outR[i] += instR[i];
+          }
+        }
+        continue;
+      }
+
+      if (iTape > 0) {
+        instInsertTailBlocks[inst] = 2u;
+      } else {
+        instInsertTailBlocks[inst] = 0u;
+      }
+
+      if (inst != tunerInst && !hasCapVoice && !hasDrive && !hasInsert && !otherUsesAuxFx && !hasLevelScale) {
         for (int vIdx = 0; vIdx < NUM_FM_VOICES; vIdx++) {
           FmVoice &v = voices[vIdx];
           if (v.active && v.instIdx == (uint8_t)inst) {
@@ -1821,12 +1826,14 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
       if (__builtin_expect(hasCapVoice && hasOtherVoice, 0)) {
         renderSharedCapInstBlock(inst, captureMidiTrack, numFrames, p, rt, ops,
                                  tunerInst, tunerMuteInst, iTape, iComp,
-                                 hasDrive, hasBusFx, silentInst,
+                                 hasDrive, hasAuxFx, silentInst,
                                  hasLevelScale, startLvl, targetLvl, rampingLvl,
-                                 fxOutStart, fxOutTarget, invFrames,
-                                 anyFxSend, capUsedFxSend,
-                                 maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp,
-                                 fxSendL, fxSendR, outL, outR, capOutL, capOutR);
+                                 invFrames, ictx,
+                                 anyAuxSend, capUsedAuxSend,
+                                 auxChorL, auxChorR, wroteChor,
+                                 auxDlyL,  auxDlyR,  wroteDly,
+                                 auxVerbL, auxVerbR, wroteVerb,
+                                 outL, outR, capOutL, capOutR);
         continue;
       }
 
@@ -1852,13 +1859,17 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
           applyInstDriveBlock(inst, p.fx.drive, instL, instR, numFrames);
         }
       }
+      if (hasInsert) {
+        processInstSlotInsertBlock(inst, iTape, iComp, instL, instR, numFrames);
+      }
+
+      if (hasLevelScale) {
+        const float gStep = rampingLvl ? ((targetLvl - startLvl) * invFrames) : 0.0f;
+        scaleInstLevelBlock(instL, instR, numFrames, startLvl, gStep);
+        instCurLevel[inst] = targetLvl;
+      }
 
       if (inst == tunerInst && tunerMuteInst) {
-        if (hasLevelScale) {
-          const float gStep = rampingLvl ? ((targetLvl - startLvl) * invFrames) : 0.0f;
-          scaleInstLevelBlock(instL, instR, numFrames, startLvl, gStep);
-          instCurLevel[inst] = targetLvl;
-        }
         if (hasCapVoice) {
           for (int i = 0; i < numFrames; i++) {
             capOutL[i] += instL[i];
@@ -1868,38 +1879,23 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
         continue;
       }
 
-      const bool sendToBusFx = !silentInst && (hasCapVoice ? hasBusFx : otherUsesBusFx);
-      if (sendToBusFx) {
-        // Apply relative trim into FX bus so OUT: OUTPUT LEVEL acts post-COMP
-        const float preTgt = (fxOutTarget > 1e-5f) ? (targetLvl / fxOutTarget) : 0.0f;
-        const float preSt  = (fxOutStart  > 1e-5f) ? min(2.0f, startLvl / fxOutStart) : preTgt;
-        if (fabsf(preTgt - 1.0f) > 1e-4f || fabsf(preSt - 1.0f) > 1e-4f) {
-          scaleInstLevelBlock(instL, instR, numFrames, preSt, (preTgt - preSt) * invFrames);
-        }
-        instCurLevel[inst] = targetLvl;
-
-        if (!anyFxSend) {
-          memset(fxSendL, 0, numFrames * sizeof(int32_t));
-          memset(fxSendR, 0, numFrames * sizeof(int32_t));
-          anyFxSend = true;
-        }
+      const bool sendToAux = !silentInst && (hasCapVoice ? hasAuxFx : otherUsesAuxFx);
+      if (sendToAux) {
+        anyAuxSend = true;
         if (hasCapVoice) {
-          capUsedFxSend = true;
+          capUsedAuxSend = true;
         } else {
-          otherUsedFxSend = true;
+          otherUsedAuxSend = true;
         }
-        noteInstFxTailSend(inst, p.fx, iTape, iComp, numFrames,
-                           maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp);
-        for (int i = 0; i < numFrames; i++) {
-          fxSendL[i] += instL[i];
-          fxSendR[i] += instR[i];
-        }
+        noteInstAuxTailSend(inst, p.fx, numFrames);
+        routeInstToAuxAndMix(inst, instL, instR, numFrames, ictx,
+                             auxChorL, auxChorR, wroteChor,
+                             auxDlyL,  auxDlyR,  wroteDly,
+                             auxVerbL, auxVerbR, wroteVerb,
+                             outL, outR,
+                             hasCapVoice ? capOutL : nullptr,
+                             hasCapVoice ? capOutR : nullptr);
       } else {
-        if (hasLevelScale) {
-          const float gStep = rampingLvl ? ((targetLvl - startLvl) * invFrames) : 0.0f;
-          scaleInstLevelBlock(instL, instR, numFrames, startLvl, gStep);
-          instCurLevel[inst] = targetLvl;
-        }
         for (int i = 0; i < numFrames; i++) {
           outL[i] += instL[i];
           outR[i] += instR[i];
@@ -1914,15 +1910,53 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
     }
   }
 
-  if (anyFxSend || instFxTailFrames > 0 || isInstFxChainEnabled()) {
-    runInstFxBusBlock(anyFxSend, wantCap, exclusiveCapFx, allowedFxMask, captureMidiTrack,
-                      capUsedFxSend, otherUsedFxSend, numFrames,
-                      maxChor, maxDly, maxDfb, maxVerb, maxTape, maxComp,
-                      fxOutStart, fxOutTarget, invFrames,
-                      fxSendL, fxSendR,
-                      outL, outR, capOutL, capOutR, instAuxOut, outHasInstAux);
-  } else {
-    instFxCurOutLvl = fxOutTarget;
+  if (anyAuxSend) {
+    lastFxMidiTrack = (capUsedAuxSend && !otherUsedAuxSend) ? (int8_t)captureMidiTrack : (int8_t)-1;
+  }
+  const bool routeFxToCap = wantCap && exclusiveCapFx &&
+                            ((capUsedAuxSend && !otherUsedAuxSend) ||
+                             (!anyAuxSend && lastFxMidiTrack == (int8_t)captureMidiTrack));
+
+  const bool anyInlineAux = ictx.inlineChor || ictx.inlineDly || ictx.inlineVerb;
+  float tailPeak = 0.0f;
+  if (anyInlineAux) {
+    if (ictx.inlineChor && !wroteChor && auxChorL && auxChorR) {
+      memset(auxChorL, 0, (size_t)numFrames * sizeof(float));
+      memset(auxChorR, 0, (size_t)numFrames * sizeof(float));
+    }
+    if ((ictx.inlineDly || (ictx.inlineChor && ictx.deferDly && ictx.chorToDly > 0.0f)) &&
+        !wroteDly && auxDlyL && auxDlyR) {
+      memset(auxDlyL, 0, (size_t)numFrames * sizeof(float));
+      memset(auxDlyR, 0, (size_t)numFrames * sizeof(float));
+      if (ictx.deferDly && ictx.chorToDly > 0.0f) wroteDly = true;
+    }
+    if ((ictx.inlineVerb ||
+         (ictx.inlineChor && ictx.deferVerb && ictx.chorToVerb > 0.0f) ||
+         (ictx.inlineDly  && ictx.deferVerb && ictx.dlyToVerb  > 0.0f)) &&
+        !wroteVerb && auxVerbL && auxVerbR) {
+      memset(auxVerbL, 0, (size_t)numFrames * sizeof(float));
+      memset(auxVerbR, 0, (size_t)numFrames * sizeof(float));
+      if (ictx.deferVerb && (ictx.chorToVerb > 0.0f || ictx.dlyToVerb > 0.0f)) wroteVerb = true;
+    }
+    runInstInlineAuxBlock(ictx, auxChorL, auxChorR, auxDlyL, auxDlyR, auxVerbL, auxVerbR,
+                          numFrames, outL, outR,
+                          routeFxToCap ? capOutL : nullptr,
+                          routeFxToCap ? capOutR : nullptr,
+                          tailPeak);
+  }
+  if (!anyAuxSend && instFxTailFrames > 0) {
+    finishInstFxTailBlock(numFrames, tailPeak, maxDly, anyInlineAux);
+  }
+
+  if (outInstDeferMask) {
+    uint8_t dm = 0u;
+    if (ictx.deferChor && wroteChor) dm |= 1u;
+    if (ictx.deferDly  && wroteDly)  dm |= 2u;
+    if (ictx.deferVerb && wroteVerb) dm |= 4u;
+    *outInstDeferMask = dm;
+  }
+  if (outInstDeferSums) {
+    *outInstDeferSums = ictx.deferSums;
   }
 
   if (hasWavPreview) {
@@ -1932,7 +1966,7 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
   // Zero-overshoot 32-sample (0.73 ms) lookahead linear peak guards:
   // `instBusLimiter` guards the summed master synth bus while `instCapLimiter` independently
   // guards the isolated M01..M08 stem capture bus so other unmuted MIDI tracks never pump it.
-  if (anyActive || hasWavPreview || anyFxSend || instFxTailFrames > 0 || isInstFxChainEnabled()) {
+  if (anyActive || insertTailMask != 0u || hasWavPreview || anyAuxSend || instFxTailFrames > 0 || anyInlineAux) {
     instLimTailFrames = (int32_t)LookaheadMonitorLimiter::LOOKAHEAD;
   } else {
     instLimTailFrames = max((int32_t)0, instLimTailFrames - (int32_t)numFrames);
@@ -1943,7 +1977,7 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
     runInstLimiterBlock(instCapLimiter, capOutL, capOutR, numFrames);
   }
 
-  if (!anyActive && !hasWavPreview && instFxTailFrames <= 0 && instLimTailFrames <= 0) {
+  if (!anyActive && insertTailMask == 0u && !hasWavPreview && instFxTailFrames <= 0 && instLimTailFrames <= 0) {
     instBusLimiter.reset();
     instCapLimiter.reset();
   }
@@ -2105,6 +2139,7 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
       for (int i = 0; i < fn; i++) {
         instTapePct[i] = (uint8_t)constrain((int)fxExt.tape[i], 0, (int)INST_FX_MAX);
         instCompPct[i] = (uint8_t)constrain((int)fxExt.comp[i], 0, (int)INST_FX_MAX);
+        syncInstSlotInsertParams(i, instTapePct[i], instCompPct[i]);
       }
     } else if (fxRd > 0) {
       f.seekSet(posBeforeFx);
@@ -2358,6 +2393,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   }
 
   fmSynthSilenceInst(instIdx);
+  instInsertTailBlocks[instIdx] = 0;
   resetInstDriveState(instIdx);
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
@@ -2381,6 +2417,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   if (fxRd == (int)sizeof(fxExt) && memcmp(fxExt.magic, "IF1X", 4) == 0 && fxExt.version == 1) {
     instTapePct[instIdx] = (uint8_t)constrain((int)fxExt.tape, 0, (int)INST_FX_MAX);
     instCompPct[instIdx] = (uint8_t)constrain((int)fxExt.comp, 0, (int)INST_FX_MAX);
+    syncInstSlotInsertParams(instIdx, instTapePct[instIdx], instCompPct[instIdx]);
   } else if (fxRd > 0) {
     f.seekSet(posBeforeFx);
   }
@@ -2650,11 +2687,13 @@ FLASHMEM void instPreviewCancelAndRestore() {
       } else {
         samplerClearSlot(slot);
         sf2ClearSlot(slot);
+        instInsertTailBlocks[slot] = 0;
         resetInstDriveState(slot);
         patches[slot] = instPreviewBackupPatch;
         syncInstCurLevel(slot);
         instTapePct[slot] = instPreviewBackupTape;
         instCompPct[slot] = instPreviewBackupComp;
+        syncInstSlotInsertParams(slot, instTapePct[slot], instCompPct[slot]);
         instMidiMapRestoreInst(slot, instPreviewBackupMap);
         fmSynthRefreshEnvelopeRates(slot);
       }

@@ -725,7 +725,7 @@ FLASHMEM void trackEditOpenPasteMenu() {
 }
 
 FLASHMEM void trackEditCancel() {
-  resetMidiGenModal();
+  resetMidiGenModal(true);
   closeMidiClipBrowser();
   if (tePhase == TrackEditPhase::Off) return;
   Page pg = tePage;
@@ -737,8 +737,8 @@ FLASHMEM void trackEditCancel() {
   uiForceRedraw();
 }
 
-FLASHMEM void trackEditReset() {
-  resetMidiGenModal();
+FLASHMEM void trackEditReset(bool restorePreview) {
+  resetMidiGenModal(restorePreview);
   closeMidiClipBrowser();
   discardClipboard();
   tePhase = TrackEditPhase::Off;

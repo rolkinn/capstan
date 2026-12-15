@@ -1205,6 +1205,48 @@ def verify_dma_and_storage_source_invariants():
         "storage.cpp implements SONG.DAT v3 (232-byte single-sector schema with typed track/input FX and recSrc) while preserving full v2 read compatibility",
     )
 
+    # 1ac. Phase 1 Audio Integrity & Workflow Fixes (P1.1-P1.5)
+    midi_gen_cpp = (SRC_DIR / "midi_gen.cpp").read_text(encoding="utf-8")
+    reset_gen_idx = midi_gen_cpp.find("FLASHMEM void resetMidiGenModal(")
+    reset_gen_end = midi_gen_cpp.find("\nFLASHMEM", reset_gen_idx + 1) if reset_gen_idx != -1 else -1
+    reset_gen_body = midi_gen_cpp[reset_gen_idx:reset_gen_end] if (reset_gen_idx != -1 and reset_gen_end != -1) else ""
+    check(
+        "static TapeUnit instTape[NUM_INSTRUMENTS] = {" in master_fx_cpp
+        and "static CompUnit instComp[NUM_INSTRUMENTS] = {" in master_fx_cpp
+        and "memset(instWowPoolDma, 0, sizeof(instWowPoolDma));" in master_fx_cpp
+        and "memset(instFlutPoolDma, 0, sizeof(instFlutPoolDma));" in master_fx_cpp
+        and "prepareInstAuxBlock(" in master_fx_cpp
+        and "runInstInlineAuxBlock(" in master_fx_cpp
+        and "processInstSlotInsertBlock(" in master_fx_cpp
+        and "processInstSlotInsertBlock(" in instruments_cpp
+        and "routeInstToAuxAndMix(" in instruments_cpp
+        and "instAuxPacked" not in engine_cpp
+        and "isAudioInputAuxMonitorOnly()" in master_fx_cpp
+        and "effMasterVerbForArb(" in master_fx_cpp
+        and "preferLineInline" in master_fx_cpp
+        and "preferUsbInline" in master_fx_cpp
+        and "preferLineInline" in engine_cpp
+        and "preferUsbInline" in engine_cpp
+        and "srcLineGetsAuxWet" not in engine_cpp
+        and '"AUX FX: MON ONLY"' in page_song_cpp
+        and "isAudioInputAuxMonitorOnly()" in page_song_cpp
+        and "setSongDirtyState(" in storage_cpp
+        and "trackEditReset(false);" in storage_cpp
+        and "savedSongDirty" in midi_gen_cpp
+        and "midiSeqRestoreTrackUndoSnapshot(" in reset_gen_body
+        and "resolveOverlappingPitchNotesForInsert(" in midi_seq_cpp
+        and "bool preserveLegato" in midi_seq_cpp
+        and "bool preserveLegato" in midi_gen_cpp
+        and "tunerRefRatio()" in tuner_h
+        and "songTunerRefRatio" in tuner_cpp
+        and "tunerRefRatio()" in inst_fm2op_cpp
+        and "tunerRefRatio()" in inst_pd_cpp
+        and "tunerRefRatio()" in inst_nd_cpp
+        and "tunerRefRatio()" in inst_sf2_cpp
+        and "z.scaleTuning > 0u" in inst_sf2_cpp,
+        "Phase 1 invariants (P1.1 per-inst Tape/Comp & weighted Aux, P1.2 Input FX parity & badge, P1.3 Generator preview restore, P1.4 MIDI legato overlap resolution, P1.5 live A4 REF tuning) are enforced",
+    )
+
 
 def verify_wav_and_binary_headers():
     print("\n=== 2. Binary Format & WAV Sector-Alignment Checks ===")

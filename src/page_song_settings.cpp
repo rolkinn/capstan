@@ -650,7 +650,8 @@ FLASHMEM static void drawSongInputFxView(bool full) {
   // Section banner: "AUDIO INPUT FX  (LINE + USB)"
   {
     const int bx = SX(6), by = SY(58), bw = SX(308), bh = SY(22);
-    uint64_t hk = hashMix(hashInit(), 0x494E4658u);
+    const bool auxMonOnly = isAudioInputAuxMonitorOnly();
+    uint64_t hk = hashMix(hashMix(hashInit(), 0x494E4658u), auxMonOnly ? 1u : 0u);
     if (full || hk != prevInputFxHdrKey) {
       prevInputFxHdrKey = hk;
       Surface s(bw, bh);
@@ -661,7 +662,9 @@ FLASHMEM static void drawSongInputFxView(bool full) {
 
       Surface sHint(bw, SY(18));
       sHint.fillRect(0, 0, bw, SY(18), BG);
-      sHint.drawText(SX(2), TY(SY(18)), "PRE-MONITOR & PRE-RECORD", DIM);
+      sHint.drawText(SX(2), TY(SY(18)),
+                     auxMonOnly ? "AUX FX: MON ONLY" : "PRE-MONITOR & PRE-RECORD",
+                     auxMonOnly ? ACCENT : DIM);
       const char *backTxt = "OPT: BACK";
       sHint.drawText(bw - SX(2) - textWidth(backTxt), TY(SY(18)), backTxt, DIM);
       sHint.blit(bx, SY(200));

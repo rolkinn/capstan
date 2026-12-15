@@ -2852,6 +2852,151 @@ FLASHMEM static bool removeOverlappingPitchNotes(int track, uint8_t note,
   return true;
 }
 
+// Non-destructive overlap resolution for note insertion:
+// - Shortens any earlier overlapping same-pitch note (openTick < startTick < t1) to end at startTick
+// - When preserveLegato == true (Humanize/Mutate): clamps endTick to any later Note-On in (startTick, endTick)
+//   and merges same-tick collisions (openTick == startTick) by max velocity & max endTick without deleting notes
+// - When preserveLegato == false (Piano Roll / Generate): removes covered notes (openTick in [startTick, endTick))
+FLASHMEM static void resolveOverlappingPitchNotesForInsert(int track, uint8_t note,
+                                                           uint32_t startTick, uint32_t &ioEndTick,
+                                                           uint8_t velocity, bool preserveLegato,
+                                                           bool &outMergedExisting) {
+  outMergedExisting = false;
+  if (track < 0 || track >= NUM_MIDI_TRACKS || ioEndTick <= startTick) return;
+  SeqEditGuard guard;
+  MidiTrack &mt = midiTracks[track];
+  MidiEvent *ev = trackEvents(track);
+  uint32_t n = mt.eventCount;
+  if (n == 0) return;
+
+  note &= 0x7F;
+  // Fast suffix pre-check: any note overlapping [startTick, ioEndTick) must have at least one
+  // event on `note` with tick >= startTick (avoids O(N) full-track scans during batch appends).
+  bool hasCandidateInSuffix = false;
+  for (uint32_t k = n; k > 0; k--) {
+    const MidiEvent &e = ev[k - 1u];
+    if (e.tick < startTick) break;
+    uint8_t hi = e.status & 0xF0;
+    if ((hi == 0x80 || hi == 0x90) && (e.data1 & 0x7F) == note) {
+      hasCandidateInSuffix = true;
+      break;
+    }
+  }
+  if (!hasCandidateInSuffix) return;
+
+  if (preserveLegato) {
+    uint32_t nextOnAfterStart = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < n; i++) {
+      if ((ev[i].data1 & 0x7F) == note && isNoteOnEv(ev[i]) && ev[i].tick > startTick) {
+        nextOnAfterStart = ev[i].tick;
+        break;
+      }
+    }
+    if (nextOnAfterStart < ioEndTick) {
+      ioEndTick = max(startTick + 1u, nextOnAfterStart);
+    }
+  }
+
+  for (uint32_t i = 0; i < n; i++) {
+    ev[i].reserved = 0;
+  }
+
+  bool open = false;
+  uint32_t openIdx = 0;
+  uint32_t openTick = 0;
+  bool removedAny = false;
+  bool offTickAdjusted = false;
+
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t hi = ev[i].status & 0xF0;
+    if (hi != 0x80 && hi != 0x90) continue;
+    if ((ev[i].data1 & 0x7F) != note) continue;
+
+    if (isNoteOnEv(ev[i])) {
+      if (open) {
+        if (!preserveLegato && openTick >= startTick && openTick < ioEndTick) {
+          ev[openIdx].reserved = 1;
+          removedAny = true;
+        } else if (preserveLegato && openTick == startTick) {
+          if (velocity > ev[openIdx].data2) {
+            ev[openIdx].data2 = velocity;
+          }
+          outMergedExisting = true;
+        }
+      }
+      open = true;
+      openIdx = i;
+      openTick = ev[i].tick;
+    } else if (open) {
+      uint32_t t1 = max(openTick + 1u, ev[i].tick);
+      open = false;
+      if (openTick < startTick && t1 > startTick) {
+        ev[i].tick = startTick;
+        ev[i].status = 0x80;
+        ev[i].data2 = 0;
+        offTickAdjusted = true;
+      } else if (preserveLegato && openTick == startTick) {
+        if (velocity > ev[openIdx].data2) {
+          ev[openIdx].data2 = velocity;
+        }
+        if (ioEndTick > ev[i].tick) {
+          ev[i].tick = ioEndTick;
+          ev[i].status = 0x80;
+          ev[i].data2 = 0;
+          offTickAdjusted = true;
+        }
+        outMergedExisting = true;
+      } else if (!preserveLegato && openTick >= startTick && openTick < ioEndTick) {
+        ev[openIdx].reserved = 1;
+        ev[i].reserved = 1;
+        removedAny = true;
+      }
+    }
+  }
+
+  if (open) {
+    if (preserveLegato && openTick == startTick) {
+      if (velocity > ev[openIdx].data2) {
+        ev[openIdx].data2 = velocity;
+      }
+      outMergedExisting = true;
+    } else if (!preserveLegato && openTick >= startTick && openTick < ioEndTick) {
+      ev[openIdx].reserved = 1;
+      removedAny = true;
+    }
+  }
+
+  if (removedAny) {
+    uint32_t writeIdx = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      if (ev[i].reserved == 0) {
+        if (writeIdx != i) ev[writeIdx] = ev[i];
+        writeIdx++;
+      }
+    }
+    mt.eventCount = writeIdx;
+    n = writeIdx;
+  }
+
+  if (offTickAdjusted) {
+    for (uint32_t i = 1; i < n; i++) {
+      MidiEvent key = ev[i];
+      bool keyIsOff = isNoteOffEv(key);
+      uint32_t j = i;
+      while (j > 0 && (ev[j - 1].tick > key.tick ||
+                       (ev[j - 1].tick == key.tick && keyIsOff && !isNoteOffEv(ev[j - 1])))) {
+        ev[j] = ev[j - 1];
+        j--;
+      }
+      ev[j] = key;
+    }
+  }
+
+  if (removedAny || offTickAdjusted || outMergedExisting) {
+    mt.overviewVersion++;
+  }
+}
+
 FLASHMEM bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,
                                 uint32_t &outStartTick, uint32_t &outEndTick, uint8_t &outVelocity) {
   if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
@@ -2912,7 +3057,8 @@ FLASHMEM bool midiSeqFindNoteAt(int track, uint8_t note, uint32_t tick,
 }
 
 FLASHMEM bool midiSeqInsertNoteFast(int track, uint8_t note, uint32_t startTick, uint32_t endTick,
-                                    uint8_t velocity, uint32_t maxAllowedTick, bool *outPoolFull) {
+                                    uint8_t velocity, uint32_t maxAllowedTick,
+                                    bool *outPoolFull, bool preserveLegato) {
   if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
   if (endTick <= startTick) endTick = startTick + 1u;
   if (startTick >= maxAllowedTick) return false;
@@ -2921,7 +3067,11 @@ FLASHMEM bool midiSeqInsertNoteFast(int track, uint8_t note, uint32_t startTick,
   note &= 0x7F;
   uint8_t vel = (uint8_t)constrain((int)velocity, 1, 127);
 
-  removeOverlappingPitchNotes(track, note, startTick, endTick, false);
+  bool mergedExisting = false;
+  resolveOverlappingPitchNotesForInsert(track, note, startTick, endTick, vel, preserveLegato, mergedExisting);
+  if (mergedExisting) {
+    return true;
+  }
 
   MidiTrack &mt = midiTracks[track];
   if (midiSeqRemainingPoolEvents() < 2u || !ensureTrackPoolCap(track, mt.eventCount + 2u)) {

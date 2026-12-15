@@ -48,6 +48,10 @@ FLASHMEM void markSongDirty() {
   songDirty = true;
 }
 
+FLASHMEM void setSongDirtyState(bool dirty) {
+  songDirty = dirty;
+}
+
 FLASHMEM bool songIsSaved() {
   return songSaved;
 }
@@ -1347,7 +1351,7 @@ FLASHMEM static void resetSongToDefaults() {
   resetAudioInputFxState();
   midiSeqClearAll();
   fmSynthResetAll();
-  trackEditReset();
+  trackEditReset(false);
   closeSongTuner();
   resetSongTunerUiState();
   closeSongInputFx();
@@ -4576,7 +4580,7 @@ FLASHMEM void flushHeaders() {
   storageCancelSamplerKeyRecord();
   storageDiscardPendingSamplerKeyRecord();
   storageStopTransport();
-  trackEditReset();
+  trackEditReset(false);
   samplerStopAllStreams();
   samplerRemoveClipboardFile();
   sf2StopAllStreams();
