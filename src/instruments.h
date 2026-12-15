@@ -5,6 +5,7 @@
 #include <SD.h>
 #include "config.h"
 #include "sin_lut.h"
+#include "dsp_math.h"
 
 namespace looper {
 
@@ -167,6 +168,10 @@ static inline float instSinLutAt(uint32_t idx) {
   return sinLut.v[idx & INST_LUT_MASK];
 }
 
+static inline float instSinLutPhase32(uint32_t phase) {
+  return instSinLutPhase32FromTable(sinLut, phase);
+}
+
 static inline float instNextWhiteNoise() {
   uint32_t x = instNoiseRng;
   x ^= x << 13;
@@ -231,7 +236,7 @@ static inline bool instAdvanceVoiceEnvelopesWithRates(FmVoice &v, const FmInstEn
 
 static inline void instUpdateVoiceSvfCoeffsFast(FmVoice &v, const FmInstEnvRates &er) {
   if ((v.svfSubPhase++ & 3u) == 0u) {
-    float fltMod = er.fltAmt * v.fltEnv;
+    float fltMod = instEffectiveFltMod(er.fltAmt, v.fltEnv);
     if (fltMod < 0.0f) fltMod = 0.0f;
     if (fltMod < 0.995f) {
       float m2 = fltMod * fltMod;

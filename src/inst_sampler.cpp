@@ -2151,7 +2151,6 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
         samplerRandomMask[instIdx] = randStage;
       }
       f.close();
-      SD.sdfs.remove(CLIP_SAMPLER_PATH);
     }
     rebuildSamplerSlotMask(instIdx);
     samplerRandomMask[instIdx] &= samplerPopulatedMask[instIdx];
@@ -2167,8 +2166,6 @@ FLASHMEM void samplerPasteSlot(int instIdx) {
     samplerRandomMask[instIdx] = 0;
     memset(samplerPadKey[instIdx], 0xFF, sizeof(samplerPadKey[instIdx]));
   }
-  clipboardSamplerSrcSlot = -1;
-  samplerRemoveClipboardFile();
 }
 
 FLASHMEM void samplerRemapSongFolder(const char *oldSongName, const char *newSongName) {

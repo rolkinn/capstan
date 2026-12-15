@@ -76,6 +76,7 @@ void sf2ResetAll();
 void sf2ClearSlot(int instIdx);
 void sf2CopySlot(int instIdx);
 void sf2PasteSlot(int instIdx);
+void sf2RemoveClipboardFile();
 void sf2SilenceInst(int instIdx);
 void sf2StopAllStreams();
 void sf2RemapSongFolder(const char *oldSongName, const char *newSongName);

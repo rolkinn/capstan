@@ -675,6 +675,7 @@ FLASHMEM static bool canOptScrubTimeline() {
       isMidiGenModalOpen() ||
       isSongTunerOpen() ||
       isSongInputFxOpen() ||
+      isSongExportSpeedModalOpen() ||
       trackEditIsModalOpen() ||
       trackEditPhase() == TrackEditPhase::DuplReveal ||
       isMidiNoteEditorOpen() ||
@@ -2368,6 +2369,10 @@ FLASHMEM void pollKeys() {
         closeSongInputFx();
         pendingInfoBarBeatToggle = false;
         lastOptTapMs = 0;
+      } else if (currentPage() == Page::SongSettings && isSongExportSpeedModalOpen()) {
+        closeSongExportSpeedModal();
+        pendingInfoBarBeatToggle = false;
+        lastOptTapMs = 0;
       } else if (tep == TrackEditPhase::SelectRegion) {
         trackEditToggleEndpoint();
         pendingInfoBarBeatToggle = false;
@@ -2625,7 +2630,11 @@ FLASHMEM void pollKeys() {
     }
   }
   if ((released & BTN_PLAY) && !playUsedAsModifier) {
-    appToggleTransport();
+    if (currentPage() == Page::SongSettings && isSongExportSpeedModalOpen()) {
+      closeSongExportSpeedModal();
+    } else {
+      appToggleTransport();
+    }
   }
 
   bool anyEditHeld = ((now & BTN_EDIT) != 0) || midiEditHeld;

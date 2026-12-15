@@ -1789,7 +1789,9 @@ FLASHMEM void uiRefresh() {
   bool perfOverlayOpen = isMidiPerfOverlayOpen();
   bool helpOpen = isHelpOverlayOpen();
   uint8_t songSubSt = (pg == Page::SongSettings)
-                          ? (uint8_t)((isSongTunerOpen() ? 1u : 0u) | (isSongInputFxOpen() ? 2u : 0u))
+                          ? (uint8_t)((isSongTunerOpen() ? 1u : 0u) |
+                                      (isSongInputFxOpen() ? 2u : 0u) |
+                                      (isSongExportSpeedModalOpen() ? 4u : 0u))
                           : 0u;
   bool pageOrScreenChanged = (lastDrawnGen != uiGeneration) || (lastDrawnPage != pg);
   bool modalChanged = (!pageOrScreenChanged) &&

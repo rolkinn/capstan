@@ -96,7 +96,7 @@ static void poll() {
     usbTxBusySinceUs = 0;
     midiOutTakeUsbTicks(nowUs, 16);
     MidiPacket dropPkts[16];
-    midiOutTakeUsbPackets(dropPkts, 16);
+    midiOutTakeUsbPackets(dropPkts, 16, nowUs, true);
   } else if (!midiOutHasUsbPending(nowUs)) {
     usbTxBusySinceUs = 0;
   } else if (((USB1_ENDPTPRIME | USB1_ENDPTSTATUS) & USB_MIDI_TX_EP_MASK) != 0) {
@@ -106,7 +106,7 @@ static void poll() {
       // Host is not polling USB MIDI IN; drain queues so they do not back up
       midiOutTakeUsbTicks(nowUs, 16);
       MidiPacket dropPkts[16];
-      midiOutTakeUsbPackets(dropPkts, 16);
+      midiOutTakeUsbPackets(dropPkts, 16, nowUs, true);
     }
   } else {
     uint32_t localWords[USB_MIDI_TX_WORDS];
@@ -118,7 +118,7 @@ static void poll() {
     }
 
     MidiPacket pkts[8];
-    int n = midiOutTakeUsbPackets(pkts, 8);
+    int n = midiOutTakeUsbPackets(pkts, 8, nowUs, false);
     for (int i = 0; i < n; i++) {
       uint32_t w = packUsbMidiPacket(pkts[i]);
       if (w != 0 && wordCount < USB_MIDI_TX_WORDS) {

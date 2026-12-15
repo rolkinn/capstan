@@ -114,7 +114,8 @@ enum SongSettingItem : int {
   PSET_SAVED_INST     = 10,
   PSET_EXPORT_MIDI    = 11,
   PSET_EXPORT_AUDIO   = 12,
-  PSET_COUNT          = 13
+  PSET_EXPORT_STEMS   = 13,
+  PSET_COUNT          = 14
 };
 
 enum SysSettingItem : int {

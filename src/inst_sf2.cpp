@@ -2745,6 +2745,17 @@ FLASHMEM void sf2ResetAll() {
   }
   clipboardSf2SrcSlot = -1;
   clipboardSf2CcCount = 0;
+  sf2RemoveClipboardFile();
+}
+
+FLASHMEM void sf2RemoveClipboardFile() {
+  if (clipboardSf2SrcSlot == -2) {
+    clipboardSf2SrcSlot = -1;
+    clipboardSf2CcCount = 0;
+  }
+  if (SD.sdfs.card() && SD.sdfs.exists(CLIP_SF2_PATH)) {
+    SD.sdfs.remove(CLIP_SF2_PATH);
+  }
 }
 
 FLASHMEM void sf2ClearSlot(int instIdx) {
@@ -2760,6 +2771,7 @@ FLASHMEM void sf2ClearSlot(int instIdx) {
 
 FLASHMEM void sf2CopySlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  sf2RemoveClipboardFile();
   if ((InstType)fmSynthPatch(instIdx).type != InstType::SoundFont || !sf2HasFile(instIdx)) {
     clipboardSf2SrcSlot = -1;
     clipboardSf2CcCount = 0;
@@ -2775,8 +2787,6 @@ FLASHMEM void sf2PasteSlot(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   if ((InstType)fmSynthPatch(instIdx).type != InstType::SoundFont) {
     sf2ClearSlot(instIdx);
-    clipboardSf2SrcSlot = -1;
-    clipboardSf2CcCount = 0;
     return;
   }
 
@@ -2803,21 +2813,15 @@ FLASHMEM void sf2PasteSlot(int instIdx) {
           snprintf(fullPath, sizeof(fullPath), (strcmp(d, "/") == 0) ? "/%s" : "%s/%s", d, tmp.file);
         }
         f.close();
-        SD.sdfs.remove(CLIP_SF2_PATH);
         if (sf2AssignFile(instIdx, fullPath, (int)tmp.bank, (int)tmp.preset)) {
           sf2ApplySavedCcPairs(instIdx, tmp.ccPairs, tmp.ccCount);
         }
-        clipboardSf2SrcSlot = -1;
-        clipboardSf2CcCount = 0;
         return;
       }
       f.close();
-      SD.sdfs.remove(CLIP_SF2_PATH);
     }
     sf2ClearSlot(instIdx);
   }
-  clipboardSf2SrcSlot = -1;
-  clipboardSf2CcCount = 0;
 }
 
 FLASHMEM void sf2SilenceInst(int instIdx) {
@@ -3260,7 +3264,7 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
   out.effLoop = effectiveZoneLoopMode(z, p);
   out.useAdsrOverride = ((Sf2EnvMode)p.op[0].wave == Sf2EnvMode::CapstanAdsr);
   out.useHq = ((Sf2InterpMode)p.op[1].wave == Sf2InterpMode::HermiteHq);
-  out.userFltShaped = (p.flt.amt < 127u || p.flt.attack > 0u || p.flt.sustain < 127u || p.flt.release < 100u);
+  out.userFltShaped = (p.flt.amt > 0u) && (p.flt.attack > 0u || p.flt.sustain < 127u || p.flt.release < 100u);
 
   const int instSlot = constrain((int)v.instIdx, 0, NUM_INSTRUMENTS - 1);
   const uint8_t defOvrMask = sf2Slots[instSlot].defOverrideMask;
@@ -3371,7 +3375,7 @@ __attribute__((noinline)) static void sf2UpdateVoiceFilter16(
   int fltIdx = 127;
   float baseFbG = sv.fltFbG;
   if (useAdsrOverride) {
-    float fltMod = constrain(er.fltAmt * v.fltEnv, 0.0f, 1.0f);
+    float fltMod = constrain(instEffectiveFltMod(er.fltAmt, v.fltEnv), 0.0f, 1.0f);
     if (fltMod < 0.995f) {
       fltIdx = (int)(30.0f + fltMod * 97.0f);
       if (baseFbG < 0.20f) baseFbG = 0.20f;
@@ -3386,7 +3390,7 @@ __attribute__((noinline)) static void sf2UpdateVoiceFilter16(
     }
     float fcCents = sv.baseFltCents + (float)sv.liveFltCents + (float)sv.curLfoFltCents + sv.modFltCents * sv.modEnv;
     if (userFltShaped) {
-      float userFltNorm = constrain(er.fltAmt * v.fltEnv, 0.0f, 1.0f);
+      float userFltNorm = constrain(instEffectiveFltMod(er.fltAmt, v.fltEnv), 0.0f, 1.0f);
       fcCents += (userFltNorm - 1.0f) * 9600.0f;
     }
     if (fcCents < 13460.0f || baseFbG > 0.0f) {

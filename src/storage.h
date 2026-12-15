@@ -127,7 +127,9 @@ bool storageTrimAudioRegion(int t, uint32_t startFrame, uint32_t endFrame);
 void storageRemoveClipboardFiles();
 uint32_t storageSongMaxAudibleFrame();
 bool storageAnyTailFxActive();
-MasterExportResult storageExportMasterAudioWav();
+MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarter = DEFAULT_SPEED_QUARTER);
+MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter = DEFAULT_SPEED_QUARTER);
+int storageLastExportedStemCount();
 enum class SamplerRecMode : uint8_t {
   ThreshAutoStartStop  = 0,
   ThreshAutoManualStop = 1,

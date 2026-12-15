@@ -3388,6 +3388,7 @@ static uint8_t tailHoldDfbPct = 0;
 static uint8_t tailHoldVerbPct = 0;
 static float trackAuxBlockPeak = 0.0f;
 static uint16_t trackAuxSilentBlocks = 0;
+static bool trackAuxPeakMeasured = false;
 
 FLASHMEM static void recomputeTrackFxAnyConfigured() {
   bool any = false;
@@ -3472,6 +3473,7 @@ FLASHMEM void resetAllAudioTrackFxState() {
   tailHoldVerbPct = 0;
   trackAuxBlockPeak = 0.0f;
   trackAuxSilentBlocks = 0;
+  trackAuxPeakMeasured = false;
   trackChorPct = 0;
   trackDlyPct = 0;
   trackDfbPct = 0;
@@ -3550,9 +3552,11 @@ FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint
     if (fx.reverb > maxVerb) maxVerb = fx.reverb;
   }
 
+  const bool peakMeasured = trackAuxPeakMeasured;
   const bool hasAuxSignal = (trackAuxBlockPeak >= 1.5e-4f);
   trackAuxBlockPeak = 0.0f;
-  if (hasAuxSignal) {
+  trackAuxPeakMeasured = false;
+  if (!peakMeasured || hasAuxSignal) {
     trackAuxSilentBlocks = 0;
   } else if (trackAuxSilentBlocks < 0xFFFFu) {
     trackAuxSilentBlocks++;
@@ -3578,7 +3582,8 @@ FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint
     if (reqTail > trackDlyTailSamples) trackDlyTailSamples = reqTail;
   } else if (trackDlyTailSamples > 0) {
     trackDlyTailSamples = max((int32_t)0, trackDlyTailSamples - (int32_t)AUDIO_BLOCK_SAMPLES);
-    if (trackAuxSilentBlocks >= 132u) trackDlyTailSamples = 0;
+    const uint16_t dlyGateBlocks = (uint16_t)(132u + (uint32_t)tailHoldDfbPct * 6u);
+    if (trackAuxSilentBlocks >= dlyGateBlocks) trackDlyTailSamples = 0;
     if (trackDlyTailSamples > 0) {
       maxDly = tailHoldDlyPct;
       maxDfb = tailHoldDfbPct;
@@ -3591,7 +3596,8 @@ FLASHMEM __attribute__((noinline)) static void syncAudioTrackAuxTargetsSlow(uint
     if (reqTail > trackVerbTailSamples) trackVerbTailSamples = reqTail;
   } else if (trackVerbTailSamples > 0) {
     trackVerbTailSamples = max((int32_t)0, trackVerbTailSamples - (int32_t)AUDIO_BLOCK_SAMPLES);
-    if (trackAuxSilentBlocks >= 132u) trackVerbTailSamples = 0;
+    const uint16_t verbGateBlocks = (uint16_t)(132u + (uint32_t)tailHoldVerbPct * 9u);
+    if (trackAuxSilentBlocks >= verbGateBlocks) trackVerbTailSamples = 0;
     if (trackVerbTailSamples > 0) maxVerb = tailHoldVerbPct;
   }
 
@@ -3606,6 +3612,7 @@ void syncAudioTrackAuxTargets(uint8_t audibleTrackMask) {
       trackChorTailSamples <= 0 && trackDlyTailSamples <= 0 && trackVerbTailSamples <= 0) {
     trackAuxBlockPeak = 0.0f;
     trackAuxSilentBlocks = 0;
+    trackAuxPeakMeasured = false;
     return;
   }
   syncAudioTrackAuxTargetsSlow(audibleTrackMask);
@@ -3914,6 +3921,9 @@ void processAudioTrackAuxSample(const AudioTrackFxBlockCtx &ctx,
     masterVerbAuxBoostR = verbInR;
   }
 
+  if (ctx.runChorAux || ctx.runDlyAux || ctx.runVerbAux) {
+    trackAuxPeakMeasured = true;
+  }
   float sigAbs = max(max(fabsf(wL), fabsf(wR)),
                      max(max(fabsf(chorInL), fabsf(chorInR)),
                          max(max(fabsf(dlyInL), fabsf(dlyInR)),

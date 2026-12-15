@@ -349,8 +349,14 @@ FLASHMEM static void noiseDroneResetMainCell(FmPatch &p, const FmPatch &defPatch
   }
 }
 
-static inline float fastSawFromPhase(uint32_t ph) {
-  return ((float)(ph >> 16) * (1.0f / 32768.0f)) - 1.0f;
+static inline float fastPolySaw(uint32_t ph, uint32_t step, float invStep) {
+  float naive = ((float)(ph >> 8) * (1.0f / 8388608.0f)) - 1.0f;
+  return naive - instPolyBlep(ph, step, invStep);
+}
+
+static inline float fastPolyPulse(uint32_t ph, uint32_t thresh, uint32_t step, float invStep) {
+  float naive = (ph < thresh) ? 1.0f : -1.0f;
+  return naive + instPolyBlep(ph, step, invStep) - instPolyBlep(ph - thresh, step, invStep);
 }
 
 static inline float fastTriFromPhase(uint32_t ph) {
@@ -442,6 +448,9 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
   uint32_t step0 = (uint32_t)baseDroneStepF;
   uint32_t step1 = step0;
   uint32_t stepSwarm2 = step0;
+  float invStep0 = 0.0f;
+  float invStep1 = 0.0f;
+  float invStepSwarm2 = 0.0f;
   uint32_t pulseThresh = 0x80000000u;
   float bedF = 0.15f;
   const float bedQ = 1.65f - 1.50f * resoNorm;
@@ -460,9 +469,8 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
     // 2. Control-rate update every 8 samples (~5.5 kHz): Drift LFO, pitch steps, SVF cutoff & crackle rate
     if (i == startIdx || (i & 7) == 0) {
       ns.lfoPhase += lfoInc;
-      uint32_t lfoIdx1 = (ns.lfoPhase >> (32 - INST_LUT_BITS)) & INST_LUT_MASK;
-      uint32_t lfoIdx2 = (((ns.lfoPhase * 3u) >> (32 - INST_LUT_BITS)) + 256u) & INST_LUT_MASK;
-      float lfoRaw = 0.65f * instSinLutAt(lfoIdx1) + 0.35f * instSinLutAt(lfoIdx2);
+      float lfoRaw = 0.65f * instSinLutPhase32(ns.lfoPhase)
+                   + 0.35f * instSinLutPhase32(ns.lfoPhase * 3u + 0x40000000u);
       float driftMod = driftNorm * (0.78f * lfoRaw + 0.22f * ns.brown);
 
       if (runDrone) {
@@ -471,23 +479,31 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
         step0 = (uint32_t)s0;
         if (droneWave == (uint8_t)NdWave::SubSaw) {
           step1 = (uint32_t)(s0 * (1.0f + 0.008f * shapeNorm));
+          invStep0 = (step0 > 0u) ? (1.0f / (float)step0) : 0.0f;
+          invStep1 = (step1 > 0u) ? (1.0f / (float)step1) : 0.0f;
         } else if (droneWave == (uint8_t)NdWave::Swarm) {
           float spread = 0.003f + 0.022f * shapeNorm;
           step1 = (uint32_t)(s0 * (1.0f + spread));
           stepSwarm2 = (uint32_t)(s0 * (1.0f - 0.87f * spread));
+          invStep0 = (step0 > 0u) ? (1.0f / (float)step0) : 0.0f;
+          invStep1 = (step1 > 0u) ? (1.0f / (float)step1) : 0.0f;
+          invStepSwarm2 = (stepSwarm2 > 0u) ? (1.0f / (float)stepSwarm2) : 0.0f;
         } else if (droneWave == (uint8_t)NdWave::Metal) {
           step1 = (uint32_t)(s0 * (1.4142f + 1.732f * shapeNorm));
         } else if (droneWave == (uint8_t)NdWave::Grind) {
           step1 = (uint32_t)(s0 * (1.0f + 0.498f * shapeNorm));
+          invStep0 = (step0 > 0u) ? (1.0f / (float)step0) : 0.0f;
+          invStep1 = (step1 > 0u) ? (1.0f / (float)step1) : 0.0f;
         } else if (droneWave == (uint8_t)NdWave::Pulse) {
           float pw = constrain(0.50f - 0.41f * shapeNorm + 0.14f * driftMod, 0.06f, 0.94f);
           pulseThresh = (uint32_t)(pw * 4294967296.0f);
           step1 = (uint32_t)(s0 * 1.4983f); // 5th harmonic undertone
+          invStep0 = (step0 > 0u) ? (1.0f / (float)step0) : 0.0f;
         }
       }
 
       float cutoffNorm = constrain(freqBase + keyOffsetNorm + driftMod * 0.32f +
-                                   (v.fltAmt * v.fltEnv - 0.5f) * 0.24f,
+                                   v.fltAmt * (v.fltEnv - 0.5f) * 0.24f,
                                    0.02f, 0.98f);
       bedF = 0.012f + cutoffNorm * cutoffNorm * (0.28f + 0.58f * cutoffNorm);
       int cp = 1 + (int)((1.0f - cutoffNorm) * (1.0f - cutoffNorm) * 44.0f);
@@ -516,10 +532,13 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
         case (uint8_t)NdWave::Sine:
         default: {
           uint32_t fbShift = (uint32_t)((int32_t)(v.opPrev[0] * shapeNorm * 750000000.0f));
-          float s = instSinLutAt(((ph0 + fbShift) >> (32 - INST_LUT_BITS)) & INST_LUT_MASK);
+          float s = instSinLutPhase32(ph0 + fbShift);
           if (shapeNorm > 0.01f) {
-            uint32_t foldIdx = ((uint32_t)((s * (1.0f + 1.8f * shapeNorm) + 2.0f) * (0.25f * (float)INST_LUT_SIZE))) & INST_LUT_MASK;
-            s = (1.0f - 0.55f * shapeNorm) * s + (0.55f * shapeNorm) * instSinLutAt(foldIdx);
+            float foldTurns = (s * (1.0f + 1.8f * shapeNorm) + 2.0f) * 0.25f;
+            float fw = foldTurns - (float)(int32_t)foldTurns;
+            if (fw < 0.0f) fw += 1.0f;
+            uint32_t foldPh = (uint32_t)(fw * 67108864.0f) << 6;
+            s = (1.0f - 0.55f * shapeNorm) * s + (0.55f * shapeNorm) * instSinLutPhase32(foldPh);
           }
           v.opPrev[0] = 0.5f * (v.opPrev[0] + s);
           osc = s;
@@ -527,42 +546,45 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
         }
 
         case (uint8_t)NdWave::SubSaw: {
-          float saw0 = fastSawFromPhase(ph0);
+          float saw0 = fastPolySaw(ph0, step0, invStep0);
           float tri1 = fastTriFromPhase(ph1);
-          osc = (1.0f - 0.55f * shapeNorm) * tri1 + (0.45f + 0.55f * shapeNorm) * (0.65f * saw0 + 0.35f * fastSawFromPhase(ph1));
+          osc = (1.0f - 0.55f * shapeNorm) * tri1 + (0.45f + 0.55f * shapeNorm) * (0.65f * saw0 + 0.35f * fastPolySaw(ph1, step1, invStep1));
           break;
         }
 
         case (uint8_t)NdWave::Swarm: {
           v.pdCycleParity += stepSwarm2;
-          float s0 = fastSawFromPhase(ph0);
-          float s1 = fastSawFromPhase(ph1);
-          float s2 = fastSawFromPhase(v.pdCycleParity);
+          float s0 = fastPolySaw(ph0, step0, invStep0);
+          float s1 = fastPolySaw(ph1, step1, invStep1);
+          float s2 = fastPolySaw(v.pdCycleParity, stepSwarm2, invStepSwarm2);
           osc = 0.42f * s0 + 0.33f * s1 + 0.25f * s2;
           break;
         }
 
         case (uint8_t)NdWave::Metal: {
           uint32_t fb = (uint32_t)((int32_t)(v.opPrev[0] * (0.15f + 0.35f * shapeNorm) * 1073741824.0f));
-          float mod = instSinLutAt(((ph1 + fb) >> (32 - INST_LUT_BITS)) & INST_LUT_MASK);
+          float mod = instSinLutPhase32(ph1 + fb);
           v.opPrev[0] = 0.5f * (v.opPrev[0] + mod);
           uint32_t pm = (uint32_t)((int32_t)(mod * (0.25f + 1.85f * shapeNorm) * 1073741824.0f));
-          osc = instSinLutAt(((ph0 + pm) >> (32 - INST_LUT_BITS)) & INST_LUT_MASK);
+          osc = instSinLutPhase32(ph0 + pm);
           break;
         }
 
         case (uint8_t)NdWave::Grind: {
-          float saw0 = fastSawFromPhase(ph0);
-          float pls1 = (ph1 < 0x80000000u) ? 1.0f : -1.0f;
+          float saw0 = fastPolySaw(ph0, step0, invStep0);
+          float pls1 = fastPolyPulse(ph1, 0x80000000u, step1, invStep1);
           float ring = (1.0f - 0.5f * shapeNorm) * saw0 + (0.5f * shapeNorm) * (saw0 * pls1);
           float drive = 0.25f + 1.65f * shapeNorm;
-          uint32_t foldIdx = ((uint32_t)((ring * drive + 4.0f) * (float)INST_LUT_SIZE)) & INST_LUT_MASK;
-          osc = instSinLutAt(foldIdx);
+          float foldTurns = ring * drive + 4.0f;
+          float fw = foldTurns - (float)(int32_t)foldTurns;
+          if (fw < 0.0f) fw += 1.0f;
+          uint32_t foldPh = (uint32_t)(fw * 67108864.0f) << 6;
+          osc = instSinLutPhase32(foldPh);
           break;
         }
 
         case (uint8_t)NdWave::Pulse: {
-          float p0 = (ph0 < pulseThresh) ? 0.85f : -0.85f;
+          float p0 = 0.85f * fastPolyPulse(ph0, pulseThresh, step0, invStep0);
           float p1 = fastTriFromPhase(ph1);
           osc = p0 + (0.35f * shapeNorm) * p1;
           break;
@@ -579,7 +601,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
       float subSig = 0.0f;
       if (subLvl > 0.0f) {
         uint32_t subPh = (nextPh0 >> 1) | ((uint32_t)ns.subFlip << 31);
-        subSig = instSinLutAt((subPh >> (32 - INST_LUT_BITS)) & INST_LUT_MASK);
+        subSig = instSinLutPhase32(subPh);
       }
       droneOut = osc * droneLvl + subSig * subLvl;
     }
@@ -680,7 +702,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
               // Warm low-mid stylus pop
               ns.crklEnv *= 0.986f;
               ns.dropPhase += (ns.dropStep >> 2);
-              imp = instSinLutAt((ns.dropPhase >> (32 - INST_LUT_BITS)) & INST_LUT_MASK) * ns.crklEnv * 1.15f;
+              imp = instSinLutPhase32(ns.dropPhase) * ns.crklEnv * 1.15f;
             } else {
               // Crisp high-passed surface dust tick (stores crklLp in v.opPrev[1])
               ns.crklEnv *= 0.935f;
@@ -719,7 +741,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
             ns.crklEnv *= 0.9925f;
             ns.dropPhase += ns.dropStep;
             ns.dropStep -= (ns.dropStep >> 11);
-            imp = instSinLutAt((ns.dropPhase >> (32 - INST_LUT_BITS)) & INST_LUT_MASK) * ns.crklEnv * 1.25f;
+            imp = instSinLutPhase32(ns.dropPhase) * ns.crklEnv * 1.25f;
             break;
           }
         }

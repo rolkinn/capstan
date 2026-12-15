@@ -127,6 +127,8 @@ struct Track {
   volatile uint32_t head = 0, tail = 0;
   volatile bool live = false;
   float curMix[4] = {};
+  int16_t prevRingL[2] = {};                       // [0] = s[-1], [1] = s[-2] for Hermite/decim varispeed
+  int16_t prevRingR[2] = {};
 
   // Producer side (loop() only)
   FsFile file;
@@ -275,6 +277,7 @@ static inline void restoreIrq(uint32_t primask) {
 
 // MIDI hardware & USB output packet/clock queues
 struct MidiPacket {
+  uint32_t dueUs;
   uint8_t status;
   uint8_t d1;
   uint8_t d2;
@@ -288,10 +291,10 @@ void midiServiceTrsInOut();
 uint8_t midiActiveClockOutPorts();
 void midiSendNow(uint8_t status, uint8_t portMask = MIDI_PORT_BOTH);
 void midiSendClockNow(uint8_t status);
-void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask = MIDI_PORT_BOTH);
+void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask = MIDI_PORT_BOTH, uint32_t dueUs = 0);
 void midiOutAttachUsb();
 bool midiOutHasUsbPending(uint32_t now);
-int midiOutTakeUsbPackets(MidiPacket *out, int max);
+int midiOutTakeUsbPackets(MidiPacket *out, int max, uint32_t nowUs = 0, bool forceAll = false);
 int midiOutTakeUsbTicks(uint32_t now, int max);
 
 class LooperEngine : public AudioStream {

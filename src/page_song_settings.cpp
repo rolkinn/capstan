@@ -41,6 +41,12 @@ static uint64_t prevInputFxGainKey = 0;
 static uint64_t prevInputFxHdrKey = 0;
 static uint64_t prevInputFxBoxKey[INPUT_FX_BOX_COUNT] = {};
 
+// Conditional Export Speed Choice Modal (shown when speed != +1.00x and != 0.00x)
+static bool songExportSpeedOpen = false;
+static bool songExportSpeedStems = false;
+static int songExportSpeedCol = 0; // 0 = CUR SPEED, 1 = 1.00X NORMAL
+static uint64_t prevExportSpeedKey = 0;
+
 PROGMEM static const char *const INPUT_FX_BOX_LABELS[INPUT_FX_BOX_COUNT] = {
   "DRIVE",
   "CHORUS",
@@ -65,7 +71,8 @@ PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
   "MIDI THRU",
   "SONG INSTR PRESETS",
   "EXPORT MIDI TRACKS",
-  "EXPORT MASTER OUT"
+  "EXPORT MASTER OUT",
+  "EXPORT AUDIO STEMS"
 };
 
 PROGMEM static const char *const TUNER_NOTE_NAMES[12] = {
@@ -80,6 +87,111 @@ FLASHMEM static void invalidateInputFxCache() {
 
 FLASHMEM bool isSongInputFxOpen() {
   return songInputFxActive;
+}
+
+FLASHMEM bool isSongExportSpeedModalOpen() {
+  return songExportSpeedOpen;
+}
+
+FLASHMEM void closeSongExportSpeedModal() {
+  if (!songExportSpeedOpen) return;
+  songExportSpeedOpen = false;
+  prevExportSpeedKey = 0;
+  uiForceRedraw();
+}
+
+FLASHMEM static void drawSongExportSpeedModal(bool full) {
+  const int8_t curQ = transport.speedQuarter;
+  const int absQ = abs((int)curQ);
+  const int whole = absQ / 4;
+  const int frac = (absQ % 4) * 25;
+  char curLbl[20];
+  snprintf(curLbl, sizeof(curLbl), "CUR %s%d.%02dX", (curQ < 0) ? "-" : "", whole, frac);
+
+  uint64_t key = hashInit();
+  key = hashMix(key, songExportSpeedStems ? 1ULL : 0ULL);
+  key = hashMix(key, (uint64_t)(uint8_t)songExportSpeedCol);
+  key = hashMix(key, (uint64_t)(uint8_t)curQ);
+  if (!full && key == prevExportSpeedKey) return;
+  prevExportSpeedKey = key;
+
+  const int ovX = SX(32), ovW = SX(256);
+  const int y0 = SY(64);
+  const int h0 = SY(24), h1 = SY(20), h2 = SY(28), h3 = SY(18);
+  const char *hdr = songExportSpeedStems ? "EXPORT STEMS SPEED" : "EXPORT MASTER SPEED";
+
+  // Band 0: Header
+  {
+    Surface s(ovW, h0);
+    s.fillRect(0, 0, ovW, h0, DARK);
+    s.fillRect(0, 0, ovW, PX, ACCENT);
+    s.fillRect(0, 0, PX, h0, ACCENT);
+    s.fillRect(ovW - PX, 0, PX, h0, ACCENT);
+    s.fillRect(PX, h0 - 1, ovW - 2 * PX, 1, MID);
+    s.drawText(max(SX(6), (ovW - textWidth(hdr)) / 2), TY(h0), hdr, ACCENT);
+    s.blit(ovX, y0);
+  }
+  // Band 1: Prompt subtitle
+  {
+    Surface s(ovW, h1);
+    s.fillRect(0, 0, ovW, h1, PANEL);
+    s.fillRect(0, 0, PX, h1, ACCENT);
+    s.fillRect(ovW - PX, 0, PX, h1, ACCENT);
+    const char *sub = "CHOOSE BOUNCE SPEED";
+    s.drawText(max(SX(6), (ovW - textWidth(sub)) / 2), TY(h1), sub, LIGHT);
+    s.blit(ovX, y0 + h0);
+  }
+  // Band 2: Two side-by-side speed choice pills
+  {
+    Surface s(ovW, h2);
+    s.fillRect(0, 0, ovW, h2, PANEL);
+    s.fillRect(0, 0, PX, h2, ACCENT);
+    s.fillRect(ovW - PX, 0, PX, h2, ACCENT);
+    const int btnW = SX(114), btnH = SY(22), btnY = SY(3);
+    const int xL = SX(10), xR = ovW - SX(10) - btnW;
+    const bool selL = (songExportSpeedCol == 0);
+    const bool selR = (songExportSpeedCol == 1);
+
+    s.drawPill(xL, btnY, btnW, btnH, curLbl, selL ? BG : INK, selL ? ACCENT : DARK, selL ? INK : MID);
+    s.drawPill(xR, btnY, btnW, btnH, "1.00X NORM", selR ? BG : INK, selR ? ACCENT : DARK, selR ? INK : MID);
+    s.blit(ovX, y0 + h0 + h1);
+  }
+  // Band 3: Footer hint
+  {
+    Surface s(ovW, h3);
+    s.fillRect(0, 0, ovW, h3, DARK);
+    s.fillRect(0, 0, PX, h3, ACCENT);
+    s.fillRect(ovW - PX, 0, PX, h3, ACCENT);
+    s.fillRect(0, h3 - PX, ovW, PX, ACCENT);
+    const char *hint = "EDIT:GO  OPT:CANCEL";
+    s.drawText(max(SX(6), (ovW - textWidth(hint)) / 2), TY(h3) - (PX / 2), hint, DIM);
+    s.blit(ovX, y0 + h0 + h1 + h2);
+  }
+  keepStreaming();
+}
+
+FLASHMEM static void runSongAudioExport(bool stems, int8_t exportSpeedQ) {
+  MasterExportResult res = stems ? storageExportSongStemsWav(exportSpeedQ)
+                                 : storageExportMasterAudioWav(exportSpeedQ);
+  if (res == MasterExportResult::Ok) {
+    if (stems) {
+      int cnt = storageLastExportedStemCount();
+      char msg[28];
+      snprintf(msg, sizeof(msg), "EXPORTED %d STEM%s", cnt, (cnt == 1) ? "" : "S");
+      uiShowToast(msg);
+    } else {
+      uiShowToast("EXPORTED MASTER WAV");
+    }
+  } else if (res == MasterExportResult::Empty) {
+    uiShowToast(stems ? "NO AUDIBLE STEMS" : "SONG IS EMPTY");
+  } else if (res == MasterExportResult::Cancelled) {
+    uiShowToast("EXPORT CANCELLED");
+  } else if (res == MasterExportResult::Dropout) {
+    uiShowToast("EXPORT DROPOUT");
+  } else {
+    uiShowToast("EXPORT FAILED");
+  }
+  uiForceRedraw();
 }
 
 FLASHMEM static void openSongInputFx() {
@@ -705,11 +817,16 @@ FLASHMEM static void songSettingsInvalidateCache() {
   invalidateTunerCache();
   invalidateInputFxCache();
   invalidateSysPresetsModalCache();
+  prevExportSpeedKey = 0;
 }
 
 FLASHMEM static void songSettingsDrawPage(bool full) {
   if (isSysPresetsModalOpen()) {
     drawSysPresetsModal(full);
+    return;
+  }
+  if (songExportSpeedOpen) {
+    drawSongExportSpeedModal(full);
     return;
   }
   if (songInputFxActive) {
@@ -853,6 +970,7 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
         break;
       case PSET_EXPORT_MIDI:
       case PSET_EXPORT_AUDIO:
+      case PSET_EXPORT_STEMS:
         isPill = true;
         snprintf(val, sizeof(val), "EXPORT");
         break;
@@ -865,6 +983,19 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
 }
 
 FLASHMEM static void songSettingsOnShiftNavigate(uint8_t dir) {
+  if (songExportSpeedOpen) {
+    if (dir & BTN_LEFT) {
+      closeSongExportSpeedModal();
+      inputClearRepeat();
+    } else if (dir & BTN_RIGHT) {
+      closeSongExportSpeedModal();
+      setPage(Page::Main);
+    } else if (dir & BTN_DOWN) {
+      closeSongExportSpeedModal();
+      setPage(lastRow2Page());
+    }
+    return;
+  }
   if (songInputFxActive) {
     if (dir & BTN_LEFT) {
       closeSongInputFx();
@@ -905,6 +1036,14 @@ FLASHMEM static void stepTunerSource(int step) {
 }
 
 FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
+  if (songExportSpeedOpen) {
+    if (dx != 0 || delta != 0) {
+      int step = (dx != 0) ? dx : delta;
+      songExportSpeedCol = constrain(songExportSpeedCol + step, 0, 1);
+      uiForceRedraw();
+    }
+    return;
+  }
   if (songInputFxActive) {
     int idx = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
     if (idx == INPUT_FX_GAIN_IDX) {
@@ -1039,6 +1178,7 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
     case PSET_SAVED_INST:
     case PSET_EXPORT_MIDI:
     case PSET_EXPORT_AUDIO:
+    case PSET_EXPORT_STEMS:
       return;
   }
   uiForceRedraw();
@@ -1046,6 +1186,16 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
 
 FLASHMEM static void songSettingsOnCursorMove(int dx, int dy, uint8_t dir) {
   (void)dir;
+  if (songExportSpeedOpen) {
+    if (dx != 0) {
+      int nextCol = constrain(songExportSpeedCol + dx, 0, 1);
+      if (nextCol != songExportSpeedCol) {
+        songExportSpeedCol = nextCol;
+        uiForceRedraw();
+      }
+    }
+    return;
+  }
   if (songInputFxActive) {
     int next = constrain(inputFxCursor, INPUT_FX_GAIN_IDX, INPUT_FX_BOX_COUNT - 1);
     if (dy > 0) {
@@ -1108,6 +1258,15 @@ FLASHMEM static void songSettingsOnCursorMove(int dx, int dy, uint8_t dir) {
 }
 
 FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
+  if (songExportSpeedOpen) {
+    if (!shiftHeld) {
+      int8_t chosenQ = (songExportSpeedCol == 0) ? transport.speedQuarter : DEFAULT_SPEED_QUARTER;
+      bool stems = songExportSpeedStems;
+      closeSongExportSpeedModal();
+      runSongAudioExport(stems, chosenQ);
+    }
+    return;
+  }
   if (songInputFxActive) {
     return;
   }
@@ -1158,24 +1317,22 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
     bool ok = midiSeqExportAllTracksMid(bpm);
     uiShowToast(ok ? "EXPORTED MIDI TRACKS" : "MIDI EXPORT FAILED");
     uiForceRedraw();
-  } else if (songSetRow == PSET_EXPORT_AUDIO) {
+  } else if (songSetRow == PSET_EXPORT_AUDIO || songSetRow == PSET_EXPORT_STEMS) {
     if (transport.mode != TransportMode::Stopped) {
       uiShowToast("STOP TRANSPORT FIRST");
       return;
     }
-    MasterExportResult res = storageExportMasterAudioWav();
-    if (res == MasterExportResult::Ok) {
-      uiShowToast("EXPORTED MASTER WAV");
-    } else if (res == MasterExportResult::Empty) {
-      uiShowToast("SONG IS EMPTY");
-    } else if (res == MasterExportResult::Cancelled) {
-      uiShowToast("EXPORT CANCELLED");
-    } else if (res == MasterExportResult::Dropout) {
-      uiShowToast("EXPORT DROPOUT");
+    const bool stems = (songSetRow == PSET_EXPORT_STEMS);
+    if (transport.speedQuarter == DEFAULT_SPEED_QUARTER || transport.speedQuarter == 0) {
+      runSongAudioExport(stems, DEFAULT_SPEED_QUARTER);
     } else {
-      uiShowToast("EXPORT FAILED");
+      songExportSpeedStems = stems;
+      songExportSpeedCol = 0;
+      songExportSpeedOpen = true;
+      prevExportSpeedKey = 0;
+      inputSwallowModalKeys();
+      uiForceRedraw();
     }
-    uiForceRedraw();
   } else if (songSetRow == PSET_REC_SRC || songSetRow == PSET_MONITOR || songSetRow == PSET_MIDI_THRU) {
     songSettingsOnOptAdjust(0, 0, 1);
   }
@@ -1227,9 +1384,14 @@ FLASHMEM static void songSettingsOnResetParam() {
     return;
   }
 
+  if (songExportSpeedOpen) {
+    closeSongExportSpeedModal();
+    return;
+  }
   if (songSetRow == PSET_TUNER || songSetRow == PSET_AUDIO_INPUT_FX ||
       songSetRow == PSET_SAVED_INST ||
-      songSetRow == PSET_EXPORT_MIDI || songSetRow == PSET_EXPORT_AUDIO) {
+      songSetRow == PSET_EXPORT_MIDI || songSetRow == PSET_EXPORT_AUDIO ||
+      songSetRow == PSET_EXPORT_STEMS) {
     return;
   }
   SongSettings &ps = songSettings();

@@ -1,5 +1,6 @@
 // engine.cpp — 8-Track Audio Tape Engine (4 Stereo + 4 Mono) + Transport & Metronome Clock
 #include "engine.h"
+#include "dsp_math.h"
 #include "instruments.h"
 #include "app.h"
 #include "midi_in.h"
@@ -88,32 +89,27 @@ FLASHMEM static float trackVolumeGain(int volStep) {
   return dbToLinearGain(db);
 }
 
-static inline void computeStereoBalanceMix(float gain, int balance, int maxBal,
-                                           float &ll, float &lr, float &rl, float &rr) {
-  float toL = balance < 0 ? -(float)balance / (float)maxBal : 0.0f;
-  float toR = balance > 0 ? (float)balance / (float)maxBal : 0.0f;
-  ll = gain * (1.0f - toR);
-  lr = gain * toL;
-  rl = gain * toR;
-  rr = gain * (1.0f - toL);
-}
-
 FLASHMEM void setTrackMix(int t, int volume, int balance) {
   if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
   Track &tr = tracks[t];
   volume = constrain(volume, 0, VOLUME_MAX);
   balance = constrain(balance, -PAN_MAX, PAN_MAX);
   float g = trackVolumeGain(volume);
-  float ll, lr, rl, rr;
-  if (isAudioTrackMono(t)) {
-    float toL = balance < 0 ? -(float)balance / (float)PAN_MAX : 0.0f;
-    float toR = balance > 0 ? (float)balance / (float)PAN_MAX : 0.0f;
-    ll = g * (1.0f - toR);
-    lr = 0.0f;
-    rl = 0.0f;
-    rr = g * (1.0f - toL);
-  } else {
-    computeStereoBalanceMix(g, balance, PAN_MAX, ll, lr, rl, rr);
+  float ll = g, lr = 0.0f, rl = 0.0f, rr = g;
+  constexpr float PAN_HALF_PI = 1.57079632679f;
+  constexpr float PAN_SQRT2   = 1.41421356237f;
+  if (balance != 0) {
+    if (isAudioTrackMono(t)) {
+      // Unity-centered constant-power sin/cos pan (L=R=g at 0, +3.01 dB hard L/R)
+      float theta = ((float)(balance + PAN_MAX) * (0.5f / (float)PAN_MAX)) * PAN_HALF_PI;
+      ll = g * PAN_SQRT2 * cosf(theta);
+      rr = g * PAN_SQRT2 * sinf(theta);
+    } else if (balance > 0) {
+      // Non-folding cosine stereo balance (eliminates +6 dB L+R fold-in clipping)
+      ll = g * cosf(((float)balance / (float)PAN_MAX) * PAN_HALF_PI);
+    } else {
+      rr = g * cosf(((float)(-balance) / (float)PAN_MAX) * PAN_HALF_PI);
+    }
   }
   noInterrupts();
   tr.volume = (int8_t)volume;
@@ -456,8 +452,8 @@ FLASHMEM static void startClick(bool bar) {
 
 static float clickSample() {
   if (clickAmp < 1.0f) return 0.0f;
-  float s = clickAmp * instSinLutAt(clickPhase32 >> (32 - INST_LUT_BITS))
-          + clickAmpHi * instSinLutAt(clickPhaseHi32 >> (32 - INST_LUT_BITS));
+  float s = clickAmp * instSinLutPhase32(clickPhase32)
+          + clickAmpHi * instSinLutPhase32(clickPhaseHi32);
   clickPhase32 += clickStep32;
   clickPhaseHi32 += clickStepHi32;
   clickAmp *= CLICK_DECAY;
@@ -495,14 +491,60 @@ static volatile uint32_t trsTickHead = 0, trsTickTail = 0;
 static volatile uint32_t usbTickDue[TICK_QUEUE];
 static volatile uint32_t usbTickHead = 0, usbTickTail = 0;
 
-static constexpr uint32_t TRS_MSG_QUEUE = 512;
-static volatile uint8_t trsMsgQueue[TRS_MSG_QUEUE];
-static volatile uint32_t trsMsgHead = 0, trsMsgTail = 0;
+static constexpr uint32_t TRS_PKT_QUEUE = 128;
+static volatile MidiPacket trsPktQueue[TRS_PKT_QUEUE];
+static volatile uint32_t trsPktHead = 0, trsPktTail = 0;
+static uint8_t trsActiveBytes[3] = {};
+static uint8_t trsActivePos = 0, trsActiveLen = 0;
 
 static constexpr uint32_t USB_PKT_QUEUE = 128;
 static volatile MidiPacket usbPktQueue[USB_PKT_QUEUE];
 static volatile uint32_t usbPktHead = 0, usbPktTail = 0;
 static volatile bool usbOut = false;
+
+static inline bool isMidiPacketDue(uint32_t dueUs, uint32_t nowUs) {
+  return dueUs == 0u || (int32_t)(nowUs - dueUs) >= 0;
+}
+
+static bool popDueMidiPacket(volatile MidiPacket *ring, uint32_t cap,
+                             volatile uint32_t &head, volatile uint32_t &tail,
+                             uint32_t nowUs, bool forceAll, MidiPacket &out) {
+  uint32_t count = head - tail;
+  if (count == 0u) return false;
+  uint32_t scanMax = (count < 16u) ? count : 16u;
+  uint16_t blockedChMask = 0u;
+  bool blockedSys = false;
+  for (uint32_t off = 0u; off < scanMax; off++) {
+    uint32_t idx = (tail + off) % cap;
+    uint8_t st = ring[idx].status;
+    uint32_t due = ring[idx].dueUs;
+    bool isChan = (st >= 0x80u && st < 0xF0u);
+    uint16_t chBit = isChan ? (uint16_t)(1u << (st & 0x0Fu)) : 0u;
+    bool dueNow = forceAll || isMidiPacketDue(due, nowUs);
+    bool blocked = isChan ? ((blockedChMask & chBit) != 0u) : blockedSys;
+    if (dueNow && !blocked) {
+      out.dueUs  = due;
+      out.status = st;
+      out.d1     = ring[idx].d1;
+      out.d2     = ring[idx].d2;
+      out.len    = ring[idx].len;
+      for (uint32_t k = off; k > 0u; k--) {
+        uint32_t dst = (tail + k) % cap;
+        uint32_t src = (tail + k - 1u) % cap;
+        ring[dst].dueUs  = ring[src].dueUs;
+        ring[dst].status = ring[src].status;
+        ring[dst].d1     = ring[src].d1;
+        ring[dst].d2     = ring[src].d2;
+        ring[dst].len    = ring[src].len;
+      }
+      tail = tail + 1u;
+      return true;
+    }
+    if (isChan) blockedChMask |= chBit;
+    else        blockedSys = true;
+  }
+  return false;
+}
 
 void (*midiInPollHook)() = nullptr;
 
@@ -533,15 +575,35 @@ uint8_t midiActiveClockOutPorts() {
 void midiServiceTrsInOut() {
   if (midiInPollHook) midiInPollHook();
   if (!midiPort) return;
-  while (trsMsgTail != trsMsgHead) {
-    if (midiPort->availableForWrite() <= 0) return;
-    midiPort->write(trsMsgQueue[trsMsgTail++ % TRS_MSG_QUEUE]);
-  }
   uint32_t now = micros();
+  // Real-time 0xF8 ticks take precedence and may interleave cleanly between non-realtime bytes
   while (trsTickTail != trsTickHead && (int32_t)(now - trsTickDue[trsTickTail % TICK_QUEUE]) >= 0) {
     if (midiPort->availableForWrite() <= 0) return;
     midiPort->write(0xF8);
     trsTickTail++;
+  }
+  while (trsActivePos < trsActiveLen) {
+    if (midiPort->availableForWrite() <= 0) return;
+    midiPort->write(trsActiveBytes[trsActivePos++]);
+  }
+  while (trsPktTail != trsPktHead) {
+    if (midiPort->availableForWrite() <= 0) return;
+    MidiPacket pkt{};
+    uint32_t irq = saveIrq();
+    bool got = popDueMidiPacket(trsPktQueue, TRS_PKT_QUEUE, trsPktHead, trsPktTail, now, false, pkt);
+    restoreIrq(irq);
+    if (!got) break;
+    uint8_t n = (pkt.len > 3u) ? 3u : pkt.len;
+    if (n == 0u) continue;
+    trsActiveBytes[0] = pkt.status;
+    if (n >= 2u) trsActiveBytes[1] = pkt.d1;
+    if (n >= 3u) trsActiveBytes[2] = pkt.d2;
+    trsActivePos = 0;
+    trsActiveLen = n;
+    while (trsActivePos < trsActiveLen) {
+      if (midiPort->availableForWrite() <= 0) return;
+      midiPort->write(trsActiveBytes[trsActivePos++]);
+    }
   }
 }
 
@@ -571,11 +633,18 @@ void midiSendNow(uint8_t status, uint8_t portMask) {
   }
   if (!portMask) return;
   uint32_t irq = saveIrq();
-  if ((portMask & MIDI_PORT_TRS) && midiPort && (trsMsgHead - trsMsgTail < TRS_MSG_QUEUE)) {
-    trsMsgQueue[trsMsgHead++ % TRS_MSG_QUEUE] = status;
+  if ((portMask & MIDI_PORT_TRS) && midiPort && (trsPktHead - trsPktTail < TRS_PKT_QUEUE)) {
+    uint32_t idx = trsPktHead % TRS_PKT_QUEUE;
+    trsPktQueue[idx].dueUs  = 0u;
+    trsPktQueue[idx].status = status;
+    trsPktQueue[idx].d1     = 0;
+    trsPktQueue[idx].d2     = 0;
+    trsPktQueue[idx].len    = 1;
+    trsPktHead++;
   }
   if ((portMask & MIDI_PORT_USB) && usbOut && (usbPktHead - usbPktTail < USB_PKT_QUEUE)) {
     uint32_t idx = usbPktHead % USB_PKT_QUEUE;
+    usbPktQueue[idx].dueUs  = 0u;
     usbPktQueue[idx].status = status;
     usbPktQueue[idx].d1 = 0;
     usbPktQueue[idx].d2 = 0;
@@ -589,26 +658,29 @@ void midiSendClockNow(uint8_t status) {
   midiSendNow(status, midiActiveClockOutPorts());
 }
 
-void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask) {
+void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask, uint32_t dueUs) {
   if (masterExportActive || !portMask || len <= 0) return;
+  uint8_t n = (len > 3) ? 3u : (uint8_t)len;
+  uint8_t b1 = d1 & 0x7Fu;
+  uint8_t b2 = d2 & 0x7Fu;
   uint32_t irq = saveIrq();
-  if ((portMask & MIDI_PORT_TRS) && midiPort) {
-    uint32_t availTrs = TRS_MSG_QUEUE - (trsMsgHead - trsMsgTail);
-    if (availTrs >= (uint32_t)len) {
-      trsMsgQueue[trsMsgHead++ % TRS_MSG_QUEUE] = status;
-      if (len >= 2) trsMsgQueue[trsMsgHead++ % TRS_MSG_QUEUE] = d1 & 0x7F;
-      if (len >= 3) trsMsgQueue[trsMsgHead++ % TRS_MSG_QUEUE] = d2 & 0x7F;
-    }
+  if ((portMask & MIDI_PORT_TRS) && midiPort && (trsPktHead - trsPktTail < TRS_PKT_QUEUE)) {
+    uint32_t idx = trsPktHead % TRS_PKT_QUEUE;
+    trsPktQueue[idx].dueUs  = dueUs;
+    trsPktQueue[idx].status = status;
+    trsPktQueue[idx].d1     = b1;
+    trsPktQueue[idx].d2     = b2;
+    trsPktQueue[idx].len    = n;
+    trsPktHead++;
   }
-  if ((portMask & MIDI_PORT_USB) && usbOut) {
-    if (usbPktHead - usbPktTail < USB_PKT_QUEUE) {
-      uint32_t idx = usbPktHead % USB_PKT_QUEUE;
-      usbPktQueue[idx].status = status;
-      usbPktQueue[idx].d1 = d1 & 0x7F;
-      usbPktQueue[idx].d2 = d2 & 0x7F;
-      usbPktQueue[idx].len = (uint8_t)len;
-      usbPktHead++;
-    }
+  if ((portMask & MIDI_PORT_USB) && usbOut && (usbPktHead - usbPktTail < USB_PKT_QUEUE)) {
+    uint32_t idx = usbPktHead % USB_PKT_QUEUE;
+    usbPktQueue[idx].dueUs  = dueUs;
+    usbPktQueue[idx].status = status;
+    usbPktQueue[idx].d1     = b1;
+    usbPktQueue[idx].d2     = b2;
+    usbPktQueue[idx].len    = n;
+    usbPktHead++;
   }
   restoreIrq(irq);
 }
@@ -636,25 +708,38 @@ FLASHMEM void midiOutAttachUsb() {
 }
 
 bool midiOutHasUsbPending(uint32_t now) {
-  if (usbPktTail != usbPktHead) return true;
-  if (usbTickTail == usbTickHead) return false;
+  if (usbTickTail == usbTickHead && usbPktTail == usbPktHead) return false;
   uint32_t irq = saveIrq();
-  const bool due = (usbTickTail != usbTickHead) &&
-                   ((int32_t)(now - usbTickDue[usbTickTail % TICK_QUEUE]) >= 0);
+  if (usbTickTail != usbTickHead && (int32_t)(now - usbTickDue[usbTickTail % TICK_QUEUE]) >= 0) {
+    restoreIrq(irq);
+    return true;
+  }
+  uint32_t count = usbPktHead - usbPktTail;
+  uint32_t scanMax = (count < 16u) ? count : 16u;
+  uint16_t blockedChMask = 0u;
+  bool blockedSys = false;
+  bool anyDue = false;
+  for (uint32_t off = 0u; off < scanMax; off++) {
+    uint32_t idx = (usbPktTail + off) % USB_PKT_QUEUE;
+    uint8_t st = usbPktQueue[idx].status;
+    bool isChan = (st >= 0x80u && st < 0xF0u);
+    uint16_t chBit = isChan ? (uint16_t)(1u << (st & 0x0Fu)) : 0u;
+    bool blocked = isChan ? ((blockedChMask & chBit) != 0u) : blockedSys;
+    if (!blocked && isMidiPacketDue(usbPktQueue[idx].dueUs, now)) {
+      anyDue = true;
+      break;
+    }
+    if (isChan) blockedChMask |= chBit;
+    else        blockedSys = true;
+  }
   restoreIrq(irq);
-  return due;
+  return anyDue;
 }
 
-int midiOutTakeUsbPackets(MidiPacket *out, int max) {
+int midiOutTakeUsbPackets(MidiPacket *out, int max, uint32_t nowUs, bool forceAll) {
   int n = 0;
   uint32_t irq = saveIrq();
-  while (n < max && usbPktTail != usbPktHead) {
-    uint32_t idx = usbPktTail % USB_PKT_QUEUE;
-    out[n].status = usbPktQueue[idx].status;
-    out[n].d1     = usbPktQueue[idx].d1;
-    out[n].d2     = usbPktQueue[idx].d2;
-    out[n].len    = usbPktQueue[idx].len;
-    usbPktTail++;
+  while (n < max && popDueMidiPacket(usbPktQueue, USB_PKT_QUEUE, usbPktHead, usbPktTail, nowUs, forceAll, out[n])) {
     n++;
   }
   restoreIrq(irq);
@@ -728,7 +813,7 @@ FLASHMEM __attribute__((noinline)) static void stepCountInSample(
       transport.mode = TransportMode::Running;
       transport.running = true;
       transport.beat = (int32_t)(curTf / safeSpb);
-      transport.sampleInBeat = curTf % safeSpb;
+      transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.speedQuarter < 0);
       tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
       nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
       midiSendNow((curTf == 0) ? 0xFA : 0xFB);
@@ -762,7 +847,7 @@ FLASHMEM __attribute__((noinline)) static void checkResampleWaitThresholdSample(
     transport.mode = TransportMode::Running;
     transport.running = true;
     transport.beat = (int32_t)(curTf / safeSpb);
-    transport.sampleInBeat = curTf % safeSpb;
+    transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.speedQuarter < 0);
     tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
     nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
     midiSendNow((curTf == 0) ? 0xFA : 0xFB);
@@ -815,7 +900,8 @@ FLASHMEM __attribute__((noinline)) static void checkWaitThresholdInputBlock(
     tMode = TransportMode::Running;
     transport.mode = TransportMode::Running;
     transport.running = true;
-    transport.sampleInBeat = 0;
+    uint32_t safeSpb = max(1u, (uint32_t)transport.spb);
+    transport.sampleInBeat = computeSampleInBeat(transport.tapeFrame, safeSpb, transport.speedQuarter < 0);
     midiSendNow((transport.tapeFrame == 0) ? 0xFA : 0xFB);
   }
 }
@@ -878,7 +964,7 @@ FLASHMEM __attribute__((noinline)) static void handleReverseWrapOrStopSlow(
     transport.loopWrapCount = transport.loopWrapCount + 1;
     uint32_t safeSpb = max(1u, spb);
     transport.beat = (int32_t)(nextTf / safeSpb);
-    transport.sampleInBeat = nextTf % safeSpb;
+    transport.sampleInBeat = computeSampleInBeat(nextTf, safeSpb, true);
     tickInBeat = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
     nextTickAt = (uint32_t)tickInBeat * safeSpb / 24u;
   } else {
@@ -1030,7 +1116,67 @@ void LooperEngine::onBeat() {
   tickInBeat_ = 0;
   nextTickAt_ = 0;
   if (metronomeOn) {
-    startClick((beat % BEATS_PER_BAR) == 0);
+    const bool rev = (transport.speedQuarter < 0);
+    const int32_t barBeat = rev ? (beat + 1) : beat;
+    startClick((barBeat % BEATS_PER_BAR) == 0);
+  }
+}
+
+__attribute__((noinline)) static void evalVarispeedTrackSample(
+    bool trMono, const uint32_t *ring32, const int16_t *ring16,
+    uint32_t rIdx, uint32_t avail, uint32_t tf, uint32_t recFrames,
+    bool revNow, bool loopOn, uint8_t fracQ, float decimW,
+    int16_t pL0, int16_t pL1, int16_t pR0, int16_t pR1,
+    float &outL, float &outR) {
+  float sL[6], sR[6];
+  sL[0] = (float)pL1; sR[0] = (float)pR1;
+  sL[1] = (float)pL0; sR[1] = (float)pR0;
+
+  const uint32_t maxOff = (decimW > 0.0f) ? 3u : 2u;
+  uint32_t curIdx = rIdx;
+  for (uint32_t k = 0; k <= maxOff; k++) {
+    bool oob = (!loopOn) && ((!revNow && (tf + k >= recFrames)) || (revNow && (tf < k)));
+    if (oob || k >= avail) {
+      sL[2 + k] = 0.0f;
+      sR[2 + k] = 0.0f;
+    } else if (trMono) {
+      float m = (float)ring16[curIdx];
+      sL[2 + k] = m;
+      sR[2 + k] = m;
+    } else {
+      uint32_t pk = ring32[curIdx];
+      sL[2 + k] = (float)(int16_t)(pk & 0xFFFFu);
+      sR[2 + k] = (float)(int16_t)(pk >> 16);
+    }
+    if (++curIdx >= RING_FRAMES) curIdx = 0;
+  }
+
+  float fL[4], fR[4];
+  if (decimW > 0.0f) {
+    fL[0] = preDecim3Tap(sL[0], sL[1], sL[2], decimW);
+    fL[1] = preDecim3Tap(sL[1], sL[2], sL[3], decimW);
+    fL[2] = preDecim3Tap(sL[2], sL[3], sL[4], decimW);
+    fL[3] = preDecim3Tap(sL[3], sL[4], sL[5], decimW);
+    if (trMono) {
+      fR[0] = fL[0]; fR[1] = fL[1]; fR[2] = fL[2]; fR[3] = fL[3];
+    } else {
+      fR[0] = preDecim3Tap(sR[0], sR[1], sR[2], decimW);
+      fR[1] = preDecim3Tap(sR[1], sR[2], sR[3], decimW);
+      fR[2] = preDecim3Tap(sR[2], sR[3], sR[4], decimW);
+      fR[3] = preDecim3Tap(sR[3], sR[4], sR[5], decimW);
+    }
+  } else {
+    fL[0] = sL[1]; fL[1] = sL[2]; fL[2] = sL[3]; fL[3] = sL[4];
+    fR[0] = sR[1]; fR[1] = sR[2]; fR[2] = sR[3]; fR[3] = sR[4];
+  }
+
+  if (fracQ == 0u) {
+    outL = fL[1];
+    outR = fR[1];
+  } else {
+    const float t = (float)fracQ * 0.25f;
+    outL = hermite4(fL[0], fL[1], fL[2], fL[3], t);
+    outR = trMono ? outL : hermite4(fR[0], fR[1], fR[2], fR[3], t);
   }
 }
 
@@ -1268,7 +1414,7 @@ void LooperEngine::update() {
       uint32_t curTf = transport.tapeFrame;
       uint32_t safeSpb = max(1u, spb);
       transport.beat = (int32_t)(curTf / safeSpb);
-      transport.sampleInBeat = curTf % safeSpb;
+      transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.speedQuarter < 0);
       tickInBeat_ = (int)((uint32_t)transport.sampleInBeat * 24u / safeSpb);
       nextTickAt_ = (uint32_t)tickInBeat_ * safeSpb / 24u;
     }
@@ -1311,6 +1457,7 @@ void LooperEngine::update() {
   {
     uint32_t tfSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t stepSeq[AUDIO_BLOCK_SAMPLES];
+    uint8_t fracSeq[AUDIO_BLOCK_SAMPLES];
     uint8_t recActSeq[AUDIO_BLOCK_SAMPLES];
     float recTrackBufL[AUDIO_BLOCK_SAMPLES];
     float recTrackBufR[AUDIO_BLOCK_SAMPLES];
@@ -1398,6 +1545,7 @@ void LooperEngine::update() {
       if (tMode != TransportMode::Running) {
         tfSeq[i] = transport.tapeFrame;
         stepSeq[i] = 0xFFu;
+        fracSeq[i] = 0u;
         recActSeq[i] = 0u;
       } else {
         uint32_t tf = transport.tapeFrame;
@@ -1416,10 +1564,13 @@ void LooperEngine::update() {
           handleForwardTapeLimitStopSlow(at, tMode);
           tfSeq[i] = tf;
           stepSeq[i] = 0xFFu;
+          fracSeq[i] = 0u;
           recActSeq[i] = 0u;
         } else {
           uint32_t stepFrames = 0;
+          uint8_t curFrac = 0u;
           if (absQNow > 0) {
+            curFrac = (absQNow <= 8u) ? transport.subFrame : 0u;
             uint32_t sub = (uint32_t)transport.subFrame + absQNow;
             stepFrames = sub >> 2;
             transport.subFrame = (uint8_t)(sub & 3u);
@@ -1453,6 +1604,7 @@ void LooperEngine::update() {
           const bool recHere = evaluateRecordingWindowSample(recTrkNow, sqNow, revNow, loopOn, tf, at);
           tfSeq[i] = tf;
           stepSeq[i] = (uint8_t)stepFrames;
+          fracSeq[i] = curFrac;
           recActSeq[i] = recHere ? 1u : 0u;
           anySampleRan = true;
 
@@ -1507,6 +1659,9 @@ void LooperEngine::update() {
     if (anySampleRan) {
       float trL[AUDIO_BLOCK_SAMPLES];
       float trR[AUDIO_BLOCK_SAMPLES];
+      const bool continuousVarispeed = (absQNow > 0u && absQNow <= 8u && absQNow != 4u);
+      const float decimW = varispeedDecimWeight(absQNow);
+      const bool loopOnBlock = transport.loopEnabled && (transport.punchOutFrame > transport.punchInFrame);
       for (int aIdx = 0; aIdx < numActiveTracks; aIdx++) {
         const int t = activeTracks[aIdx];
         Track &tr = tracks[t];
@@ -1516,6 +1671,8 @@ void LooperEngine::update() {
         const uint32_t head = tr.head;
         uint32_t tail = tr.tail;
         uint32_t rIdx = ringReadIdx[t];
+        int16_t pL0 = tr.prevRingL[0], pL1 = tr.prevRingL[1];
+        int16_t pR0 = tr.prevRingR[0], pR1 = tr.prevRingR[1];
         const uint32_t *ring32 = tr.ring;
         const int16_t *ring16 = reinterpret_cast<const int16_t *>(ring32);
 
@@ -1531,18 +1688,43 @@ void LooperEngine::update() {
           if (trLive && absQNow > 0 && tf < recFrames) {
             int32_t avail = (int32_t)(head - tail);
             if (avail >= 1) {
+              int16_t raw0L = 0, raw0R = 0;
               if (trMono) {
-                int16_t sm = ring16[rIdx];
-                sl = (float)sm;
-                sr = (float)sm;
+                raw0L = raw0R = ring16[rIdx];
               } else {
                 uint32_t packed = ring32[rIdx];
-                sl = (float)(int16_t)(packed & 0xFFFF);
-                sr = (float)(int16_t)(packed >> 16);
+                raw0L = (int16_t)(packed & 0xFFFFu);
+                raw0R = (int16_t)(packed >> 16);
+              }
+              if (__builtin_expect(!continuousVarispeed, 1)) {
+                sl = (float)raw0L;
+                sr = (float)raw0R;
+              } else {
+                evalVarispeedTrackSample(trMono, ring32, ring16, rIdx, (uint32_t)avail,
+                                         tf, recFrames, revNow, loopOnBlock, fracSeq[i], decimW,
+                                         pL0, pL1, pR0, pR1, sl, sr);
               }
               if (stp > 0) {
                 uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
                 uint32_t adv = min((uint32_t)avail, ringStep);
+                if (adv == 1u) {
+                  pL1 = pL0; pR1 = pR0;
+                  pL0 = raw0L; pR0 = raw0R;
+                } else if (adv >= 2u) {
+                  uint32_t idxM2 = rIdx + adv - 2u;
+                  if (idxM2 >= RING_FRAMES) idxM2 -= RING_FRAMES;
+                  uint32_t idxM1 = idxM2 + 1u;
+                  if (idxM1 >= RING_FRAMES) idxM1 = 0u;
+                  if (trMono) {
+                    pL1 = pR1 = ring16[idxM2];
+                    pL0 = pR0 = ring16[idxM1];
+                  } else {
+                    uint32_t pk2 = ring32[idxM2];
+                    uint32_t pk1 = ring32[idxM1];
+                    pL1 = (int16_t)(pk2 & 0xFFFFu); pR1 = (int16_t)(pk2 >> 16);
+                    pL0 = (int16_t)(pk1 & 0xFFFFu); pR0 = (int16_t)(pk1 >> 16);
+                  }
+                }
                 tail += adv;
                 rIdx += adv;
                 if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
@@ -1553,6 +1735,12 @@ void LooperEngine::update() {
             if (avail >= 1) {
               uint32_t ringStep = (absQNow > 8u) ? min((uint32_t)stp, 2u) : (uint32_t)stp;
               uint32_t adv = min((uint32_t)avail, ringStep);
+              if (adv == 1u) {
+                pL1 = pL0; pR1 = pR0;
+                pL0 = 0; pR0 = 0;
+              } else if (adv >= 2u) {
+                pL1 = pR1 = pL0 = pR0 = 0;
+              }
               tail += adv;
               rIdx += adv;
               if (rIdx >= RING_FRAMES) rIdx -= RING_FRAMES;
@@ -1580,6 +1768,8 @@ void LooperEngine::update() {
           trR[i] = sr;
         }
         tr.tail = tail;
+        tr.prevRingL[0] = pL0; tr.prevRingL[1] = pL1;
+        tr.prevRingR[0] = pR0; tr.prevRingR[1] = pR1;
         ringReadIdx[t] = rIdx;
 
         const uint8_t trBit = (uint8_t)(1u << t);
@@ -1751,14 +1941,18 @@ void LooperEngine::update() {
       progMonR += (float)(int16_t)(upk >> 16) * outGainNow;
     }
     float limOutL = 0.0f, limOutR = 0.0f;
-    float limG = monLimiter.run(progMonL + click, progMonR + click, limOutL, limOutR);
+    float limG = monLimiter.run(progMonL, progMonR, limOutL, limOutR);
     float outAbsL = min(32767.0f, fabsf(progMonL) * limG * meterScaleNow);
     float outAbsR = min(32767.0f, fabsf(progMonR) * limG * meterScaleNow);
     if (outAbsL > outPeakL) outPeakL = outAbsL;
     if (outAbsR > outPeakR) outPeakR = outAbsR;
 
-    outL->data[i] = (int16_t)constrain(limOutL, -32767.0f, 32767.0f);
-    outR->data[i] = (int16_t)constrain(limOutR, -32767.0f, 32767.0f);
+    float dacL = limOutL + click;
+    float dacR = limOutR + click;
+    if (__builtin_expect(fabsf(dacL) > 30500.0f, 0)) dacL = softKneeClip(dacL, 30500.0f, 32766.0f);
+    if (__builtin_expect(fabsf(dacR) > 30500.0f, 0)) dacR = softKneeClip(dacR, 30500.0f, 32766.0f);
+    outL->data[i] = (int16_t)constrain(dacL, -32767.0f, 32767.0f);
+    outR->data[i] = (int16_t)constrain(dacR, -32767.0f, 32767.0f);
   }
 
   if (tunerAudioTrk >= 0) {

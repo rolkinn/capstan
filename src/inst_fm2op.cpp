@@ -102,12 +102,11 @@ FLASHMEM static void fm2OpResetMainCell(FmPatch &p, const FmPatch &defPatch, int
 }
 
 // Evaluate FM oscillator waveform at 32-bit unsigned phase (returns -1.0f .. +1.0f)
-static inline float evalOscWave(uint8_t wave, uint32_t phase) {
-  uint32_t idx = (phase >> (32 - INST_LUT_BITS)) & INST_LUT_MASK;
+static inline float evalOscWave(uint8_t wave, uint32_t phase, uint32_t step, float invStep) {
   switch (wave) {
     case (uint8_t)FmWave::Sine:
     default:
-      return instSinLutAt(idx);
+      return instSinLutPhase32(phase);
 
     case (uint8_t)FmWave::Triangle: {
       uint32_t p = phase >> 16; // 0..65535
@@ -116,12 +115,15 @@ static inline float evalOscWave(uint8_t wave, uint32_t phase) {
     }
 
     case (uint8_t)FmWave::Saw: {
-      uint32_t p = phase >> 16; // 0..65535
-      return ((float)p / 32768.0f) - 1.0f;
+      float naive = ((float)(phase >> 8) * (1.0f / 8388608.0f)) - 1.0f;
+      return naive - instPolyBlep(phase, step, invStep);
     }
 
-    case (uint8_t)FmWave::Square:
-      return (phase < 0x80000000u) ? 1.0f : -1.0f;
+    case (uint8_t)FmWave::Square: {
+      float naive = (phase < 0x80000000u) ? 1.0f : -1.0f;
+      return naive + instPolyBlep(phase, step, invStep)
+                   - instPolyBlep(phase - 0x80000000u, step, invStep);
+    }
 
     case (uint8_t)FmWave::Noise:
       return instNextWhiteNoise();
@@ -144,6 +146,8 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
   float bRatio = fmSynthRatioFloat(p.op[1].ratioX100) * pitchMul;
   uint32_t aStep = (uint32_t)((float)v.baseStep * aRatio);
   uint32_t bStep = (uint32_t)((float)v.baseStep * bRatio);
+  const float aInvStep = (aStep > 0u) ? (1.0f / (float)aStep) : 0.0f;
+  const float bInvStep = (bStep > 0u) ? (1.0f / (float)bStep) : 0.0f;
 
   float opALvl = constrain((int)p.op[0].level, 0, 100) / 100.0f;
   float opBLvl = constrain((int)p.op[1].level, 0, 100) / 100.0f;
@@ -181,17 +185,18 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
     }
 
     float rawOut = 0.0f;
+    const float effFlt = instEffectiveFltMod(v.fltAmt, v.fltEnv);
     if (algo == (uint8_t)FmAlgo::FmAB) {
       // Algorithm 3 ([A] > [B]): Operator A is modulator, Operator B is carrier
       uint32_t fbAOffset = cyclesToPhase32(v.opPrev[0] * fbACycles);
-      float opARaw = evalOscWave(p.op[0].wave, v.opPhase[0] + fbAOffset);
+      float opARaw = evalOscWave(p.op[0].wave, v.opPhase[0] + fbAOffset, aStep, aInvStep);
       v.opPrev[0] = 0.5f * (v.opPrev[0] + opARaw);
       v.opPhase[0] += aStep;
 
-      float modSignal = opARaw * (v.fltAmt * v.fltEnv);
+      float modSignal = opARaw * effFlt;
       uint32_t pmOffset = cyclesToPhase32(modSignal * modCycles);
       uint32_t fbBOffset = cyclesToPhase32(v.opPrev[1] * fbBCycles);
-      float opBRaw = evalOscWave(p.op[1].wave, v.opPhase[1] + pmOffset + fbBOffset);
+      float opBRaw = evalOscWave(p.op[1].wave, v.opPhase[1] + pmOffset + fbBOffset, bStep, bInvStep);
       v.opPrev[1] = 0.5f * (v.opPrev[1] + opBRaw);
       v.opPhase[1] += bStep;
 
@@ -199,7 +204,7 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
     } else {
       // Operator B (op[1]) with 1-sample averaged self-feedback
       uint32_t fbBOffset = cyclesToPhase32(v.opPrev[1] * fbBCycles);
-      float opBRaw = evalOscWave(p.op[1].wave, v.opPhase[1] + fbBOffset);
+      float opBRaw = evalOscWave(p.op[1].wave, v.opPhase[1] + fbBOffset, bStep, bInvStep);
       v.opPrev[1] = 0.5f * (v.opPrev[1] + opBRaw);
       v.opPhase[1] += bStep;
 
@@ -208,11 +213,11 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
       //   - Algorithm 2 ([B] > [A]): Carrier phase-modulated by Operator B (shaped by FLT env) + OpA feedback
       uint32_t pmOffset = 0;
       if (algo == (uint8_t)FmAlgo::Fm) {
-        float modSignal = opBRaw * (v.fltAmt * v.fltEnv);
+        float modSignal = opBRaw * effFlt;
         pmOffset = cyclesToPhase32(modSignal * modCycles);
       }
       uint32_t fbAOffset = cyclesToPhase32(v.opPrev[0] * fbACycles);
-      float opARaw = evalOscWave(p.op[0].wave, v.opPhase[0] + pmOffset + fbAOffset);
+      float opARaw = evalOscWave(p.op[0].wave, v.opPhase[0] + pmOffset + fbAOffset, aStep, aInvStep);
       v.opPrev[0] = 0.5f * (v.opPrev[0] + opARaw);
       v.opPhase[0] += aStep;
 

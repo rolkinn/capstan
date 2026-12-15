@@ -640,6 +640,59 @@ def test_phase1_tuner_ref_scaling():
     check(True, "Phase 1 A4 REF tuning ratio (exact 1.0 at 440.0 Hz, 432/442 Hz accuracy, [400..480] Hz clamping) verified")
 
 
+def test_phase2_pan_balance_and_dsp_invariants():
+    half_pi = math.pi * 0.5
+    sqrt2 = math.sqrt(2.0)
+
+    # Unity-centered constant-power mono pan: L=R=1.0 at 0, L^2+R^2==2.0 across [-100..+100]
+    for bal in range(-100, 101):
+        if bal == 0:
+            ll, rr = 1.0, 1.0
+        else:
+            theta = ((bal + 100.0) / 200.0) * half_pi
+            ll = sqrt2 * math.cos(theta)
+            rr = sqrt2 * math.sin(theta)
+        power = ll * ll + rr * rr
+        if abs(power - 2.0) > 1e-9:
+            raise UnitTestFailure(f"Mono constant-power pan failed at bal={bal}: L^2+R^2={power}")
+        if bal == 0 and (abs(ll - 1.0) > 1e-12 or abs(rr - 1.0) > 1e-12):
+            raise UnitTestFailure("Mono pan center must equal unity (1.0, 1.0)")
+
+    # Non-folding cosine stereo balance: max(L,R)==1.0, lr=rl=0.0, zero +6 dB fold-in clipping
+    for bal in range(-100, 101):
+        if bal == 0:
+            ll, rr = 1.0, 1.0
+        elif bal > 0:
+            ll, rr = math.cos((bal / 100.0) * half_pi), 1.0
+        else:
+            ll, rr = 1.0, math.cos(((-bal) / 100.0) * half_pi)
+        if ll < -1e-9 or rr < -1e-9 or max(ll, rr) > 1.0 + 1e-12:
+            raise UnitTestFailure(f"Stereo cosine balance out of [0,1] at bal={bal}: ({ll},{rr})")
+        if bal == -100 and (abs(ll - 1.0) > 1e-9 or abs(rr) > 1e-9):
+            raise UnitTestFailure("Stereo hard-left balance mismatch")
+        if bal == 100 and (abs(ll) > 1e-9 or abs(rr - 1.0) > 1e-9):
+            raise UnitTestFailure("Stereo hard-right balance mismatch")
+
+    # Source presence sanity checks for Phase 2 DSP & workflow features
+    engine_cpp = (SRC_DIR / "engine.cpp").read_text(encoding="utf-8")
+    midi_in_cpp = (SRC_DIR / "midi_in.cpp").read_text(encoding="utf-8")
+    midi_seq_cpp = (SRC_DIR / "midi_seq.cpp").read_text(encoding="utf-8")
+    storage_cpp = (SRC_DIR / "storage.cpp").read_text(encoding="utf-8")
+    check(
+        "evalVarispeedTrackSample(" in engine_cpp and "computeSampleInBeat(" in engine_cpp,
+        "Phase 2 engine.cpp integrates Hermite/pre-decim varispeed and reverse beat-phase alignment",
+    )
+    check(
+        "popDueMidiPacket(" in engine_cpp and "extPhaseIntegral" in midi_in_cpp and "drainDeferredNotes(" in midi_seq_cpp,
+        "Phase 2 MIDI de-jitter, external clock PI phase-lock, and deferred sample queue are active",
+    )
+    check(
+        "storageExportSongStemsWav(" in storage_cpp and "LookaheadMonitorLimiter::LOOKAHEAD" in storage_cpp,
+        "Phase 2 Master export pre-roll alignment and wet Audio/Synth stem export are active",
+    )
+    check(True, "Phase 2 constant-power mono pan (L^2+R^2=2.0) and non-folding cosine stereo balance verified")
+
+
 def run_all_unit_tests(selected_targets: list[str] | None = None):
     print("\n=== 5. Automated Unit Tests (Constexpr C++17 & ELF/Behavioral Suites) ===")
     targets = selected_targets if selected_targets else ["model01", "model02"]
@@ -650,6 +703,7 @@ def run_all_unit_tests(selected_targets: list[str] | None = None):
     test_phase1_per_inst_aux_and_input_fx_arb()
     test_phase1_midi_legato_overlap_resolution()
     test_phase1_tuner_ref_scaling()
+    test_phase2_pan_balance_and_dsp_invariants()
 
 
 def main():

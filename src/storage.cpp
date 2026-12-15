@@ -1,5 +1,6 @@
 // storage.cpp — SD card streaming, 666s linear WAV recording/overdubbing, and manual song persistence
 #include "storage.h"
+#include "dsp_math.h"
 #include "midi_map.h"
 #include "midi_in.h"
 #include "instruments.h"
@@ -3167,6 +3168,8 @@ FLASHMEM void prefillTrackStreams(uint32_t fromTapeFrame) {
     tr.head = 0;
     tr.tail = 0;
     memset(tr.curMix, 0, sizeof(tr.curMix));
+    tr.prevRingL[0] = tr.prevRingL[1] = 0;
+    tr.prevRingR[0] = tr.prevRingR[1] = 0;
     interrupts();
     tr.fileFrame = fromTapeFrame;
     if (tr.recordedFrames > 0 || tr.armMode != ArmMode::Off) {
@@ -3242,7 +3245,7 @@ FLASHMEM void storageSeekTape(uint32_t tapeFrame) {
   transport.subFrame = 0;
   transport.spb = safeSpb;
   transport.beat = (int32_t)(tapeFrame / safeSpb);
-  transport.sampleInBeat = tapeFrame % safeSpb;
+  transport.sampleInBeat = computeSampleInBeat(tapeFrame, safeSpb, transport.speedQuarter < 0);
   transport.clockGridDirty = true;
   if (recording.track >= 0 && recording.mode != Recording::Idle) {
     recording.reverse = (transport.speedQuarter < 0);
@@ -3446,6 +3449,8 @@ FLASHMEM void storageSyncArmedAudioTrack() {
     if (!tr.live) {
       uint32_t curTf = transport.tapeFrame;
       tr.fileFrame = curTf;
+      tr.prevRingL[0] = tr.prevRingL[1] = 0;
+      tr.prevRingR[0] = tr.prevRingR[1] = 0;
       fillTrackRing(newRecTrk, 2);
       noInterrupts();
       tr.live = true;
@@ -3465,7 +3470,7 @@ FLASHMEM void storageSyncArmedAudioTrack() {
         uint32_t curTf = transport.tapeFrame;
         transport.spb = safeSpb;
         transport.beat = (int32_t)(curTf / safeSpb);
-        transport.sampleInBeat = curTf % safeSpb;
+        transport.sampleInBeat = computeSampleInBeat(curTf, safeSpb, transport.speedQuarter < 0);
         transport.clockGridDirty = true;
         transport.mode = TransportMode::Running;
         transport.running = true;
@@ -3600,7 +3605,7 @@ FLASHMEM void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi)
     transport.mode = TransportMode::CountIn;
     transport.running = false;
   } else {
-    transport.sampleInBeat = tf % safeSpb;
+    transport.sampleInBeat = computeSampleInBeat(tf, safeSpb, rev);
     transport.clockGridDirty = true;
     transport.mode = TransportMode::Running;
     transport.running = true;
@@ -4311,7 +4316,7 @@ FLASHMEM void serviceStorage() {
   }
 }
 
-FLASHMEM static void drawMasterExportOverlay() {
+FLASHMEM static void drawMasterExportOverlay(const char *titleLine = nullptr) {
   using namespace m8;
   const int ovX = SX(32), ovW = SX(256);
   const int r0Y = SY(80), rH = SY(24), r1Y = r0Y + rH;
@@ -4322,7 +4327,7 @@ FLASHMEM static void drawMasterExportOverlay() {
     s.fillRect(0, 0, PX, rH, ACCENT);
     s.fillRect(ovW - PX, 0, PX, rH, ACCENT);
     s.fillRect(PX, rH - 1, ovW - 2 * PX, 1, MID);
-    const char *t1 = "EXPORTING MASTER AUDIO";
+    const char *t1 = (titleLine && titleLine[0]) ? titleLine : "EXPORTING MASTER AUDIO";
     s.drawText(max(SX(6), (ovW - textWidth(t1)) / 2), TY(rH), t1, ACCENT);
     s.blit(ovX, r0Y);
   }
@@ -4366,7 +4371,203 @@ FLASHMEM bool storageAnyTailFxActive() {
          anyAudioTrackDelayOrReverbActive() || fmSynthHasActiveOutput();
 }
 
-FLASHMEM MasterExportResult storageExportMasterAudioWav() {
+static int lastExportStemCount = 0;
+
+FLASHMEM int storageLastExportedStemCount() {
+  return lastExportStemCount;
+}
+
+FLASHMEM static MasterExportResult runRealtimeWavBounce(const char *wavPath,
+                                                        const char *overlayTitle,
+                                                        uint32_t targetMaxFrame,
+                                                        int8_t exportSpeedQ,
+                                                        bool masterFxBypassed) {
+  if (!wavPath || !wavPath[0] || targetMaxFrame == 0) {
+    return MasterExportResult::Empty;
+  }
+  if (exportSpeedQ == 0) {
+    exportSpeedQ = DEFAULT_SPEED_QUARTER;
+  } else {
+    exportSpeedQ = (int8_t)constrain((int)exportSpeedQ, (int)MIN_SPEED_QUARTER, (int)MAX_SPEED_QUARTER);
+  }
+
+  FsFile outFile = SD.sdfs.open(wavPath, O_RDWR | O_CREAT | O_TRUNC);
+  if (!outFile.isOpen() || !writeWavHeader(outFile, 0, 0)) {
+    if (outFile.isOpen()) outFile.close();
+    return MasterExportResult::Error;
+  }
+
+  drawMasterExportOverlay(overlayTitle);
+
+  fmSynthSetExportTailPhase(false);
+  fmSynthAllNotesOff();
+  resetMasterFxState();
+  resetInstFxState();
+  resetAllAudioTrackFxState();
+  resetAudioInputFxState();
+  resetPostFxLimiter();
+
+  const bool revExport = (exportSpeedQ < 0);
+  const uint32_t startTf = revExport ? ((targetMaxFrame > 0u) ? (targetMaxFrame - 1u) : 0u) : 0u;
+  transport.speedQuarter = exportSpeedQ;
+  transport.loopEnabled = false;
+  transport.punchEnabled = false;
+  metronomeOn = false;
+  storageSeekTape(startTf);
+
+  // Snap audible track mix gains to target immediately so frame 0 has no 1.5 ms GLIDE fade-in
+  {
+    const bool anySoloSnap = anyTrackSolo();
+    noInterrupts();
+    for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+      Track &tr = tracks[t];
+      bool audible = (tr.state == TrackState::Playing) && (!anySoloSnap || tr.solo);
+      if (audible) {
+        tr.curMix[0] = tr.mixLL;
+        tr.curMix[1] = tr.mixLR;
+        tr.curMix[2] = tr.mixRL;
+        tr.curMix[3] = tr.mixRR;
+      } else {
+        tr.curMix[0] = tr.curMix[1] = tr.curMix[2] = tr.curMix[3] = 0.0f;
+      }
+    }
+    metronomeOn = false;
+    masterExportActive = true;
+    interrupts();
+  }
+
+  storageStartTransport(false, false, false);
+  noInterrupts();
+  metronomeOn = false;
+  uint32_t startNow = transport.now;
+  interrupts();
+  // Pre-dispatch initial tick events (including uncached SD Sampler/SF2) before draining
+  midiSeqFastService();
+  // Trim postFxLimiter's 32-sample lookahead pre-roll so Audio Track frame 0 lands at WAV sample 0
+  uint32_t exportReadNow = startNow + LookaheadMonitorLimiter::LOOKAHEAD;
+
+  uint8_t prevKeys = board.keys();
+  uint32_t writtenFrames = 0;
+  uint32_t silentRunFrames = 0;
+  uint32_t tailStartWrittenFrame = 0xFFFFFFFFu;
+  bool tailPhaseEntered = false;
+  bool cancelled = false;
+  bool writeErr = false;
+  bool dropoutErr = false;
+
+  for (;;) {
+    if (usbDriveTick) usbDriveTick();
+
+    uint8_t curKeys = board.keys();
+    if ((curKeys & ~prevKeys) != 0) {
+      cancelled = true;
+      break;
+    }
+    prevKeys = curKeys;
+
+    keepStreaming();
+    midiSeqService(bpm, -1, false);
+
+    uint32_t curNow = transport.now;
+    int32_t availSigned = (int32_t)(curNow - exportReadNow);
+    if (availSigned > (int32_t)INPUT_FRAMES) {
+      dropoutErr = true;
+      break;
+    }
+    uint32_t avail = (availSigned > 0) ? (uint32_t)availSigned : 0u;
+
+    if (!tailPhaseEntered) {
+      bool reachedEnd = revExport
+                            ? (transport.mode != TransportMode::Running)
+                            : (transport.tapeFrame >= targetMaxFrame || transport.mode != TransportMode::Running);
+      if (reachedEnd) {
+        tailPhaseEntered = true;
+        tailStartWrittenFrame = writtenFrames + avail;
+        fmSynthSetExportTailPhase(true);
+      }
+    }
+
+    uint32_t minBatch = tailPhaseEntered ? 512u : 1024u;
+    if (avail >= minBatch) {
+      uint32_t n = min(avail, (uint32_t)CHUNK_FRAMES);
+      for (uint32_t i = 0; i < n; i++) {
+        chunk[i] = inputRing[(exportReadNow + i) % INPUT_FRAMES];
+      }
+      exportReadNow += n;
+
+      const bool anyTailFx = masterFxBypassed
+                                 ? (anyAudioTrackDelayOrReverbActive() || fmSynthHasActiveOutput())
+                                 : storageAnyTailFxActive();
+      const uint32_t reqSilent = anyTailFx ? 16384u : 2048u;
+      uint32_t framesToKeep = n;
+      bool doneNow = false;
+
+      if (tailPhaseEntered) {
+        for (uint32_t i = 0; i < n; i++) {
+          uint32_t frameIdx = writtenFrames + i;
+          if (frameIdx >= tailStartWrittenFrame) {
+            uint32_t packed = chunk[i];
+            int16_t sL = (int16_t)(packed & 0xFFFF);
+            int16_t sR = (int16_t)(packed >> 16);
+            if (abs((int)sL) <= 4 && abs((int)sR) <= 4) {
+              silentRunFrames++;
+              if (silentRunFrames >= reqSilent && !fmSynthHasActiveOutput()) {
+                framesToKeep = i + 1;
+                doneNow = true;
+                break;
+              }
+            } else {
+              silentRunFrames = 0;
+            }
+          }
+        }
+      }
+
+      if (outFile.write(chunk, framesToKeep * sizeof(uint32_t)) != (size_t)(framesToKeep * sizeof(uint32_t))) {
+        writeErr = true;
+        break;
+      }
+      writtenFrames += framesToKeep;
+
+      if (doneNow || writtenFrames >= MAX_REC_FRAMES ||
+          (tailPhaseEntered && writtenFrames > tailStartWrittenFrame &&
+           (writtenFrames - tailStartWrittenFrame) >= 15u * SAMPLE_RATE_HZ)) {
+        break;
+      }
+    }
+  }
+
+  fmSynthSetExportTailPhase(false);
+  storageStopTransport();
+  noInterrupts();
+  masterExportActive = false;
+  interrupts();
+  fmSynthAllNotesOff();
+  resetMasterFxState();
+  resetInstFxState();
+  resetAllAudioTrackFxState();
+  resetAudioInputFxState();
+  resetPostFxLimiter();
+
+  if (cancelled || writeErr || dropoutErr) {
+    outFile.close();
+    if (SD.sdfs.exists(wavPath)) {
+      SD.sdfs.remove(wavPath);
+    }
+  } else {
+    outFile.truncate();
+    writeWavHeader(outFile, writtenFrames, 0);
+    outFile.sync();
+    outFile.close();
+  }
+
+  if (cancelled) return MasterExportResult::Cancelled;
+  if (dropoutErr) return MasterExportResult::Dropout;
+  if (writeErr) return MasterExportResult::Error;
+  return MasterExportResult::Ok;
+}
+
+FLASHMEM MasterExportResult storageExportMasterAudioWav(int8_t exportSpeedQuarter) {
   if (transport.mode != TransportMode::Stopped) {
     storageStopTransport();
   }
@@ -4383,14 +4584,6 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav() {
   if (!SD.sdfs.exists(SONGS_DIR)) SD.sdfs.mkdir(SONGS_DIR);
   if (!SD.sdfs.exists(dirPath)) SD.sdfs.mkdir(dirPath);
   snprintf(wavPath, sizeof(wavPath), "%s/%s.wav", dirPath, songName);
-
-  FsFile outFile = SD.sdfs.open(wavPath, O_RDWR | O_CREAT | O_TRUNC);
-  if (!outFile.isOpen() || !writeWavHeader(outFile, 0, 0)) {
-    if (outFile.isOpen()) outFile.close();
-    return MasterExportResult::Error;
-  }
-
-  drawMasterExportOverlay();
 
   // Save pre-export transport & arm state
   const uint32_t prevTapeFrame = transport.tapeFrame;
@@ -4410,122 +4603,9 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav() {
 
   midiInSuspend(true);
   midiInResetClockState();
-  fmSynthSetExportTailPhase(false);
-  fmSynthAllNotesOff();
-  resetMasterFxState();
-  resetInstFxState();
-  resetAllAudioTrackFxState();
-  resetAudioInputFxState();
-  resetPostFxLimiter();
 
-  transport.speedQuarter = DEFAULT_SPEED_QUARTER;
-  transport.loopEnabled = false;
-  transport.punchEnabled = false;
-  metronomeOn = false;
-  storageSeekTape(0);
-
-  noInterrupts();
-  metronomeOn = false;
-  masterExportActive = true;
-  interrupts();
-  storageStartTransport(false, false, false);
-  noInterrupts();
-  metronomeOn = false;
-  uint32_t exportReadNow = transport.now;
-  interrupts();
-
-  uint8_t prevKeys = board.keys();
-  uint32_t writtenFrames = 0;
-  uint32_t silentRunFrames = 0;
-  bool tailPhaseEntered = false;
-  bool cancelled = false;
-  bool writeErr = false;
-  bool dropoutErr = false;
-
-  for (;;) {
-    if (usbDriveTick) usbDriveTick();
-
-    uint8_t curKeys = board.keys();
-    if ((curKeys & ~prevKeys) != 0) {
-      cancelled = true;
-      break;
-    }
-    prevKeys = curKeys;
-
-    keepStreaming();
-    midiSeqService(bpm, -1, false);
-
-    if (!tailPhaseEntered && transport.tapeFrame >= maxDataFrame) {
-      tailPhaseEntered = true;
-      fmSynthSetExportTailPhase(true);
-    }
-
-    uint32_t curNow = transport.now;
-    int32_t avail = (int32_t)(curNow - exportReadNow);
-    if (avail > (int32_t)INPUT_FRAMES) {
-      dropoutErr = true;
-      break;
-    }
-
-    bool flushingTail = tailPhaseEntered && (writtenFrames >= maxDataFrame);
-    uint32_t minBatch = flushingTail ? 512u : 1024u;
-    if ((uint32_t)avail >= minBatch || (transport.mode != TransportMode::Running && avail > 0)) {
-      uint32_t n = min((uint32_t)avail, (uint32_t)CHUNK_FRAMES);
-      for (uint32_t i = 0; i < n; i++) {
-        chunk[i] = inputRing[(exportReadNow + i) % INPUT_FRAMES];
-      }
-      exportReadNow += n;
-
-      const uint32_t reqSilent = storageAnyTailFxActive() ? 16384u : 2048u;
-      uint32_t framesToKeep = n;
-      bool doneNow = false;
-
-      for (uint32_t i = 0; i < n; i++) {
-        uint32_t frameIdx = writtenFrames + i;
-        if (frameIdx >= maxDataFrame) {
-          uint32_t packed = chunk[i];
-          int16_t sL = (int16_t)(packed & 0xFFFF);
-          int16_t sR = (int16_t)(packed >> 16);
-          if (abs((int)sL) <= 4 && abs((int)sR) <= 4) {
-            silentRunFrames++;
-            if (silentRunFrames >= reqSilent && !fmSynthHasActiveOutput()) {
-              framesToKeep = i + 1;
-              doneNow = true;
-              break;
-            }
-          } else {
-            silentRunFrames = 0;
-          }
-        }
-      }
-
-      if (outFile.write(chunk, framesToKeep * sizeof(uint32_t)) != (size_t)(framesToKeep * sizeof(uint32_t))) {
-        writeErr = true;
-        break;
-      }
-      writtenFrames += framesToKeep;
-
-      if (doneNow || writtenFrames >= MAX_REC_FRAMES ||
-          (writtenFrames > maxDataFrame && (writtenFrames - maxDataFrame) >= 15u * SAMPLE_RATE_HZ) ||
-          transport.mode != TransportMode::Running) {
-        break;
-      }
-    } else if (transport.mode != TransportMode::Running) {
-      break;
-    }
-  }
-
-  fmSynthSetExportTailPhase(false);
-  storageStopTransport();
-  noInterrupts();
-  masterExportActive = false;
-  interrupts();
-  fmSynthAllNotesOff();
-  resetMasterFxState();
-  resetInstFxState();
-  resetAllAudioTrackFxState();
-  resetAudioInputFxState();
-  resetPostFxLimiter();
+  MasterExportResult res = runRealtimeWavBounce(wavPath, "EXPORTING MASTER AUDIO",
+                                                maxDataFrame, exportSpeedQuarter, false);
 
   for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
     tracks[t].armMode = prevAudioArm[t];
@@ -4540,18 +4620,6 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav() {
   updateMetronomeState();
   midiInResetClockState();
   midiInSuspend(false);
-
-  if (cancelled || writeErr || dropoutErr) {
-    outFile.close();
-    if (SD.sdfs.exists(wavPath)) {
-      SD.sdfs.remove(wavPath);
-    }
-  } else {
-    outFile.truncate();
-    writeWavHeader(outFile, writtenFrames, 0);
-    outFile.sync();
-    outFile.close();
-  }
   syncSdCard();
 
   noteUserActivity();
@@ -4560,11 +4628,167 @@ FLASHMEM MasterExportResult storageExportMasterAudioWav() {
   board.tft().fillRect(SX(32), SY(80), SX(256), SY(48), BG);
   invalidateAllPagesCache();
   uiForceRedraw();
+  return res;
+}
 
-  if (cancelled) return MasterExportResult::Cancelled;
-  if (dropoutErr) return MasterExportResult::Dropout;
-  if (writeErr) return MasterExportResult::Error;
-  return MasterExportResult::Ok;
+FLASHMEM MasterExportResult storageExportSongStemsWav(int8_t exportSpeedQuarter) {
+  lastExportStemCount = 0;
+  if (transport.mode != TransportMode::Stopped) {
+    storageStopTransport();
+  }
+
+  struct StemJob {
+    bool isMidi;
+    uint8_t trackIdx;
+    uint32_t maxFrame;
+  };
+  StemJob jobs[NUM_AUDIO_TRACKS + NUM_MIDI_TRACKS];
+  int numJobs = 0;
+
+  const bool origAnySolo = anyTrackSolo();
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    bool audible = (tracks[t].state == TrackState::Playing) && (!origAnySolo || tracks[t].solo);
+    if (audible && tracks[t].recordedFrames > 0) {
+      jobs[numJobs++] = {false, (uint8_t)t, min(tracks[t].recordedFrames, (uint32_t)MAX_REC_FRAMES)};
+    }
+  }
+  for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+    bool audible = !midiTracks[m].muted && (!origAnySolo || midiTracks[m].solo);
+    if (!audible) continue;
+    uint8_t outCh = midiTracks[m].outChannel;
+    if (outCh < 17u || outCh >= (uint8_t)(17 + NUM_INSTRUMENTS)) continue;
+    if (fmSynthIsSlotEmpty((int)outCh - 17)) continue;
+    uint32_t cnt = 0;
+    const MidiEvent *evs = midiSeqEvents(m, cnt);
+    if (cnt > 0 && evs) {
+      uint32_t endF = min((uint32_t)MAX_REC_FRAMES, max(1u, midiTicksToFrames(evs[cnt - 1].tick, bpm)));
+      jobs[numJobs++] = {true, (uint8_t)m, endF};
+    }
+  }
+  if (numJobs == 0) {
+    return MasterExportResult::Empty;
+  }
+
+  const char *songName = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
+  char dirPath[64], stemsDir[80];
+  songDirByName(songName, dirPath, sizeof(dirPath));
+  if (!SD.sdfs.exists(ROOT_DIR)) SD.sdfs.mkdir(ROOT_DIR);
+  if (!SD.sdfs.exists(SONGS_DIR)) SD.sdfs.mkdir(SONGS_DIR);
+  if (!SD.sdfs.exists(dirPath)) SD.sdfs.mkdir(dirPath);
+  snprintf(stemsDir, sizeof(stemsDir), "%s/STEMS", dirPath);
+  if (!SD.sdfs.exists(stemsDir) && !SD.sdfs.mkdir(stemsDir)) {
+    return MasterExportResult::Error;
+  }
+
+  // Snapshot full song mixer, transport, arm, and Master Bus FX/EQ state
+  const uint32_t prevTapeFrame = transport.tapeFrame;
+  const int8_t prevSpeedQuarter = transport.speedQuarter;
+  const bool prevLoop = transport.loopEnabled;
+  const bool prevPunch = transport.punchEnabled;
+  TrackState prevAudioState[NUM_AUDIO_TRACKS];
+  bool prevAudioSolo[NUM_AUDIO_TRACKS];
+  ArmMode prevAudioArm[NUM_AUDIO_TRACKS];
+  bool prevMidiMuted[NUM_MIDI_TRACKS];
+  bool prevMidiSolo[NUM_MIDI_TRACKS];
+  ArmMode prevMidiArm[NUM_MIDI_TRACKS];
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    prevAudioState[t] = tracks[t].state;
+    prevAudioSolo[t]  = tracks[t].solo;
+    prevAudioArm[t]   = tracks[t].armMode;
+    tracks[t].armMode = ArmMode::Off;
+  }
+  for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+    prevMidiMuted[m] = midiTracks[m].muted;
+    prevMidiSolo[m]  = midiTracks[m].solo;
+    prevMidiArm[m]   = midiTracks[m].armMode;
+    midiTracks[m].armMode = ArmMode::Off;
+  }
+  const SongSettings &ps = songSettings();
+  const MasterEqParams origEq = masterEqParams();
+
+  midiInSuspend(true);
+  midiInResetClockState();
+
+  // Bypass Master Bus FX/Comp/EQ so each stem renders wet with its own Track/Instrument FX only
+  setMasterChorus(0);
+  setMasterDelay(0);
+  setMasterDelayFeedback(0);
+  setMasterReverb(0);
+  setMasterTape(0);
+  setMasterComp(0);
+  setMasterEqParams(MasterEqParams{}, true);
+
+  MasterExportResult finalRes = MasterExportResult::Ok;
+  for (int k = 0; k < numJobs; k++) {
+    const StemJob &job = jobs[k];
+    for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+      tracks[t].solo = false;
+      tracks[t].state = (tracks[t].recordedFrames > 0) ? TrackState::Muted : TrackState::Empty;
+    }
+    for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+      midiTracks[m].solo = false;
+      midiTracks[m].muted = true;
+    }
+    if (!job.isMidi) {
+      tracks[job.trackIdx].state = TrackState::Playing;
+    } else {
+      midiTracks[job.trackIdx].muted = false;
+    }
+
+    char wavPath[128], title[32];
+    snprintf(wavPath, sizeof(wavPath), "%s/%s - %c%u.wav",
+             stemsDir, songName, job.isMidi ? 'M' : 'A', (unsigned)(job.trackIdx + 1u));
+    snprintf(title, sizeof(title), "STEM %d/%d: %c%u",
+             k + 1, numJobs, job.isMidi ? 'M' : 'A', (unsigned)(job.trackIdx + 1u));
+
+    MasterExportResult r = runRealtimeWavBounce(wavPath, title, job.maxFrame, exportSpeedQuarter, true);
+    if (r != MasterExportResult::Ok) {
+      finalRes = r;
+      break;
+    }
+    lastExportStemCount++;
+  }
+
+  // Restore mixer, solo/mute, arm, Master FX/EQ, and transport state
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    tracks[t].state   = prevAudioState[t];
+    tracks[t].solo    = prevAudioSolo[t];
+    tracks[t].armMode = prevAudioArm[t];
+  }
+  for (int m = 0; m < NUM_MIDI_TRACKS; m++) {
+    midiTracks[m].muted   = prevMidiMuted[m];
+    midiTracks[m].solo    = prevMidiSolo[m];
+    midiTracks[m].armMode = prevMidiArm[m];
+  }
+  setMasterChorus(ps.masterChorus);
+  setMasterDelay(ps.masterDelay);
+  setMasterDelayFeedback(ps.masterDelayFeedback);
+  setMasterReverb(ps.masterReverb);
+  setMasterTape(ps.masterTape);
+  setMasterComp(ps.masterComp);
+  setMasterEqParams(origEq, true);
+  resetMasterFxState();
+  resetInstFxState();
+  resetAllAudioTrackFxState();
+  resetAudioInputFxState();
+  resetPostFxLimiter();
+
+  transport.loopEnabled = prevLoop;
+  transport.punchEnabled = prevPunch;
+  transport.speedQuarter = prevSpeedQuarter;
+  storageSeekTape(prevTapeFrame);
+  updateMetronomeState();
+  midiInResetClockState();
+  midiInSuspend(false);
+  syncSdCard();
+
+  noteUserActivity();
+  inputSwallowModalKeys();
+  inputClearRepeat();
+  board.tft().fillRect(SX(32), SY(80), SX(256), SY(48), BG);
+  invalidateAllPagesCache();
+  uiForceRedraw();
+  return finalRes;
 }
 
 static bool lastSessionWasSaved = true;
@@ -4584,6 +4808,7 @@ FLASHMEM void flushHeaders() {
   samplerStopAllStreams();
   samplerRemoveClipboardFile();
   sf2StopAllStreams();
+  sf2RemoveClipboardFile();
   lastSessionWasSaved = songSaved;
   discardUnsavedSessionChanges(nullptr);
   saveSystemSettings();

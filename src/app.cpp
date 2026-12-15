@@ -462,6 +462,7 @@ FLASHMEM void setPage(Page p) {
   closeHelpOverlay();
   closeSongTuner();
   closeSongInputFx();
+  closeSongExportSpeedModal();
   trackEditReset();
   wavPreviewStop();
   instPreviewCancelAndRestore();

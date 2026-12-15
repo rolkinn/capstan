@@ -284,6 +284,9 @@ static bool tempoLocked = false;
 static float smoothedTickUs = 20833.3f; // ~120 BPM (500,000 us / 24)
 static uint32_t theirSpb = 22050;
 static float measuredBpm = 120.0f;
+static uint32_t extPhaseTicks = 0;
+static float extPhaseIntegral = 0.0f;
+static bool extPhaseAnchored = false;
 
 FLASHMEM static bool alive() {
   uint32_t irq = saveIrq();
@@ -312,6 +315,9 @@ FLASHMEM void midiInResetClockState() {
   lastTickUs = 0;
   validTickStreak = 0;
   tempoLocked = false;
+  extPhaseTicks = 0;
+  extPhaseIntegral = 0.0f;
+  extPhaseAnchored = false;
 }
 
 FLASHMEM void midiInService() {
@@ -342,6 +348,9 @@ FLASHMEM void midiInService() {
         if (extEnabled) {
           theirsRunning = true;
           startedUs = micros();
+          extPhaseTicks = 0;
+          extPhaseIntegral = 0.0f;
+          extPhaseAnchored = false;
         }
         if (transport.mode == TransportMode::Stopped) {
           if (isMidiNoteEditorOpen()) {
@@ -452,7 +461,12 @@ FLASHMEM void midiInService() {
     lastTickUs = 0;
     validTickStreak = 0;
     tempoLocked = false;
+    extPhaseIntegral = 0.0f;
+    extPhaseAnchored = false;
   }
+  bool gotValidTick = false;
+  bool anyTempoUpdate = false;
+  uint32_t latestValidTickUs = 0;
   for (; seenTicks < n; seenTicks++) {
     uint32_t us = snapTicks[seenTicks % TICKS];
     if (lastTickUs != 0) {
@@ -461,10 +475,17 @@ FLASHMEM void midiInService() {
         // Clock paused and resumed; start a fresh measurement window
         validTickStreak = 0;
         tempoLocked = false;
+        extPhaseIntegral = 0.0f;
+        extPhaseAnchored = false;
       } else if (dt >= 6000 && dt <= 90000) {
         // Valid MIDI clock interval for 30..250 BPM (with transport framing jitter margin)
         if (validTickStreak < TICKS - 1) {
           validTickStreak++;
+        }
+        gotValidTick = true;
+        latestValidTickUs = us;
+        if (extPhaseAnchored) {
+          extPhaseTicks++;
         }
 
         // Detect deliberate master tempo jumps (> 4% change over a 6-tick / quarter-beat span)
@@ -474,6 +495,8 @@ FLASHMEM void midiInService() {
           if (fabsf(shortAvgUs - smoothedTickUs) > smoothedTickUs * 0.04f) {
             validTickStreak = 6;
             smoothedTickUs = shortAvgUs;
+            extPhaseIntegral = 0.0f;
+            extPhaseAnchored = false;
           }
         }
 
@@ -501,30 +524,80 @@ FLASHMEM void midiInService() {
                                  ? nearestInt
                                  : (roundf(rawBpm * 10.0f) / 10.0f);
 
-        bool updateTempo = false;
         if (!tempoLocked && validTickStreak >= 6) {
           measuredBpm = candidateBpm;
           tempoLocked = true;
-          updateTempo = true;
+          anyTempoUpdate = true;
         } else if (tempoLocked && candidateBpm != measuredBpm) {
           bool onWholeBpm = fabsf(measuredBpm - roundf(measuredBpm)) < 0.01f;
           float deadband = onWholeBpm ? 0.15f : 0.09f;
           if (fabsf(rawBpm - measuredBpm) >= deadband ||
               (candidateBpm == nearestInt && fabsf(rawBpm - nearestInt) <= 0.04f)) {
             measuredBpm = candidateBpm;
-            updateTempo = true;
-          }
-        }
-
-        if (updateTempo || (extEnabled && tempoLocked && bpm != measuredBpm)) {
-          theirSpb = spbForBpm(measuredBpm);
-          if (extEnabled) {
-            followTempo(theirSpb, measuredBpm);
+            anyTempoUpdate = true;
           }
         }
       }
     }
     lastTickUs = us;
+  }
+
+  if (tempoLocked && gotValidTick) {
+    const float minSpbF = (float)spbForBpm(MAX_BPM);
+    const float maxSpbF = (float)spbForBpm(MIN_BPM);
+    const float exactSpbF = constrain(AUDIO_SAMPLE_RATE_EXACT * (smoothedTickUs * 24.0f * 1e-6f),
+                                      minSpbF, maxSpbF);
+    if (extEnabled && transport.mode == TransportMode::Running &&
+        transport.speedQuarter == DEFAULT_SPEED_QUARTER) {
+      uint32_t snapSib = 0, snapBlockUs = 0;
+      irq = saveIrq();
+      snapSib = transport.sampleInBeat;
+      snapBlockUs = transport.lastBlockMicros;
+      restoreIrq(irq);
+
+      int32_t dtBlockUs = constrain((int32_t)(latestValidTickUs - snapBlockUs), -3500, 3500);
+      float capSib = (float)snapSib + (float)dtBlockUs * (AUDIO_SAMPLE_RATE_EXACT * 1e-6f);
+      while (capSib >= exactSpbF) capSib -= exactSpbF;
+      while (capSib < 0.0f) capSib += exactSpbF;
+
+      if (!extPhaseAnchored) {
+        extPhaseTicks = (uint32_t)constrain((int32_t)roundf(capSib * 24.0f / exactSpbF), 0, 23);
+        extPhaseIntegral = 0.0f;
+        extPhaseAnchored = true;
+        theirSpb = (uint32_t)(exactSpbF + 0.5f);
+      } else {
+        float targetSib = ((float)(extPhaseTicks % 24u) * exactSpbF) * (1.0f / 24.0f);
+        float err = capSib - targetSib;
+        if (err > exactSpbF * 0.5f) err -= exactSpbF;
+        else if (err < -exactSpbF * 0.5f) err += exactSpbF;
+
+        if (fabsf(err) > exactSpbF * 0.25f) {
+          // Transport seek / locate jump: re-anchor cleanly instead of slewing across beats
+          extPhaseTicks = (uint32_t)constrain((int32_t)roundf(capSib * 24.0f / exactSpbF), 0, 23);
+          extPhaseIntegral = 0.0f;
+          theirSpb = (uint32_t)(exactSpbF + 0.5f);
+        } else {
+          // Bounded PI phase-error trim (+/- 4 samples/beat) locked to incoming 0xF8 edges
+          extPhaseIntegral = constrain(extPhaseIntegral + 0.015f * err, -4.0f, 4.0f);
+          float trim = constrain(0.08f * err + extPhaseIntegral, -4.0f, 4.0f);
+          theirSpb = (uint32_t)constrain((int32_t)(exactSpbF + trim + 0.5f),
+                                         (int32_t)spbForBpm(MAX_BPM), (int32_t)spbForBpm(MIN_BPM));
+        }
+      }
+      followTempo(theirSpb, measuredBpm);
+    } else {
+      extPhaseAnchored = false;
+      extPhaseIntegral = 0.0f;
+      if (anyTempoUpdate || (extEnabled && bpm != measuredBpm)) {
+        theirSpb = (uint32_t)(exactSpbF + 0.5f);
+        if (extEnabled) {
+          followTempo(theirSpb, measuredBpm);
+        }
+      }
+    }
+  } else if (transport.mode != TransportMode::Running) {
+    extPhaseAnchored = false;
+    extPhaseIntegral = 0.0f;
   }
 
   if (!alive()) {
@@ -533,6 +606,8 @@ FLASHMEM void midiInService() {
       lastTickUs = 0;
       validTickStreak = 0;
       tempoLocked = false;
+      extPhaseAnchored = false;
+      extPhaseIntegral = 0.0f;
     }
     if (!tempoLocked && extEnabled && transport.mode == TransportMode::Stopped) {
       const SongSettings &ps = songSettings();

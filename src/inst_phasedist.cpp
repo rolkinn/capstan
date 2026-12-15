@@ -190,10 +190,12 @@ FLASHMEM static void phaseDistResetMainCell(FmPatch &p, const FmPatch &defPatch,
   }
 }
 
-// Phase Distortion cosine lookup: -cos(2 * pi * normPhase) using the shared 1024-point sinLut
+// Phase Distortion cosine lookup: -cos(2 * pi * normPhase) using linear-interpolated sinLut
 static inline float pdCos(float normPhase) {
-  uint32_t idx = ((uint32_t)(normPhase * (float)INST_LUT_SIZE) + 768u) & INST_LUT_MASK;
-  return instSinLutAt(idx);
+  float wrapped = normPhase - (float)(int32_t)normPhase;
+  if (wrapped < 0.0f) wrapped += 1.0f;
+  uint32_t ph32 = ((uint32_t)(wrapped * 67108864.0f) << 6) + 0xC0000000u;
+  return instSinLutPhase32(ph32);
 }
 
 // Precomputed Phase Distortion reciprocal parameters (updated every 8 samples per voice line)

@@ -414,10 +414,6 @@ FLASHMEM bool fmSynthPasteSlot(int instIdx) {
   samplerPasteSlot(instIdx);
   sf2PasteSlot(instIdx);
   instMidiMapPasteInst(instIdx);
-  memset(&clipboardPatch, 0, sizeof(clipboardPatch));
-  clipboardTapePct = 0;
-  clipboardCompPct = 0;
-  clipboardValid = false;
   return true;
 }
 
@@ -472,8 +468,10 @@ FLASHMEM void fmSynthResetAll() {
   autoDroneMask = 0;
   memset(instTapePct, 0, sizeof(instTapePct));
   memset(instCompPct, 0, sizeof(instCompPct));
+  memset(&clipboardPatch, 0, sizeof(clipboardPatch));
   clipboardTapePct = 0;
   clipboardCompPct = 0;
+  clipboardValid = false;
   for (int i = 0; i < NUM_INSTRUMENTS; i++) {
     memset(&patches[i], 0, sizeof(FmPatch));
     patches[i].type = (uint8_t)InstType::None;
@@ -1556,11 +1554,17 @@ FLASHMEM __attribute__((noinline)) static void renderSharedCapInstBlock(
 }
 
 __attribute__((noinline)) static void finishInstFxTailBlock(int numFrames, float tailPeak,
-                                                            uint8_t maxDly, bool measuredPeak) {
+                                                            uint8_t maxDly, uint8_t maxDfb, uint8_t maxVerb,
+                                                            bool measuredPeak) {
   instFxTailFrames = max((int32_t)0, instFxTailFrames - (int32_t)numFrames);
   if (measuredPeak) {
     if (tailPeak < 1.5e-4f) {
-      int32_t gateBlocks = (maxDly > 0) ? 132 : 8;
+      int32_t gateBlocks = 8;
+      if (maxDly > 0 || maxVerb > 0) {
+        int32_t dlyGate = (maxDly > 0) ? (132 + (int32_t)maxDfb * 6) : 0;
+        int32_t verbGate = (maxVerb > 0) ? (132 + (int32_t)maxVerb * 9) : 0;
+        gateBlocks = max(dlyGate, verbGate);
+      }
       if (++instFxSilentBlocks >= gateBlocks) {
         instFxTailFrames = 0;
       }
@@ -1945,7 +1949,7 @@ bool fmSynthRenderBlock(int32_t *outL, int32_t *outR, int numFrames,
                           tailPeak);
   }
   if (!anyAuxSend && instFxTailFrames > 0) {
-    finishInstFxTailBlock(numFrames, tailPeak, maxDly, anyInlineAux);
+    finishInstFxTailBlock(numFrames, tailPeak, maxDly, maxDfb, maxVerb, anyInlineAux);
   }
 
   if (outInstDeferMask) {

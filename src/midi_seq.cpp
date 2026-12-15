@@ -171,6 +171,72 @@ static inline bool isNoteActive(uint8_t ch0, uint8_t note) {
   return (activeNotes[ch0][note >> 3] & (1 << (note & 7))) != 0;
 }
 
+static inline bool isTrackNoteActive(int t, uint8_t note) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS || note >= 128) return false;
+  return (midiTracks[t].activeNoteMask[note >> 5] & (1u << (note & 31))) != 0u;
+}
+
+// Lock-free deferred uncached Sampler/SF2 Note-On queue so ISR playback never stalls same-tick Note-Offs/CCs
+struct DeferredSeqNote {
+  uint8_t outDest;
+  uint8_t note;
+  uint8_t vel;
+  uint8_t sampleOff;
+  uint8_t midiTrack;
+  uint8_t cancelled;
+};
+static constexpr uint32_t DEFERRED_NOTE_CAP = 16;
+static volatile DeferredSeqNote deferredNotes[DEFERRED_NOTE_CAP];
+static volatile uint32_t deferredHead = 0, deferredTail = 0;
+
+static bool enqueueDeferredNote(uint8_t outDest, uint8_t note, uint8_t vel, uint8_t sampleOff, uint8_t midiTrack) {
+  uint32_t irq = saveIrq();
+  if (deferredHead - deferredTail >= DEFERRED_NOTE_CAP) {
+    restoreIrq(irq);
+    return false;
+  }
+  uint32_t idx = deferredHead % DEFERRED_NOTE_CAP;
+  deferredNotes[idx].outDest   = outDest;
+  deferredNotes[idx].note      = note;
+  deferredNotes[idx].vel       = vel;
+  deferredNotes[idx].sampleOff = sampleOff;
+  deferredNotes[idx].midiTrack = midiTrack;
+  deferredNotes[idx].cancelled = 0u;
+  deferredHead = deferredHead + 1u;
+  restoreIrq(irq);
+  return true;
+}
+
+static void cancelDeferredNote(uint8_t midiTrack, uint8_t note) {
+  if (deferredTail == deferredHead) return;
+  uint32_t irq = saveIrq();
+  for (uint32_t i = deferredTail; i != deferredHead; i++) {
+    uint32_t idx = i % DEFERRED_NOTE_CAP;
+    if (deferredNotes[idx].midiTrack == midiTrack && deferredNotes[idx].note == note) {
+      deferredNotes[idx].cancelled = 1u;
+    }
+  }
+  restoreIrq(irq);
+}
+
+static void cancelDeferredNotesForTrack(uint8_t midiTrack) {
+  if (deferredTail == deferredHead) return;
+  uint32_t irq = saveIrq();
+  for (uint32_t i = deferredTail; i != deferredHead; i++) {
+    uint32_t idx = i % DEFERRED_NOTE_CAP;
+    if (deferredNotes[idx].midiTrack == midiTrack) {
+      deferredNotes[idx].cancelled = 1u;
+    }
+  }
+  restoreIrq(irq);
+}
+
+static inline void clearAllDeferredNotes() {
+  uint32_t irq = saveIrq();
+  deferredTail = deferredHead;
+  restoreIrq(irq);
+}
+
 static inline void setTrackNoteActive(int t, uint8_t note, bool on) {
   if (t < 0 || t >= NUM_MIDI_TRACKS || note >= 128) return;
   uint32_t bit = 1u << (note & 31);
@@ -311,7 +377,13 @@ static bool sendMidiOut(uint8_t typeHi, uint8_t outDest, uint8_t d1, uint8_t d2,
   if (!portMask) return true;
   uint8_t ch0 = (uint8_t)constrain((int)outDest - 1, 0, 15);
   uint8_t status = hi | ch0;
-  midiSendMsg(status, d1, d2, 3, portMask);
+  uint32_t dueUs = 0u;
+  if (sampleOffset > 0u) {
+    uint32_t baseUs = transport.lastBlockMicros;
+    dueUs = baseUs + ((uint32_t)sampleOffset * 10000u) / 441u;
+    if (dueUs == 0u) dueUs = 1u;
+  }
+  midiSendMsg(status, d1, d2, 3, portMask, dueUs);
 
   if (hi == 0x90 && d2 > 0) {
     markNoteActive(ch0, d1, true);
@@ -322,6 +394,7 @@ static bool sendMidiOut(uint8_t typeHi, uint8_t outDest, uint8_t d1, uint8_t d2,
 }
 
 FLASHMEM void midiSeqAllNotesOff() {
+  clearAllDeferredNotes();
   clearAllTrackActiveNotes();
   fmSynthAllNotesOff();
   for (uint8_t ch = 0; ch < 16; ch++) {
@@ -390,6 +463,7 @@ FLASHMEM void midiSeqSilenceMutedTracks() {
   for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
     bool audible = !midiTracks[t].muted && (!anySolo || midiTracks[t].solo);
     if (!audible) {
+      cancelDeferredNotesForTrack((uint8_t)t);
       clearTrackActiveNotes(t);
       fmSynthSilenceMidiTrack(t);
       midiSeqSilenceDestIfUnused(midiTracks[t].outChannel);
@@ -1184,6 +1258,7 @@ static bool wasRunning = false;
 static void drainMidiInputRing(float curBpm, int selectedMidiTrack, bool midiThruEnabled);
 
 FLASHMEM void midiSeqOnTransportStart(uint32_t tapeFrame, float bpm) {
+  clearAllDeferredNotes();
   lastSeenLoopWrapCount = transport.loopWrapCount;
   uint32_t startTick = framesToMidiTicks(tapeFrame, bpm);
   for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
@@ -1222,6 +1297,7 @@ FLASHMEM void midiSeqOnTransportStop() {
 }
 
 FLASHMEM void midiSeqOnSeek(uint32_t tapeFrame, float bpm) {
+  clearAllDeferredNotes();
   lastSeenLoopWrapCount = transport.loopWrapCount;
   const bool rev = (transport.speedQuarter < 0);
   uint32_t tick = framesToMidiTicks(tapeFrame, bpm);
@@ -1327,6 +1403,7 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
     const MidiEvent *ev = trackEvents(t);
     bool audible = !mt.muted && (!anyMidiSolo || mt.solo) && (mt.outChannel != 0);
     if (!audible) {
+      cancelDeferredNotesForTrack((uint8_t)t);
       clearTrackActiveNotes(t);
     }
     if (rev) {
@@ -1356,12 +1433,18 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
             outStatus = 0x80;
             outD2 = 0;
           }
+          uint8_t outHi = outStatus & 0xF0;
+          if (outHi == 0x80 || (outHi == 0x90 && outD2 == 0)) {
+            cancelDeferredNote((uint8_t)t, e.data1);
+          }
           if (!sendMidiOut(outStatus, mt.outChannel, e.data1, outD2, MIDI_PORT_BOTH, 0, allowSdIo, (uint8_t)t)) {
-            // Uncached Sampler note in ISR: leave playIndex intact for keepStreaming() / loop()
-            break;
+            if (!fromIsr || outHi != 0x90 || outD2 == 0 ||
+                !enqueueDeferredNote(mt.outChannel, e.data1, outD2, 0, (uint8_t)t)) {
+              // Deferred queue full: leave playIndex intact for keepStreaming() / loop()
+              break;
+            }
           }
           mt.playIndex--;
-          uint8_t outHi = outStatus & 0xF0;
           if (outHi == 0x90 && outD2 > 0) {
             setTrackNoteActive(t, e.data1, true);
           } else if (outHi == 0x80 || (outHi == 0x90 && outD2 == 0)) {
@@ -1393,9 +1476,15 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
               sampleOff = (off < AUDIO_BLOCK_SAMPLES) ? (uint8_t)off : (uint8_t)(AUDIO_BLOCK_SAMPLES - 1u);
             }
           }
+          if (hi == 0x80) {
+            cancelDeferredNote((uint8_t)t, e.data1);
+          }
           if (!sendMidiOut(e.status, mt.outChannel, e.data1, e.data2, MIDI_PORT_BOTH, sampleOff, allowSdIo, (uint8_t)t)) {
-            // Uncached Sampler note in ISR: leave playIndex intact for keepStreaming() / loop()
-            break;
+            if (!fromIsr || hi != 0x90 || e.data2 == 0 ||
+                !enqueueDeferredNote(mt.outChannel, e.data1, e.data2, sampleOff, (uint8_t)t)) {
+              // Deferred queue full: leave playIndex intact for keepStreaming() / loop()
+              break;
+            }
           }
           mt.playIndex++;
           if (hi == 0x90 && e.data2 > 0) {
@@ -1676,8 +1765,37 @@ FLASHMEM static void drainMidiInputRing(float curBpm, int selectedMidiTrack, boo
   }
 }
 
+FLASHMEM static void drainDeferredNotes() {
+  if (deferredTail == deferredHead) return;
+  const bool anySolo = anyTrackSolo();
+  while (deferredTail != deferredHead) {
+    DeferredSeqNote d{};
+    uint32_t irq = saveIrq();
+    if (deferredTail == deferredHead) {
+      restoreIrq(irq);
+      break;
+    }
+    uint32_t idx = deferredTail % DEFERRED_NOTE_CAP;
+    d.outDest   = deferredNotes[idx].outDest;
+    d.note      = deferredNotes[idx].note;
+    d.vel       = deferredNotes[idx].vel;
+    d.sampleOff = deferredNotes[idx].sampleOff;
+    d.midiTrack = deferredNotes[idx].midiTrack;
+    d.cancelled = deferredNotes[idx].cancelled;
+    deferredTail = deferredTail + 1u;
+    restoreIrq(irq);
+
+    if (d.cancelled != 0u || d.midiTrack >= NUM_MIDI_TRACKS) continue;
+    const MidiTrack &mt = midiTracks[d.midiTrack];
+    if (mt.muted || (anySolo && !mt.solo) || mt.outChannel != d.outDest) continue;
+    if (!isTrackNoteActive(d.midiTrack, d.note)) continue;
+    sendMidiOut(0x90, d.outDest, d.note, d.vel, MIDI_PORT_BOTH, 0, true, d.midiTrack);
+  }
+}
+
 FLASHMEM void midiSeqFastService() {
   if (seqEditDepth != 0) return;
+  drainDeferredNotes();
   if (transport.loopWrapCount == lastSeenLoopWrapCount) {
     midiSeqDispatchPlayback(bpm, false);
   }
@@ -1690,6 +1808,7 @@ void midiSeqIsrTick() {
 
 FLASHMEM void midiSeqService(float curBpm, int selectedMidiTrack, bool midiThruEnabled) {
   fmSynthService();
+  drainDeferredNotes();
   uint32_t tf = transport.tapeFrame;
   bool running = (transport.mode == TransportMode::Running);
   if (wasRunning && !running) {

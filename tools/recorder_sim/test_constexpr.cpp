@@ -3,6 +3,7 @@
 // without requiring a host simulator or hardware board.
 #include "../../src/config.h"
 #include "../../src/sin_lut.h"
+#include "../../src/dsp_math.h"
 #include "../../src/sampler_file_pool.h"
 
 namespace {
@@ -270,6 +271,98 @@ static_assert(cfabs(tunerRefRatioModel(3500u) - (400.0f / 440.0f)) < 1e-6f, "A4 
 static_assert(cfabs(tunerRefRatioModel(5200u) - (480.0f / 440.0f)) < 1e-6f, "A4 REF clamps above 480.0 Hz");
 static_assert(sf2TunerMultiplierModel(4320u, 0) == 1.0f, "SF2 unpitched zone (scaleTuning == 0) stays at 1.0x");
 static_assert(cfabs(sf2TunerMultiplierModel(4320u, 100) - (432.0f / 440.0f)) < 1e-6f, "SF2 pitched zone scales with A4 REF");
+
+// ---- 5. Phase 2 Invariants (P2.1 Hermite/Decim, P2.2 Reverse Beat Grid, P2.6 PolyBLEP/LUT/FLT) ----
+constexpr bool testPhase2HermiteAndDecim() {
+  using looper::hermite4;
+  using looper::preDecim3Tap;
+  using looper::varispeedDecimWeight;
+
+  // Identity at t = 0
+  if (hermite4(-123.0f, 456.0f, 789.0f, -321.0f, 0.0f) != 456.0f) return false;
+  // Exact linear ramp reproduction at quarter-steps
+  for (int q = 1; q <= 3; q++) {
+    float t = (float)q * 0.25f;
+    float got = hermite4(60.0f, 100.0f, 140.0f, 180.0f, t);
+    float exp = 100.0f + 40.0f * t;
+    if (cfabs(got - exp) > 1e-4f) return false;
+  }
+  // Smooth cubic interpolation on low-frequency sine wave
+  float ym1 = SinLutTable::evalUnitTurn(0.05f);
+  float y0  = SinLutTable::evalUnitTurn(0.10f);
+  float y1  = SinLutTable::evalUnitTurn(0.15f);
+  float y2  = SinLutTable::evalUnitTurn(0.20f);
+  float mid = hermite4(ym1, y0, y1, y2, 0.5f);
+  float midExact = SinLutTable::evalUnitTurn(0.125f);
+  if (cfabs(mid - midExact) > 5e-4f) return false;
+
+  // Pre-decimation 3-tap kernel: exact unity for |speed| <= 1.00x, exact Nyquist null at 2.00x
+  if (varispeedDecimWeight(4u) != 0.0f) return false;
+  if (cfabs(varispeedDecimWeight(8u) - 0.25f) > 1e-6f) return false;
+  if (preDecim3Tap(1.0f, -1.0f, 1.0f, 0.0f) != -1.0f) return false;
+  if (cfabs(preDecim3Tap(1.0f, -1.0f, 1.0f, 0.25f)) > 1e-6f) return false;
+  return true;
+}
+static_assert(testPhase2HermiteAndDecim(), "Phase 2 Hermite4 / pre-decimation tests failed");
+
+constexpr bool testPhase2ReverseBeatPhase() {
+  using looper::computeSampleInBeat;
+  constexpr uint32_t SPB = 22050u;
+  if (computeSampleInBeat(0u, SPB, false) != 0u) return false;
+  if (computeSampleInBeat(SPB - 1u, SPB, false) != SPB - 1u) return false;
+
+  // Reverse loop wrap at punchOutFrame - 1 = 4 * SPB - 1 = 88199 starts at sampleInBeat == 0
+  constexpr uint32_t WRAP_TF = 4u * SPB - 1u;
+  if (computeSampleInBeat(WRAP_TF, SPB, true) != 0u) return false;
+
+  // Stepping backward across one full beat visits sampleInBeat 0..22049 and fires all 24 0xF8 ticks
+  int ticksFired = 0;
+  uint32_t nextTickAt = 0u;
+  for (uint32_t s = 0u; s < SPB; s++) {
+    uint32_t sib = computeSampleInBeat(WRAP_TF - s, SPB, true);
+    if (sib != s) return false;
+    while (ticksFired < 24 && sib >= nextTickAt) {
+      ticksFired++;
+      nextTickAt = (uint32_t)ticksFired * SPB / 24u;
+    }
+  }
+  if (ticksFired != 24) return false;
+
+  // Bar-line accent aligns on (beat + 1) % 4 == 0 in reverse (WRAP_TF / SPB == 3 -> (3+1)%4 == 0)
+  int32_t revBeat = (int32_t)(WRAP_TF / SPB);
+  if (((revBeat + 1) % 4) != 0) return false;
+  return true;
+}
+static_assert(testPhase2ReverseBeatPhase(), "Phase 2 reverse beat-phase & 24-tick continuity tests failed");
+
+constexpr bool testPhase2InstDspMath() {
+  using looper::instEffectiveFltMod;
+  using looper::instPolyBlep;
+  using looper::instSinLutPhase32FromTable;
+
+  // FLT AMT decoupling: AMT=1.0 -> exact fltEnv (legacy parity), AMT=0.0 -> 1.0 (open bypass)
+  if (cfabs(instEffectiveFltMod(1.0f, 0.25f) - 0.25f) > 1e-6f) return false;
+  if (cfabs(instEffectiveFltMod(1.0f, 0.0f) - 0.0f) > 1e-6f) return false;
+  if (cfabs(instEffectiveFltMod(0.0f, 0.0f) - 1.0f) > 1e-6f) return false;
+  if (cfabs(instEffectiveFltMod(0.0f, 0.42f) - 1.0f) > 1e-6f) return false;
+
+  // Linear-interpolated 32-bit phase sine LUT midpoint accuracy (< 2e-5 vs ~3e-3 ZOH)
+  uint32_t halfBinPhase = 1u << (32 - looper::INST_LUT_BITS - 1); // 0.5 / 1024 turn
+  float interpMid = instSinLutPhase32FromTable(kTestSinLut, halfBinPhase);
+  float exactMid = SinLutTable::evalUnitTurn(0.5f / (float)INST_LUT_SIZE);
+  if (cfabs(interpMid - exactMid) > 2e-5f) return false;
+
+  // PolyBLEP sawtooth discontinuity cancellation & support boundaries
+  constexpr uint32_t STEP = 42949673u; // ~441 Hz at 44.1 kHz
+  constexpr float INV_STEP = 1.0f / (float)STEP;
+  if (cfabs(instPolyBlep(0u, STEP, INV_STEP) - (-1.0f)) > 1e-6f) return false; // -1 - (-1) == 0 midpoint
+  if (instPolyBlep(STEP, STEP, INV_STEP) != 0.0f) return false;
+  if (instPolyBlep(0u - STEP, STEP, INV_STEP) != 0.0f) return false;
+  float justBefore = instPolyBlep(0xFFFFFFFFu, STEP, INV_STEP);
+  if (cfabs(justBefore - 1.0f) > 1e-4f) return false; // +1 - (+1) == 0 midpoint
+  return true;
+}
+static_assert(testPhase2InstDspMath(), "Phase 2 FLT/SinLUT/PolyBLEP tests failed");
 
 } // namespace
 

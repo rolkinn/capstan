@@ -1444,7 +1444,6 @@ FLASHMEM void instMidiMapCopyInst(int srcInstIdx) {
 FLASHMEM void instMidiMapPasteInst(int dstInstIdx) {
   if (dstInstIdx < 0 || dstInstIdx >= NUM_INSTRUMENTS) return;
   memcpy(instMap[dstInstIdx], clipboardInstMap, sizeof(instMap[dstInstIdx]));
-  memset(clipboardInstMap, 0, sizeof(clipboardInstMap));
   instMidiMapRebuildMask();
 }
 
