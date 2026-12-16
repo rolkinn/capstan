@@ -95,17 +95,27 @@ FLASHMEM static void cancelMidiPendingWaveMute() {
   pendingWaveEditTapMs = 0;
 }
 
-FLASHMEM static void toggleMidiWavePunchAndArm(int t) {
+FLASHMEM static void stepMidiTrackArm(int t) {
   if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  ArmMode cur = midiTracks[t].armMode;
+  ArmMode next = (cur == ArmMode::Off)    ? ArmMode::Record
+               : (cur == ArmMode::Record) ? ArmMode::Overdub
+                                          : ArmMode::Off;
+  armMidiTrack(t, next);
+}
+
+FLASHMEM static void stepMidiWavePunchAndArm(int t) {
+  if (t < 0 || t >= NUM_MIDI_TRACKS) return;
+  stepMidiTrackArm(t);
   SongSettings &ps = songSettings();
-  const bool bothOn = (midiTracks[t].armMode != ArmMode::Off) && ps.punchEnabled;
-  const bool enable = !bothOn;
-  if (ps.punchEnabled != enable) {
-    ps.punchEnabled = enable;
+  const bool trackArmed = (midiTracks[t].armMode != ArmMode::Off);
+  const bool wantPunch = trackArmed ? true : anyTrackArmed();
+  if ((trackArmed && !ps.punchEnabled) || (!trackArmed && ps.punchEnabled && !wantPunch)) {
+    ps.punchEnabled = trackArmed;
     storageSyncLoopState();
-    onInfoPunchOrLoopToggled(enable);
+    onInfoPunchOrLoopToggled(ps.punchEnabled);
+    saveSessionWhenIdle();
   }
-  armMidiTrack(t, enable ? ArmMode::Record : ArmMode::Off);
 }
 
 FLASHMEM static void applyPendingMidiWaveMute() {
@@ -115,8 +125,7 @@ FLASHMEM static void applyPendingMidiWaveMute() {
   }
   int t = pendingWaveEditTapTrack;
   cancelMidiPendingWaveMute();
-  MidiTrack &tr = midiTracks[t];
-  armMidiTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
+  stepMidiTrackArm(t);
   uiForceRedraw();
 }
 
@@ -169,7 +178,7 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
   const MidiTrack &mt = midiTracks[t];
   const bool anySolo = anyTrackSolo();
   const bool silencedBySolo = anySolo && !mt.solo;
-  const int y = SY(26) + visSlot * SY(41);
+  const int y = SY(74) + visSlot * SY(41);
   const int h = SY(39);
   const bool rowSel = (midiRow == t);
   const int selC = rowSel ? midiCell : -1;
@@ -580,6 +589,7 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
 
 FLASHMEM static void midiDrawPage(bool full) {
   syncMidiScroll();
+  drawTransportBar(midiRow == TRANSPORT_ROW, midiCell, full);
   const int cw = SX(184);
   const int innerW = cw - 4;
   TimelineFrameCtx ctx;
@@ -588,7 +598,6 @@ FLASHMEM static void midiDrawPage(bool full) {
     drawMidiTrackRow(vis, midiScroll + vis, ctx, full);
     keepStreaming();
   }
-  drawTransportBar(midiRow == TRANSPORT_ROW, midiCell, full);
 }
 
 FLASHMEM void midiRememberTrackCursor() {
@@ -617,16 +626,36 @@ FLASHMEM void midiRestoreLastTrackCursor() {
   syncMidiScroll();
 }
 
+FLASHMEM static void enterMidiTopArea() {
+  int targetRow = isTopAreaRow(lastTopAreaRow) ? lastTopAreaRow : TRANSPORT_ROW;
+  midiRow = targetRow;
+  lastTopAreaRow = targetRow;
+  if (targetRow == HEADER_ROW) {
+    headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
+  } else if (targetRow == INFO_ROW) {
+    midiCell = constrain(lastTopAreaCell, 0, activeInfoCellCount() - 1);
+    lastTopAreaCell = midiCell;
+  } else {
+    midiCell = constrain(lastTopAreaCell, 0, TR_CELL_COUNT - 1);
+    lastTopAreaCell = midiCell;
+  }
+}
+
 FLASHMEM void midiSyncCursorFromAudio() {
   if (audioRow == HEADER_ROW) {
     midiRow = HEADER_ROW;
+    lastTopAreaRow = HEADER_ROW;
     headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
   } else if (audioRow == INFO_ROW) {
     midiRow = INFO_ROW;
     midiCell = constrain(audioCell, 0, activeInfoCellCount() - 1);
+    lastTopAreaRow = INFO_ROW;
+    lastTopAreaCell = midiCell;
   } else if (audioRow == TRANSPORT_ROW) {
     midiRow = TRANSPORT_ROW;
     midiCell = constrain(audioCell, 0, TR_CELL_COUNT - 1);
+    lastTopAreaRow = TRANSPORT_ROW;
+    lastTopAreaCell = midiCell;
   } else {
     midiRestoreLastTrackCursor();
   }
@@ -654,27 +683,19 @@ FLASHMEM static void midiOnShiftNavigate(uint8_t dir) {
     }
     setPage(Page::Instruments);
   } else if (dir & BTN_UP) {
-    if (midiRow >= INFO_ROW) {
-      midiRestoreLastTrackCursor();
-      uiForceRedraw();
-    } else if (midiRow >= 0) {
+    if (!isTopAreaRow(midiRow)) {
       midiRememberTrackCursor();
-      midiRow = HEADER_ROW;
-      headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
+      enterMidiTopArea();
       uiForceRedraw();
     } else {
       setPage(lastRow1Page());
     }
   } else if (dir & BTN_DOWN) {
-    if (midiRow == HEADER_ROW) {
+    if (isTopAreaRow(midiRow)) {
       midiRestoreLastTrackCursor();
       uiForceRedraw();
-    } else if (midiRow < INFO_ROW) {
-      midiRememberTrackCursor();
-      midiRow = INFO_ROW;
-      midiCell = constrain(midiCell, 0, activeInfoCellCount() - 1);
-      uiForceRedraw();
     } else {
+      midiRememberTrackCursor();
       setPage(Page::Master);
     }
   }
@@ -683,7 +704,8 @@ FLASHMEM static void midiOnShiftNavigate(uint8_t dir) {
 FLASHMEM static void midiOnCursorMove(int dx, int dy, uint8_t dir) {
   (void)dir;
   applyPendingMidiWaveMute();
-  if (trackEditPhase() == TrackEditPhase::PickPasteTrack) {
+  const TrackEditPhase tep = trackEditPhase();
+  if (tep == TrackEditPhase::PickPasteTrack) {
     if (dy != 0) {
       midiRow = constrain(midiRow + dy, 0, TRACK_ROWS - 1);
       syncMidiScroll();
@@ -694,11 +716,20 @@ FLASHMEM static void midiOnCursorMove(int dx, int dy, uint8_t dir) {
     uiForceRedraw();
     return;
   }
+  const bool lockHeaderForTe = (tep == TrackEditPhase::SelectRegion || tep == TrackEditPhase::PickPastePos);
   if (dy != 0) {
-    if (midiRow == HEADER_ROW) {
-      // Top Bar has 1 row; require SHIFT+DOWN to enter Timeline
-    } else if (midiRow >= INFO_ROW) {
-      midiRow = constrain(midiRow + dy, INFO_ROW, TRANSPORT_ROW);
+    if (lockHeaderForTe) {
+      // Keep cursor in HEADER_ROW while positioning Track Edit region or paste start
+    } else if (isTopAreaRow(midiRow)) {
+      int topIdx = (midiRow == HEADER_ROW) ? 0 : (midiRow == INFO_ROW ? 1 : 2);
+      topIdx = constrain(topIdx + dy, 0, 2);
+      midiRow = (topIdx == 0) ? HEADER_ROW : (topIdx == 1 ? INFO_ROW : TRANSPORT_ROW);
+      lastTopAreaRow = midiRow;
+      if (midiRow != HEADER_ROW) {
+        int maxC = (midiRow == TRANSPORT_ROW) ? (TR_CELL_COUNT - 1) : (activeInfoCellCount() - 1);
+        midiCell = constrain(lastTopAreaCell, 0, maxC);
+        lastTopAreaCell = midiCell;
+      }
     } else {
       midiRow = constrain(midiRow + dy, 0, TRACK_ROWS - 1);
       syncMidiScroll();
@@ -721,6 +752,9 @@ FLASHMEM static void midiOnCursorMove(int dx, int dy, uint8_t dir) {
                   : (midiRow == INFO_ROW)      ? (activeInfoCellCount() - 1)
                                                : (MID_CELL_COUNT - 1);
       midiCell = constrain(midiCell + dx, 0, maxCell);
+      if (midiRow == TRANSPORT_ROW || midiRow == INFO_ROW) {
+        lastTopAreaCell = midiCell;
+      }
     }
   }
   if (midiRow >= 0 && midiRow < TRACK_ROWS) {
@@ -784,7 +818,7 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
   if (midiCell == MID_CELL_WAVE) {
     if (shiftHeld) {
       cancelMidiPendingWaveMute();
-      toggleMidiWavePunchAndArm(t);
+      stepMidiWavePunchAndArm(t);
       uiForceRedraw();
     } else {
       uint32_t nowMs = millis();
@@ -804,10 +838,7 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
     if (shiftHeld) {
       handleTogglePunchWindow();
     } else {
-      ArmMode next = (tr.armMode == ArmMode::Off)      ? ArmMode::Record
-                   : (tr.armMode == ArmMode::Record)   ? ArmMode::Overdub
-                                                       : ArmMode::Off;
-      armMidiTrack(t, next);
+      stepMidiTrackArm(t);
       uiForceRedraw();
     }
   } else if (midiCell == MID_CELL_TRIG) {

@@ -22,7 +22,7 @@ PROGMEM static const char HELP_BODY_GLOBAL[] =
     "0|tap EDIT - when on a toggle button toggles on/off\n"
     "0|OPT+EDIT - resets value to default or off\n"
     "0|PLAY - start/stop playback\n"
-    "0|SHIFT+PLAY - cycle playhead: zero, punch/loop start, end\n"
+    "0|SHIFT+PLAY - cycle playhead: zero, punch/loop start, punch/loop end, song end\n"
     "0|OPT+U/D - navigate and snap playhead by beat\n"
     "0|OPT+L/R - navigate playhead by milliseconds\n"
     "0|(SHIFT+)OPT - cancel action, exit page\n"
@@ -42,10 +42,10 @@ PROGMEM static const char HELP_BODY_TUNER[] =
 PROGMEM static const char HELP_TITLE_TRANSPORT[] = "TRANSPORT";
 PROGMEM static const char HELP_BODY_TRANSPORT[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - on AUDIO and MIDI pages moves between top bar, tracks, and transport before changing pages\n"
+    "0|SHIFT+U/D - on AUDIO and MIDI pages moves between top transport area and tracks before changing pages (U/D moves within top area)\n"
     "0|top time/bar row: EDIT+U/D/L/R steps field, SHIFT+EDIT seeks IN/OUT, OPT+EDIT zeroes/snaps field\n"
     "0|tap EDIT - 4+ taps on BPM sets tap tempo\n"
-    "0|2xOPT - on BPM/MET/CIN toggles punch/loop IN and OUT boxes\n"
+    "0|2xOPT - on IN/OUT or BPM/MET/CIN row toggles between punch/loop IN/OUT and BPM/MET/CIN\n"
     "1|tap OPT - on IN/OUT toggles Time vs Bar.Beat display (Bar.Beat windows rescale with BPM)\n"
     "1|OPT+U/D/L/R - scrubs playhead, then SHIFT+EDIT sets IN or OUT to playhead\n"
     "0|on record button: EDIT arms last track, SHIFT+EDIT toggles punch, OPT+EDIT disarms all\n"
@@ -59,7 +59,7 @@ PROGMEM static const char HELP_BODY_TRANSPORT[] =
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - navigates cursor to top and bottom bars before moving pages\n"
+    "0|SHIFT+U/D - navigates cursor between tracks and top transport area (or down to MASTER)\n"
     "0|2xOPT - change timeline zoom (except on VOL/BAL and info strip)\n"
     "0|2xOPT - on VOL/BAL cycles track FX (DRV/CHR, DLY/DFB, RVB/TAP, COMP)\n"
     "1|tap EDIT - on DFB (subdiv) cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n"
@@ -72,7 +72,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
     "1|EDIT on VOL - toggle SOLO (SHIFT+EDIT toggles MUTED)\n"
     "1|EDIT on BAL/PAN - center balance/pan\n"
     "0|on track waveform box:\n"
-    "1|EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)\n"
+    "1|EDIT - cycle arm/overdub (and mono L/R/LR on 05..08); SHIFT+EDIT cycles with punch on\n"
     "1|OPT+EDIT - UNDO/REDO last recording pass, CLEAR track, or quick seek/punch/loop\n"
     "1|SHIFT+OPT - start track editor selection, then:\n"
     "2|OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)\n"
@@ -84,7 +84,7 @@ PROGMEM static const char HELP_BODY_AUDIO[] =
 PROGMEM static const char HELP_TITLE_MIDI[] = "MIDI";
 PROGMEM static const char HELP_BODY_MIDI[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - navigates cursor to top and bottom bars before moving pages\n"
+    "0|SHIFT+U/D - navigates cursor between tracks and top transport area (or down to MASTER)\n"
     "0|2xOPT - change timeline zoom (except on info strip)\n"
     "0|2xEDIT - on track waveform to open piano roll editor\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
@@ -94,15 +94,15 @@ PROGMEM static const char HELP_BODY_MIDI[] =
     "1|EDIT on IN - toggle SOLO (SHIFT+EDIT toggles MUTED)\n"
     "1|EDIT on OUT - cycle OFF, C01..C16, I01..I08 (SHIFT+EDIT on I01..I08 jumps to Instrument)\n"
     "0|on track waveform box:\n"
-    "1|EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)\n"
+    "1|EDIT - cycle arm/overdub; SHIFT+EDIT cycles with punch on\n"
     "1|OPT+EDIT - CLEAR (ALL, NOTES, CC/PB) or quick seek/punch/loop\n"
     "1|SHIFT+OPT - start track editor selection, then:\n"
     "2|OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)\n"
     "2|SHIFT+OPT - confirm region and open edit menu (OPT cancels)\n"
     "2|QUANTIZE - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)\n"
     "2|GENERATE / MUTATE / HUMANIZE - live loop audition (PLAY), SEED/REROLL/APPLY (OPT restores)\n"
-    "2|CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXP / LOAD CLIP (.mid)\n"
-    "2|-> SMPLR - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"
+    "2|CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXPORT / LOAD MIDI CLIP (.mid)\n"
+    "2|BOUNCE TO SAMPLER - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"
     "2|if COPY/CUT chosen: EDIT picks destination track, set start point, EDIT confirms PASTE\n";
 
 PROGMEM static const char HELP_TITLE_INSTRUMENT[] = "INSTRUMENT";
@@ -410,13 +410,14 @@ FLASHMEM static HelpPageId resolveHelpPageForCurrentContext() {
     return HELP_PAGE_TUNER;
   }
 
-  const bool bottomBarObscured =
-      trackEditIsModalOpen() || isClearTrackModalOpen() || isClearTrackModalRevealing() ||
-      isMidiClipBrowserOpen() || isMidiGenModalOpen() || isBounceSamplerModalOpen();
-  if (!bottomBarObscured) {
-    if ((pg == Page::Audio && (audioRow == INFO_ROW || audioRow == TRANSPORT_ROW)) ||
-        (pg == Page::Midi && (midiRow == INFO_ROW || midiRow == TRANSPORT_ROW)) ||
-        (pg == Page::Master && (masterRow == MASTER_ROW_INFO || masterRow == MASTER_ROW_TRANSPORT))) {
+  const bool topTransportHelpFree =
+      !trackEditIsActive() && !isClearTrackModalOpen() && !isClearTrackModalRevealing() &&
+      !isMidiClipBrowserOpen() && !isMidiGenModalOpen() && !isBounceSamplerModalOpen();
+  if (topTransportHelpFree) {
+    if ((pg == Page::Audio && isTopAreaRow(audioRow)) ||
+        (pg == Page::Midi && isTopAreaRow(midiRow)) ||
+        (pg == Page::Master && (masterRow == HEADER_ROW || masterRow == MASTER_ROW_INFO ||
+                                masterRow == MASTER_ROW_TRANSPORT))) {
       return HELP_PAGE_TRANSPORT;
     }
   }

@@ -341,12 +341,15 @@ FLASHMEM static void masterDrawPage(bool full) {
   const bool midiMode = isMasterMidiMode();
   const bool anySolo = anyTrackSolo();
 
-  // Top Section: 8 Track Blocks left-to-right
+  // Shared Top Info & Transport Bar
+  drawTransportBar(masterRow == MASTER_ROW_TRANSPORT, masterCell, full);
+
+  // Middle Section: 8 Track Blocks left-to-right
   const int trkW = SX(38);
   const int trkH = SY(122);
   const int trkPitch = SX(40);
   const int trkX0 = (SCREEN_W - (7 * trkPitch + trkW)) / 2;
-  const int trkY = SY(26);
+  const int trkY = SY(74);
 
   for (int t = 0; t < TRACK_ROWS; t++) {
     drawMasterTrackBlock(t, trkX0 + t * trkPitch, trkY, trkW, trkH, midiMode, anySolo, full);
@@ -364,7 +367,7 @@ FLASHMEM static void masterDrawPage(bool full) {
     const int fxH = SY(37);
     const int fxPitch = SX(45);
     const int fxX0 = (SCREEN_W - ((MASTER_FX_ROW_COLS - 1) * fxPitch + fxW)) / 2;
-    const int fxY = SY(153);
+    const int fxY = SY(201);
     const bool eqMode = isMasterBottomEqMode();
 
     for (int c = 0; c < MASTER_FX_COUNT; c++) {
@@ -404,9 +407,6 @@ FLASHMEM static void masterDrawPage(bool full) {
 
     keepStreaming();
   }
-
-  // Shared Bottom Info & Transport Bar
-  drawTransportBar(masterRow == MASTER_ROW_TRANSPORT, masterCell, full);
 }
 
 FLASHMEM static void masterOnShiftNavigate(uint8_t dir) {

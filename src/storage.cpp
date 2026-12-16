@@ -1484,8 +1484,10 @@ FLASHMEM static void resetSongToDefaults() {
   midiRow = 0;
   midiScroll = 0;
   midiCell = MID_CELL_WAVE;
-  masterRow = 0;
+  masterRow = MASTER_ROW_TRK_PARAM1;
   masterCell = 0;
+  lastTopAreaRow = TRANSPORT_ROW;
+  lastTopAreaCell = 0;
 }
 
 static void drainRecordingBuffer(bool flushAll);
@@ -2021,6 +2023,9 @@ FLASHMEM bool loadSongByName(const char *name) {
     setTunerRefTenths(sp.tunerRefTenthsEnc);
     restoredTapeFrame = min(sp.tapeFrame, MAX_REC_FRAMES);
     audioRow = constrain((int)(sp.selectedAudioTrack & 0x0Fu), 0, PAGE_ROWS - 1);
+    if (isTopAreaRow(audioRow)) {
+      lastTopAreaRow = audioRow;
+    }
     transport.varispeedPitchLink = ((sp.selectedAudioTrack & 0x10u) != 0u);
     const uint8_t rawMotor = (uint8_t)((sp.selectedAudioTrack >> 5) & 0x03u);
     transport.motorMode = (TapeMotorMode)min((int)rawMotor, (int)TapeMotorMode::Brake450ms);

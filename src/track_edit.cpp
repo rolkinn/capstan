@@ -850,8 +850,9 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
   //   Row 4 on MIDI ([ CROP ] [ TRIM ]) / Row 2 on Audio ([ REV ] [ CLR ] [ CROP ] [ TRIM ])
   //   Row 5 (MIDI only): CLR NOTES / CLR CC/PB / CLR ALL
   //   Row 6 on MIDI ([ EXPORT MIDI CLIP ] [ LOAD MIDI CLIP ]) / Row 3 on Audio ([ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ])
+  //   Row 7 on MIDI / Row 4 on Audio: BOUNCE TO SAMPLER
   if (dy != 0) {
-    const int numRows = isMidi ? 7 : 5;
+    const int numRows = isMidi ? 8 : 5;
     const int minEditOp = isMidi ? (int)TE_OP_CROP : (int)TE_OP_REV;
     int curRow = 0;
     if (cur == TE_OP_SET_PUNCH) {
@@ -866,10 +867,10 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
       curRow = isMidi ? 4 : 2;
     } else if (isMidi && cur >= TE_OP_CLR_NOTES && cur <= TE_OP_CLR_ALL) {
       curRow = 5;
-    } else if (cur == TE_OP_EXPORT_CLIP || cur == TE_OP_LOAD_CLIP || (isMidi && cur == TE_OP_BOUNCE_SAMPLER)) {
+    } else if (cur == TE_OP_EXPORT_CLIP || cur == TE_OP_LOAD_CLIP) {
       curRow = isMidi ? 6 : 3;
-    } else if (!isMidi && cur == TE_OP_BOUNCE_SAMPLER) {
-      curRow = 4;
+    } else if (cur == TE_OP_BOUNCE_SAMPLER) {
+      curRow = isMidi ? 7 : 4;
     } else {
       curRow = isMidi ? 3 : 1;
     }
@@ -895,11 +896,10 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
     } else if (isMidi && nextRow == 5) {
       nextCur = constrain(teClearCursor, (int)TE_OP_CLR_NOTES, (int)TE_OP_CLR_ALL);
       teClearCursor = nextCur;
-    } else if (!isMidi && nextRow == 4) {
+    } else if (nextRow == (isMidi ? 7 : 4)) {
       nextCur = TE_OP_BOUNCE_SAMPLER;
     } else {
-      const int maxIoOp = isMidi ? (int)TE_OP_BOUNCE_SAMPLER : (int)TE_OP_LOAD_CLIP;
-      int pref = constrain(teClipIoCursor, (int)TE_OP_EXPORT_CLIP, maxIoOp);
+      int pref = constrain(teClipIoCursor, (int)TE_OP_EXPORT_CLIP, (int)TE_OP_LOAD_CLIP);
       nextCur = TRACK_EDIT_OPS[pref].isEnabled(ctx) ? pref : (int)TE_OP_LOAD_CLIP;
       teClipIoCursor = nextCur;
     }
@@ -961,9 +961,8 @@ FLASHMEM void trackEditModalDir(uint8_t dir) {
       }
       return;
     }
-    const int maxIoOp = isMidi ? (int)TE_OP_BOUNCE_SAMPLER : (int)TE_OP_LOAD_CLIP;
-    if (cur >= TE_OP_EXPORT_CLIP && cur <= maxIoOp) {
-      int cand = constrain(cur + dx, (int)TE_OP_EXPORT_CLIP, maxIoOp);
+    if (cur >= TE_OP_EXPORT_CLIP && cur <= TE_OP_LOAD_CLIP) {
+      int cand = constrain(cur + dx, (int)TE_OP_EXPORT_CLIP, (int)TE_OP_LOAD_CLIP);
       if (cand != teMenuCursor && TRACK_EDIT_OPS[cand].isEnabled(ctx)) {
         teMenuCursor = cand;
         teClipIoCursor = cand;
@@ -1003,8 +1002,7 @@ FLASHMEM void trackEditModalEditPress() {
     }
   } else if (cur >= TE_OP_CLR_NOTES && cur <= TE_OP_CLR_ALL) {
     teClearCursor = cur;
-  } else if (cur == TE_OP_EXPORT_CLIP || cur == TE_OP_LOAD_CLIP ||
-             (ctx.page == Page::Midi && cur == TE_OP_BOUNCE_SAMPLER)) {
+  } else if (cur == TE_OP_EXPORT_CLIP || cur == TE_OP_LOAD_CLIP) {
     teClipIoCursor = cur;
   }
   const TrackEditOpDesc &op = TRACK_EDIT_OPS[cur];
@@ -1024,10 +1022,10 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
   const int ovX = SX(8);
   const int ovW = SX(304);
   const int hdrH = isMidi ? SY(18) : SY(22);
-  const int rowH = isMidi ? SY(20) : SY(24);
-  const int numVisRows = isMidi ? 7 : 5;
+  const int rowH = isMidi ? SY(18) : SY(24);
+  const int numVisRows = isMidi ? 8 : 5;
   const int totalH = hdrH + numVisRows * rowH;
-  const int hdrY = SY(26) + (SY(162) - totalH) / 2;
+  const int hdrY = SY(74) + (SY(162) - totalH) / 2;
 
   TrackEditContext ctx = buildContext();
 
@@ -1303,10 +1301,10 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
     }
   }
 
-  // 7. Clip I/O Row: MIDI Row 6 ([ EXP CLIP ] [ LOAD CLIP ] [ -> SMPLR ]) or Audio Row 3 ([ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ])
+  // 7. Clip I/O Row: MIDI Row 6 ([ EXPORT MIDI CLIP ] [ LOAD MIDI CLIP ]) or Audio Row 3 ([ EXPORT AUDIO CLIP ] [ LOAD AUDIO CLIP ])
   {
     const int ryLoad = hdrY + hdrH + (isMidi ? 6 : 3) * rowH;
-    const int numCols = isMidi ? 3 : 2;
+    const int numCols = 2;
     const int rowColW = (pw - (numCols - 1) * gap) / numCols;
     uint64_t ioKey = hashInit();
     ioKey = hashMix(ioKey, (uint64_t)pageAccent | ((uint64_t)teMenuCursor << 16) |
@@ -1323,15 +1321,12 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
       s.fillRect(0, 0, ovW, rowH, PANEL);
       s.fillRect(0, 0, PX, rowH, pageAccent);
       s.fillRect(ovW - PX, 0, PX, rowH, pageAccent);
-      if (isMidi) {
-        s.fillRect(0, rowH - PX, ovW, PX, pageAccent);
-      }
 
-      const int py = max(1, (rowH - (isMidi ? PX : 0) - ph) / 2);
+      const int py = max(1, (rowH - ph) / 2);
       for (int col = 0; col < numCols; col++) {
         const int opIdx = TE_OP_EXPORT_CLIP + col;
         const char *lbl = isMidi
-                              ? ((col == 0) ? "EXP CLIP" : (col == 1 ? "LOAD CLIP" : "-> SMPLR"))
+                              ? TRACK_EDIT_OPS[opIdx].label
                               : ((col == 0) ? "EXPORT AUDIO CLIP" : "LOAD AUDIO CLIP");
         const bool opEn = TRACK_EDIT_OPS[opIdx].isEnabled(ctx);
         const bool opSel = opEn && (teMenuCursor == opIdx);
@@ -1346,20 +1341,21 @@ FLASHMEM void drawTrackEditOverlay(bool full) {
     }
   }
 
-  // 8. Row 4 (Audio only): [ BOUNCE TO SAMPLER ]
-  if (!isMidi) {
+  // 8. Bottom Row (MIDI Row 7 / Audio Row 4): [ BOUNCE TO SAMPLER ]
+  {
     const TrackEditOpDesc &op = TRACK_EDIT_OPS[TE_OP_BOUNCE_SAMPLER];
     const bool enabled = op.isEnabled(ctx);
     const bool sel = enabled && (teMenuCursor == TE_OP_BOUNCE_SAMPLER);
-    const int ry = hdrY + hdrH + 4 * rowH;
+    const int ry = hdrY + hdrH + (isMidi ? 7 : 4) * rowH;
 
     uint16_t pillBg = !enabled ? BG : (sel ? pageAccent : PANEL);
     uint16_t pillFg = !enabled ? MID : (sel ? BG : INK);
     uint16_t pillBd = !enabled ? DARK : (sel ? INK : MID);
 
-    uint64_t bk = hashMix(hashInit(), (uint64_t)pillBg | ((uint64_t)pillFg << 16) |
-                                      ((uint64_t)pillBd << 32) | ((uint64_t)enabled << 48) |
-                                      ((uint64_t)sel << 49));
+    uint64_t bk = hashStr(hashInit(), op.label);
+    bk = hashMix(bk, (uint64_t)pillBg | ((uint64_t)pillFg << 16) |
+                     ((uint64_t)pillBd << 32) | ((uint64_t)enabled << 48) |
+                     ((uint64_t)sel << 49) | ((uint64_t)isMidi << 50));
     if (full || bk != prevTeRowKey[7]) {
       prevTeRowKey[7] = bk;
       Surface s(ovW, rowH);
@@ -1523,7 +1519,7 @@ FLASHMEM void drawBounceSamplerModal(bool full) {
   const int hdrH = SY(22);
   const int rowH = SY(24);
   const int totalH = hdrH + 4 * rowH;
-  const int baseY = SY(26) + (SY(162) - totalH) / 2;
+  const int baseY = SY(74) + (SY(162) - totalH) / 2;
   const int pillH = SY(16);
   const int pillY = max(1, (rowH - pillH) / 2);
 

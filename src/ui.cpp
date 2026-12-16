@@ -838,11 +838,11 @@ FLASHMEM static void getTransportBtnLayout(int btnX[TR_CELL_COUNT], int btnW[TR_
   btnW[TR_CELL_FF]   = navW;
 }
 
-// Shared Bottom Transport & Locator Bar for Page::Audio, Page::Midi, and Page::Master
+// Shared Top Transport & Locator Bar for Page::Audio, Page::Midi, and Page::Master
 FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
   auto &t = board.tft();
   if (full) {
-    t.fillRect(0, SY(194), SCREEN_W, 1, DARK);
+    t.fillRect(0, SY(71), SCREEN_W, 1, DARK);
   }
 
   // 1. Interactive Information Bar (5 Hz tier in steady-state) + Live stereo input/output meter strip (30 Hz)
@@ -881,8 +881,8 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
         formatTime(ps.punchInFrame, inT, sizeof(inT));
         formatTime(ps.punchOutFrame, outT, sizeof(outT));
       }
-      snprintf(cellTxt[INFO_CELL_SLOT1], sizeof(cellTxt[INFO_CELL_SLOT1]), "IN:%s", inT);
-      snprintf(cellTxt[INFO_CELL_SLOT2], sizeof(cellTxt[INFO_CELL_SLOT2]), "OUT:%s", outT);
+      snprintf(cellTxt[INFO_CELL_SLOT1], sizeof(cellTxt[INFO_CELL_SLOT1]), "IN %s", inT);
+      snprintf(cellTxt[INFO_CELL_SLOT2], sizeof(cellTxt[INFO_CELL_SLOT2]), "OUT %s", outT);
     } else {
       const char *met = (ps.metroMode == MetroMode::AlwaysOn) ? "MET:ON"
                       : (ps.metroMode == MetroMode::RecOnly)  ? "MET:REC" : "MET:OFF";
@@ -911,7 +911,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
       if (winOn) {
         PROGMEM static const int punchX[2] = {SX(2), SX(123)};
         PROGMEM static const int punchW[2] = {SX(119), SX(119)};
-        PROGMEM static const char *const PUNCH_PREFIX[2] = {"IN:", "OUT:"};
+        PROGMEM static const char *const PUNCH_PREFIX[2] = {"IN", "OUT"};
         uint32_t punchFrames[2] = {ps.punchInFrame, ps.punchOutFrame};
         const int cellsPerBox = barBeatMode ? 5 : 3;
 
@@ -960,14 +960,30 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
             snprintf(tok[2], sizeof(tok[2]), "%03lu", (unsigned long)ms);
           }
 
-          int totalW = textWidth(cellTxt[b + 1]);
-          int curX = cx + max(2, (cw - totalW) / 2);
-          int ty = TY(stripH);
-          int pillY = max(1, ty - SY(2));
-          int pillH = min(stripH - 1 - pillY, FONT_H + SY(4));
+          int valW = 0;
+          for (int i = 0; i < cellsPerBox; i++) {
+            valW += textWidth(tok[i]);
+            if (i + 1 < cellsPerBox) valW += FONT_GAP;
+            if (sep[i][0] != '\0') {
+              valW += textWidth(sep[i]) + FONT_GAP;
+            }
+          }
 
-          s.drawText(curX, ty, PUNCH_PREFIX[b], boxSel ? pageAccent : LIGHT);
-          curX += textWidth(PUNCH_PREFIX[b]) + FONT_GAP;
+          const int lblX = cx + SX(4);
+          const int pfxW = textWidth(PUNCH_PREFIX[b]);
+          const int ty = TY(stripH);
+          const int pillY = max(1, ty - SY(2));
+          const int pillH = min(stripH - 1 - pillY, FONT_H + SY(4));
+
+          s.drawText(lblX, ty, PUNCH_PREFIX[b], boxSel ? pageAccent : LIGHT);
+
+          const int minValX = lblX + pfxW + PX + 1;
+          const int valZoneX = max(minValX, cx + SX(29));
+          const int valRight = cx + cw - (PX + 2);
+          const int valZoneW = max(0, valRight - valZoneX);
+          int curX = valZoneX + (valZoneW - valW) / 2;
+          if (curX + valW > valRight) curX = valRight - valW;
+          if (curX < minValX) curX = minValX;
 
           for (int i = 0; i < cellsPerBox; i++) {
             int tw = textWidth(tok[i]);
@@ -1001,7 +1017,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           s.drawText(cx + max(2, (cw - tw) / 2), TY(stripH), cellTxt[c], fg);
         }
       }
-      s.blit(0, SY(195));
+      s.blit(0, SY(26));
     }
   }
 
@@ -1062,7 +1078,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
     ms.fillRect(outBarX1, barY, barW, barMaxH, DARK);
     if (outHL > 0) ms.fillRect(outBarX0, barY + (barMaxH - outHL), barW, outHL, clipOutL ? COLOR_REC : pageAccent);
     if (outHR > 0) ms.fillRect(outBarX1, barY + (barMaxH - outHR), barW, outHR, clipOutR ? COLOR_REC : pageAccent);
-    ms.blit(meterStripX, SY(195));
+    ms.blit(meterStripX, SY(26));
   }
   keepStreaming();
 
@@ -1078,7 +1094,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
     else if (midiTracks[i].armMode == ArmMode::Overdub) armedDub = true;
   }
 
-  const int btnY = SY(212);
+  const int btnY = SY(43);
   const int btnH = SY(26);
   int btnX[TR_CELL_COUNT];
   int btnW[TR_CELL_COUNT];
@@ -1352,7 +1368,7 @@ FLASHMEM static void drawClearTrackModal(bool full) {
   const SongSettings &ps = songSettings();
 
   const int ovX = SX(6);
-  const int baseY = SY(70);
+  const int baseY = SY(118);
   const int ovW = SX(308);
   const int rowH = SY(24);
   const int pillH = SY(16);
@@ -1560,10 +1576,12 @@ FLASHMEM static inline void fillBgIfPos(int x, int y, int w, int h) {
 }
 
 FLASHMEM static void clearTransportBarGutters() {
-  const int infoBotY = SY(195) + SY(16);
-  const int btnY = SY(212);
+  const int infoTopY = SY(26);
+  const int infoBotY = infoTopY + SY(16);
+  const int btnY = SY(43);
   const int btnH = SY(26);
-  fillBgIfPos(0, SY(194) + 1, SCREEN_W, SY(195) - (SY(194) + 1));
+  const int divY = SY(71);
+  fillBgIfPos(0, SY(24), SCREEN_W, infoTopY - SY(24));
   fillBgIfPos(0, infoBotY, SCREEN_W, btnY - infoBotY);
 
   int btnX[TR_CELL_COUNT];
@@ -1575,7 +1593,7 @@ FLASHMEM static void clearTransportBarGutters() {
     curX = btnX[c] + btnW[c];
   }
   fillBgIfPos(curX, btnY, SCREEN_W - curX, btnH);
-  fillBgIfPos(0, btnY + btnH, SCREEN_W, SCREEN_H - (btnY + btnH));
+  fillBgIfPos(0, btnY + btnH, SCREEN_W, divY - (btnY + btnH));
   keepStreaming();
 }
 
@@ -1605,12 +1623,13 @@ FLASHMEM static void clearPageBodyGutters(Page pg) {
   switch (pg) {
     case Page::Audio:
     case Page::Midi: {
-      const int firstY = SY(26);
+      clearTransportBarGutters();
+      const int firstY = SY(74);
       const int rowH = SY(39);
       const int pitch = SY(41);
       const int bandEnd = firstY + (VISIBLE_TRACK_ROWS - 1) * pitch + rowH;
       const int bandH = bandEnd - firstY;
-      fillBgIfPos(0, SY(24), SCREEN_W, firstY - SY(24));
+      fillBgIfPos(0, SY(71) + 1, SCREEN_W, firstY - (SY(71) + 1));
 
       fillBgIfPos(0, firstY, SX(2), bandH);
       fillBgIfPos(SX(2) + SX(28), firstY, SX(32) - (SX(2) + SX(28)), bandH);
@@ -1631,17 +1650,17 @@ FLASHMEM static void clearPageBodyGutters(Page pg) {
           fillBgIfPos(0, ry + rowH, SCREEN_W, pitch - rowH);
         }
       }
-      fillBgIfPos(0, bandEnd, SCREEN_W, SY(194) - bandEnd);
+      fillBgIfPos(0, bandEnd, SCREEN_W, SCREEN_H - bandEnd);
       keepStreaming();
-      clearTransportBarGutters();
       break;
     }
 
     case Page::Master: {
+      clearTransportBarGutters();
       const int trkW = SX(38), trkH = SY(122), trkPitch = SX(40);
       const int trkX0 = (SCREEN_W - ((TRACK_ROWS - 1) * trkPitch + trkW)) / 2;
-      const int trkY = SY(26);
-      fillBgIfPos(0, SY(24), SCREEN_W, trkY - SY(24));
+      const int trkY = SY(74);
+      fillBgIfPos(0, SY(71) + 1, SCREEN_W, trkY - (SY(71) + 1));
       fillBgIfPos(0, trkY, trkX0, trkH);
       for (int t = 0; t + 1 < TRACK_ROWS; t++) {
         fillBgIfPos(trkX0 + t * trkPitch + trkW, trkY, trkPitch - trkW, trkH);
@@ -1651,7 +1670,7 @@ FLASHMEM static void clearPageBodyGutters(Page pg) {
 
       const int fxW = SX(43), fxH = SY(37), fxPitch = SX(45);
       const int fxX0 = (SCREEN_W - ((MASTER_FX_ROW_COLS - 1) * fxPitch + fxW)) / 2;
-      const int fxY = SY(153);
+      const int fxY = SY(201);
       fillBgIfPos(0, trkY + trkH, SCREEN_W, fxY - (trkY + trkH));
       fillBgIfPos(0, fxY, fxX0, fxH);
       for (int c = 0; c + 1 < MASTER_FX_ROW_COLS; c++) {
@@ -1659,9 +1678,8 @@ FLASHMEM static void clearPageBodyGutters(Page pg) {
       }
       const int fxEndX = fxX0 + (MASTER_FX_ROW_COLS - 1) * fxPitch + fxW;
       fillBgIfPos(fxEndX, fxY, SCREEN_W - fxEndX, fxH);
-      fillBgIfPos(0, fxY + fxH, SCREEN_W, SY(194) - (fxY + fxH));
+      fillBgIfPos(0, fxY + fxH, SCREEN_W, SCREEN_H - (fxY + fxH));
       keepStreaming();
-      clearTransportBarGutters();
       break;
     }
 

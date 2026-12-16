@@ -6,7 +6,7 @@ GLOBAL
 - tap EDIT - when on a toggle button toggles on/off
 - OPT+EDIT - resets value to default or off
 - PLAY - start/stop playback
-- SHIFT+PLAY - cycle playhead: zero, punch/loop start, end
+- SHIFT+PLAY - cycle playhead: zero, punch/loop start, punch/loop end, song end
 - OPT+U/D - navigate and snap playhead by beat
 - OPT+L/R - navigate playhead by milliseconds
 - (SHIFT+)OPT - cancel action, exit page
@@ -24,10 +24,10 @@ TUNER
 
 TRANSPORT
 - [see also pg1 GLOBAL help]
-- SHIFT+U/D - on AUDIO and MIDI pages moves between top bar, tracks, and transport before changing pages
+- SHIFT+U/D - on AUDIO and MIDI pages moves between top transport area and tracks before changing pages (U/D moves within top area)
 - top time/bar row: EDIT+U/D/L/R steps field, SHIFT+EDIT seeks IN/OUT, OPT+EDIT zeroes/snaps field
 - tap EDIT - 4+ taps on BPM sets tap tempo
-- 2xOPT - on BPM/MET/CIN toggles punch/loop IN and OUT boxes
+- 2xOPT - on IN/OUT or BPM/MET/CIN row toggles between punch/loop IN/OUT and BPM/MET/CIN
   - tap OPT - on IN/OUT toggles Time vs Bar.Beat display (Bar.Beat windows rescale with BPM)
   - OPT+U/D/L/R - scrubs playhead, then SHIFT+EDIT sets IN or OUT to playhead
 - on record button: EDIT arms last track, SHIFT+EDIT toggles punch, OPT+EDIT disarms all
@@ -40,7 +40,7 @@ TRANSPORT
 
 AUDIO
 - [see also pg1 GLOBAL help]
-- SHIFT+U/D - navigates cursor to top and bottom bars before moving pages
+- SHIFT+U/D - navigates cursor between tracks and top transport area (or down to MASTER)
 - 2xOPT - change timeline zoom (except on VOL/BAL and info strip)
 - 2xOPT - on VOL/BAL cycles track FX (DRV/CHR, DLY/DFB, RVB/TAP, COMP)
   - tap EDIT - on DFB (subdiv) cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)
@@ -53,7 +53,7 @@ AUDIO
   - EDIT on VOL - toggle SOLO (SHIFT+EDIT toggles MUTED)
   - EDIT on BAL/PAN - center balance/pan
 - on track waveform box:
-  - EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)
+  - EDIT - cycle arm/overdub (and mono L/R/LR on 05..08); SHIFT+EDIT cycles with punch on
   - OPT+EDIT - UNDO/REDO last recording pass, CLEAR track, or quick seek/punch/loop
   - SHIFT+OPT - start track editor selection, then:
     - OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)
@@ -64,7 +64,7 @@ AUDIO
 
 MIDI
 - [see also pg1 GLOBAL help]
-- SHIFT+U/D - navigates cursor to top and bottom bars before moving pages
+- SHIFT+U/D - navigates cursor between tracks and top transport area (or down to MASTER)
 - 2xOPT - change timeline zoom (except on info strip)
 - 2xEDIT - on track waveform to open piano roll editor
 - 2xSHIFT - invoke CHORD/NOTE input tool
@@ -74,15 +74,15 @@ MIDI
   - EDIT on IN - toggle SOLO (SHIFT+EDIT toggles MUTED)
   - EDIT on OUT - cycle OFF, C01..C16, I01..I08 (SHIFT+EDIT on I01..I08 jumps to Instrument)
 - on track waveform box:
-  - EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)
+  - EDIT - cycle arm/overdub; SHIFT+EDIT cycles with punch on
   - OPT+EDIT - CLEAR (ALL, NOTES, CC/PB) or quick seek/punch/loop
   - SHIFT+OPT - start track editor selection, then:
     - OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)
     - SHIFT+OPT - confirm region and open edit menu (OPT cancels)
     - QUANTIZE - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)
     - GENERATE / MUTATE / HUMANIZE - live loop audition (PLAY), SEED/REROLL/APPLY (OPT restores)
-    - CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXP / LOAD CLIP (.mid)
-    - -> SMPLR - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler
+    - CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXPORT / LOAD MIDI CLIP (.mid)
+    - BOUNCE TO SAMPLER - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler
     - if COPY/CUT chosen: EDIT picks destination track, set start point, EDIT confirms PASTE
 
 INSTRUMENT

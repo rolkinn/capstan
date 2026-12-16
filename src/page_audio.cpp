@@ -70,7 +70,7 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
   const Track &tr = tracks[t];
   const bool anySolo = anyTrackSolo();
   const bool silencedBySolo = anySolo && !tr.solo;
-  const int y = SY(26) + visSlot * SY(41);
+  const int y = SY(74) + visSlot * SY(41);
   const int h = SY(39);
   const bool rowSel = (audioRow == t);
   const int selC = rowSel ? audioCell : -1;
@@ -371,6 +371,7 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
 
 FLASHMEM static void audioDrawPage(bool full) {
   syncAudioScroll();
+  drawTransportBar(audioRow == TRANSPORT_ROW, audioCell, full);
   const int cw = SX(184);
   const int innerW = cw - 4;
   TimelineFrameCtx ctx;
@@ -379,7 +380,6 @@ FLASHMEM static void audioDrawPage(bool full) {
     drawAudioTrackRow(vis, audioScroll + vis, ctx, full);
     keepStreaming();
   }
-  drawTransportBar(audioRow == TRANSPORT_ROW, audioCell, full);
 }
 
 FLASHMEM void audioRememberTrackCursor() {
@@ -411,17 +411,37 @@ FLASHMEM void audioRestoreLastTrackCursor() {
   syncAudioScroll();
 }
 
+FLASHMEM static void enterAudioTopArea() {
+  int targetRow = isTopAreaRow(lastTopAreaRow) ? lastTopAreaRow : TRANSPORT_ROW;
+  audioRow = targetRow;
+  lastTopAreaRow = targetRow;
+  if (targetRow == HEADER_ROW) {
+    headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
+  } else if (targetRow == INFO_ROW) {
+    audioCell = constrain(lastTopAreaCell, 0, activeInfoCellCount() - 1);
+    lastTopAreaCell = audioCell;
+  } else {
+    audioCell = constrain(lastTopAreaCell, 0, TR_CELL_COUNT - 1);
+    lastTopAreaCell = audioCell;
+  }
+}
+
 FLASHMEM void audioSyncCursorFromMidi() {
   audioRememberTrackCursor();
   if (midiRow == HEADER_ROW) {
     audioRow = HEADER_ROW;
+    lastTopAreaRow = HEADER_ROW;
     headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
   } else if (midiRow == INFO_ROW) {
     audioRow = INFO_ROW;
     audioCell = constrain(midiCell, 0, activeInfoCellCount() - 1);
+    lastTopAreaRow = INFO_ROW;
+    lastTopAreaCell = audioCell;
   } else if (midiRow == TRANSPORT_ROW) {
     audioRow = TRANSPORT_ROW;
     audioCell = constrain(midiCell, 0, TR_CELL_COUNT - 1);
+    lastTopAreaRow = TRANSPORT_ROW;
+    lastTopAreaCell = audioCell;
   } else {
     audioRestoreLastTrackCursor();
   }
@@ -439,27 +459,19 @@ FLASHMEM static void audioOnShiftNavigate(uint8_t dir) {
     midiSyncCursorFromAudio();
     setPage(Page::Midi);
   } else if (dir & BTN_UP) {
-    if (audioRow >= INFO_ROW) {
-      audioRestoreLastTrackCursor();
-      uiForceRedraw();
-    } else if (audioRow >= 0) {
+    if (!isTopAreaRow(audioRow)) {
       audioRememberTrackCursor();
-      audioRow = HEADER_ROW;
-      headerCell = constrain(headerCell, 0, HEADER_CELL_COUNT - 1);
+      enterAudioTopArea();
       uiForceRedraw();
     } else {
       setPage(lastRow1Page());
     }
   } else if (dir & BTN_DOWN) {
-    if (audioRow == HEADER_ROW) {
+    if (isTopAreaRow(audioRow)) {
       audioRestoreLastTrackCursor();
       uiForceRedraw();
-    } else if (audioRow < INFO_ROW) {
-      audioRememberTrackCursor();
-      audioRow = INFO_ROW;
-      audioCell = constrain(audioCell, 0, activeInfoCellCount() - 1);
-      uiForceRedraw();
     } else {
+      audioRememberTrackCursor();
       setPage(Page::Master);
     }
   }
@@ -467,7 +479,8 @@ FLASHMEM static void audioOnShiftNavigate(uint8_t dir) {
 
 FLASHMEM static void audioOnCursorMove(int dx, int dy, uint8_t dir) {
   (void)dir;
-  if (trackEditPhase() == TrackEditPhase::PickPasteTrack) {
+  const TrackEditPhase tep = trackEditPhase();
+  if (tep == TrackEditPhase::PickPasteTrack) {
     if (dy != 0) {
       audioRow = constrain(audioRow + dy, 0, TRACK_ROWS - 1);
       syncAudioScroll();
@@ -478,11 +491,20 @@ FLASHMEM static void audioOnCursorMove(int dx, int dy, uint8_t dir) {
     uiForceRedraw();
     return;
   }
+  const bool lockHeaderForTe = (tep == TrackEditPhase::SelectRegion || tep == TrackEditPhase::PickPastePos);
   if (dy != 0) {
-    if (audioRow == HEADER_ROW) {
-      // Top Bar has 1 row; require SHIFT+DOWN to enter Timeline
-    } else if (audioRow >= INFO_ROW) {
-      audioRow = constrain(audioRow + dy, INFO_ROW, TRANSPORT_ROW);
+    if (lockHeaderForTe) {
+      // Keep cursor in HEADER_ROW while positioning Track Edit region or paste start
+    } else if (isTopAreaRow(audioRow)) {
+      int topIdx = (audioRow == HEADER_ROW) ? 0 : (audioRow == INFO_ROW ? 1 : 2);
+      topIdx = constrain(topIdx + dy, 0, 2);
+      audioRow = (topIdx == 0) ? HEADER_ROW : (topIdx == 1 ? INFO_ROW : TRANSPORT_ROW);
+      lastTopAreaRow = audioRow;
+      if (audioRow != HEADER_ROW) {
+        int maxC = (audioRow == TRANSPORT_ROW) ? (TR_CELL_COUNT - 1) : (activeInfoCellCount() - 1);
+        audioCell = constrain(lastTopAreaCell, 0, maxC);
+        lastTopAreaCell = audioCell;
+      }
     } else if (audioCell == AUD_CELL_SRC) {
       if (dy > 0) {
         audioCell = AUD_CELL_TRIG;
@@ -520,8 +542,10 @@ FLASHMEM static void audioOnCursorMove(int dx, int dy, uint8_t dir) {
       headerCell = constrain(headerCell + dx, 0, HEADER_CELL_COUNT - 1);
     } else if (audioRow == TRANSPORT_ROW) {
       audioCell = constrain(audioCell + dx, 0, TR_CELL_COUNT - 1);
+      lastTopAreaCell = audioCell;
     } else if (audioRow == INFO_ROW) {
       audioCell = constrain(audioCell + dx, 0, activeInfoCellCount() - 1);
+      lastTopAreaCell = audioCell;
     } else {
       int stCell = (lastAudioSrcTrigCell == AUD_CELL_TRIG) ? AUD_CELL_TRIG : AUD_CELL_SRC;
       if (dx > 0) {
@@ -609,17 +633,18 @@ FLASHMEM static void audioOnOptAdjust(int dx, int dy, int delta) {
   }
 }
 
-FLASHMEM static void toggleAudioWavePunchAndArm(int t) {
+FLASHMEM static void stepAudioWavePunchAndArm(int t) {
   if (t < 0 || t >= NUM_AUDIO_TRACKS) return;
+  stepAudioTrackArm(t, 1);
   SongSettings &ps = songSettings();
-  const bool bothOn = (tracks[t].armMode != ArmMode::Off) && ps.punchEnabled;
-  const bool enable = !bothOn;
-  if (ps.punchEnabled != enable) {
-    ps.punchEnabled = enable;
+  const bool trackArmed = (tracks[t].armMode != ArmMode::Off);
+  const bool wantPunch = trackArmed ? true : anyTrackArmed();
+  if ((trackArmed && !ps.punchEnabled) || (!trackArmed && ps.punchEnabled && !wantPunch)) {
+    ps.punchEnabled = trackArmed;
     storageSyncLoopState();
-    onInfoPunchOrLoopToggled(enable);
+    onInfoPunchOrLoopToggled(ps.punchEnabled);
+    saveSessionWhenIdle();
   }
-  armAudioTrack(t, enable ? ArmMode::Record : ArmMode::Off);
 }
 
 FLASHMEM static void audioOnEditPress(bool shiftHeld) {
@@ -645,9 +670,9 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
   Track &tr = tracks[t];
   if (audioCell == AUD_CELL_WAVE) {
     if (shiftHeld) {
-      toggleAudioWavePunchAndArm(t);
+      stepAudioWavePunchAndArm(t);
     } else {
-      armAudioTrack(t, (tr.armMode == ArmMode::Off) ? ArmMode::Record : ArmMode::Off);
+      stepAudioTrackArm(t, 1);
     }
     uiForceRedraw();
   } else if (audioCell == AUD_CELL_ARM) {

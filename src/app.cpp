@@ -23,6 +23,8 @@ static Page activePage = Page::Audio;
 static Page prevRow1Page = Page::SongSettings;
 static Page prevRow2Page = Page::Audio;
 int headerCell = 0;
+int lastTopAreaRow = TRANSPORT_ROW;
+int lastTopAreaCell = 0;
 int audioRow = 0, audioCell = AUD_CELL_WAVE, audioScroll = 0;
 int midiRow = 0, midiCell = MID_CELL_WAVE, midiScroll = 0;
 uint8_t timelineZoom = ZOOM_16_BARS;
@@ -124,7 +126,7 @@ FLASHMEM bool isPunchOrLoopWindowActive() {
 }
 
 static bool punchBarBeatMode = false;
-static bool infoPunchWindowOpen = false;
+static bool infoPunchWindowOpen = true;
 
 FLASHMEM bool isInfoPunchWindowVisible() {
   return infoPunchWindowOpen;
@@ -136,15 +138,13 @@ FLASHMEM void setInfoPunchWindowVisible(bool visible) {
 }
 
 FLASHMEM void syncInfoPunchWindowFromSettings() {
-  infoPunchWindowOpen = isPunchOrLoopWindowActive();
+  infoPunchWindowOpen = true;
   clampInfoCellSelection();
 }
 
 FLASHMEM void onInfoPunchOrLoopToggled(bool enabledNow) {
   if (enabledNow) {
     infoPunchWindowOpen = true;
-  } else if (!isPunchOrLoopWindowActive()) {
-    infoPunchWindowOpen = false;
   }
   clampInfoCellSelection();
 }
@@ -162,6 +162,7 @@ FLASHMEM void toggleInfoPunchWindow() {
   if (audioRow == INFO_ROW) remapCell(audioCell);
   if (midiRow == INFO_ROW) remapCell(midiCell);
   if (masterRow == MASTER_ROW_INFO) remapCell(masterCell);
+  if (lastTopAreaRow == INFO_ROW) remapCell(lastTopAreaCell);
   infoPunchWindowOpen = nextOpen;
   clampInfoCellSelection();
   uiForceRedraw();
@@ -188,6 +189,7 @@ FLASHMEM void togglePunchBarBeatMode() {
   if (audioRow == INFO_ROW) remapCell(audioCell);
   if (midiRow == INFO_ROW) remapCell(midiCell);
   if (masterRow == MASTER_ROW_INFO) remapCell(masterCell);
+  if (lastTopAreaRow == INFO_ROW) remapCell(lastTopAreaCell);
   clampInfoCellSelection();
   uiForceRedraw();
 }
@@ -197,8 +199,9 @@ FLASHMEM void clampInfoCellSelection() {
   if (audioRow == INFO_ROW) audioCell = constrain(audioCell, 0, maxCell);
   if (midiRow == INFO_ROW) midiCell = constrain(midiCell, 0, maxCell);
   if (masterRow == MASTER_ROW_INFO) masterCell = constrain(masterCell, 0, maxCell);
+  if (lastTopAreaRow == INFO_ROW) lastTopAreaCell = constrain(lastTopAreaCell, 0, maxCell);
 }
-int masterRow = 0, masterCell = 0;
+int masterRow = MASTER_ROW_TRK_PARAM1, masterCell = 0;
 static bool masterMidiMode = false;
 static bool masterBottomEqMode = false;
 static int lastArmedAudioTrack = 0;
@@ -1984,7 +1987,7 @@ FLASHMEM void appFormatPlaybackSpeedLabel(char *out, size_t outSz, bool includeS
   }
 }
 
-static uint8_t lastShiftPlayStage = 0;
+static uint32_t lastShiftPlayFrame = 0;
 static uint32_t lastShiftPlayMs = 0;
 
 FLASHMEM void appResetShiftPlayCycle() {
@@ -1995,48 +1998,86 @@ FLASHMEM void appSeekTape(uint32_t frame) {
   storageSeekTape(frame);
 }
 
-FLASHMEM void appCycleShiftPlayPlayhead() {
-  const SongSettings &ps = songSettings();
-  const uint32_t targets[3] = {
-    0u,
-    min(ps.punchInFrame, (uint32_t)MAX_REC_FRAMES),
-    min(ps.punchOutFrame, (uint32_t)MAX_REC_FRAMES)
-  };
-  const uint32_t cur = transport.tapeFrame;
-  const uint32_t nowMs = millis();
-  uint8_t nextStage = 0;
-
-  if (transport.mode == TransportMode::Running) {
-    if (lastShiftPlayMs != 0 && (uint32_t)(nowMs - lastShiftPlayMs) <= 2500u) {
-      uint8_t baseStage = (lastShiftPlayStage < 3u) ? lastShiftPlayStage : 0u;
-      uint32_t baseFrame = targets[baseStage];
-      nextStage = (uint8_t)((baseStage + 1u) % 3u);
-      for (int step = 0; step < 2 && targets[nextStage] == baseFrame; step++) {
-        nextStage = (uint8_t)((nextStage + 1u) % 3u);
-      }
-    } else {
-      nextStage = 0;
+FLASHMEM static uint32_t songContentEndFrame() {
+  uint32_t maxFrame = 0;
+  for (int t = 0; t < NUM_AUDIO_TRACKS; t++) {
+    if (tracks[t].recordedFrames > maxFrame) {
+      maxFrame = tracks[t].recordedFrames;
     }
-  } else {
-    int curStage = -1;
-    for (int i = 0; i < 3; i++) {
-      if (cur == targets[i]) {
-        curStage = i;
-        break;
-      }
-    }
-    if (curStage < 0) {
-      nextStage = 0;
-    } else {
-      nextStage = (uint8_t)((curStage + 1) % 3);
-      for (int step = 0; step < 2 && targets[nextStage] == cur; step++) {
-        nextStage = (uint8_t)((nextStage + 1u) % 3u);
+  }
+  for (int t = 0; t < NUM_MIDI_TRACKS; t++) {
+    uint32_t cnt = 0;
+    const MidiEvent *evs = midiSeqEvents(t, cnt);
+    if (cnt > 0 && evs) {
+      uint32_t endF = midiTicksToFrames(evs[cnt - 1].tick, bpm);
+      if (endF > maxFrame) {
+        maxFrame = endF;
       }
     }
   }
+  return min(maxFrame, (uint32_t)MAX_REC_FRAMES);
+}
 
-  appSeekTape(targets[nextStage]);
-  lastShiftPlayStage = nextStage;
+FLASHMEM void appCycleShiftPlayPlayhead() {
+  const SongSettings &ps = songSettings();
+  uint32_t raw[4] = {
+    0u,
+    min(ps.punchInFrame, (uint32_t)MAX_REC_FRAMES),
+    min(ps.punchOutFrame, (uint32_t)MAX_REC_FRAMES),
+    songContentEndFrame()
+  };
+  for (int i = 1; i < 4; i++) {
+    uint32_t v = raw[i];
+    int j = i - 1;
+    while (j >= 0 && raw[j] > v) {
+      raw[j + 1] = raw[j];
+      j--;
+    }
+    raw[j + 1] = v;
+  }
+
+  uint32_t targets[4];
+  int count = 0;
+  for (int i = 0; i < 4; i++) {
+    if (count == 0 || raw[i] != targets[count - 1]) {
+      targets[count++] = raw[i];
+    }
+  }
+
+  const uint32_t cur = transport.tapeFrame;
+  const uint32_t nowMs = millis();
+  int nextIdx = 0;
+
+  if (transport.mode == TransportMode::Running) {
+    if (lastShiftPlayMs != 0 && (uint32_t)(nowMs - lastShiftPlayMs) <= 2500u) {
+      nextIdx = 0;
+      for (int i = 0; i < count; i++) {
+        if (targets[i] > lastShiftPlayFrame) {
+          nextIdx = i;
+          break;
+        }
+      }
+    } else {
+      nextIdx = 0;
+    }
+  } else {
+    int curIdx = -1;
+    for (int i = 0; i < count; i++) {
+      if (cur == targets[i]) {
+        curIdx = i;
+        break;
+      }
+    }
+    if (curIdx < 0) {
+      nextIdx = 0;
+    } else {
+      nextIdx = (curIdx + 1) % count;
+    }
+  }
+
+  uint32_t chosen = targets[nextIdx];
+  appSeekTape(chosen);
+  lastShiftPlayFrame = chosen;
   lastShiftPlayMs = nowMs ? nowMs : 1u;
 }
 

@@ -1103,6 +1103,7 @@ struct HelpPreChordSnapshot {
   uint32_t startMs;
   Page page;
   int headerCell;
+  int lastTopAreaRow, lastTopAreaCell;
   int audioRow, audioCell, audioScroll;
   int midiRow, midiCell, midiScroll;
   int masterRow, masterCell;
@@ -1121,6 +1122,8 @@ FLASHMEM static void saveHelpPreChordSnapshot(uint32_t ms) {
   helpPreChordSnap.startMs = ms;
   helpPreChordSnap.page = currentPage();
   helpPreChordSnap.headerCell = headerCell;
+  helpPreChordSnap.lastTopAreaRow = lastTopAreaRow;
+  helpPreChordSnap.lastTopAreaCell = lastTopAreaCell;
   helpPreChordSnap.audioRow = audioRow;
   helpPreChordSnap.audioCell = audioCell;
   helpPreChordSnap.audioScroll = audioScroll;
@@ -1152,6 +1155,8 @@ FLASHMEM static void restoreHelpPreChordSnapshot(uint32_t ms) {
   if (currentPage() != helpPreChordSnap.page) return;
 
   headerCell = helpPreChordSnap.headerCell;
+  lastTopAreaRow = helpPreChordSnap.lastTopAreaRow;
+  lastTopAreaCell = helpPreChordSnap.lastTopAreaCell;
   audioRow = helpPreChordSnap.audioRow;
   audioCell = helpPreChordSnap.audioCell;
   audioScroll = helpPreChordSnap.audioScroll;
@@ -2663,7 +2668,7 @@ FLASHMEM void pollKeys() {
   // Handle PLAY button
   if (pressed & BTN_PLAY) {
     if (now & BTN_SHIFT) {
-      // SHIFT + PLAY: Cycle playhead through zero, punch/loop start, punch/loop end
+      // SHIFT + PLAY: Cycle playhead through zero, punch/loop start, punch/loop end, song end
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
       appCycleShiftPlayPlayhead();
@@ -2697,6 +2702,7 @@ struct NavCursorSnapshot {
   bool inMidiNoteEd;
   Page page;
   int headerCell;
+  int lastTopAreaRow, lastTopAreaCell;
   int audioRow, audioCell, audioScroll;
   int midiRow, midiCell, midiScroll;
   int masterRow, masterCell;
@@ -2735,6 +2741,8 @@ FLASHMEM void inputSaveNavSnapshot() {
   navSnapshot.inMidiNoteEd = isMidiNoteEditorOpen();
   navSnapshot.page = currentPage();
   navSnapshot.headerCell = headerCell;
+  navSnapshot.lastTopAreaRow = lastTopAreaRow;
+  navSnapshot.lastTopAreaCell = lastTopAreaCell;
   navSnapshot.audioRow = audioRow;
   navSnapshot.audioCell = audioCell;
   navSnapshot.audioScroll = audioScroll;
@@ -2775,6 +2783,8 @@ FLASHMEM void inputRestoreNavSnapshot(uint8_t dirBit) {
 
   if (currentPage() == navSnapshot.page) {
     headerCell = navSnapshot.headerCell;
+    lastTopAreaRow = navSnapshot.lastTopAreaRow;
+    lastTopAreaCell = navSnapshot.lastTopAreaCell;
     audioRow = navSnapshot.audioRow;
     audioCell = navSnapshot.audioCell;
     audioScroll = navSnapshot.audioScroll;

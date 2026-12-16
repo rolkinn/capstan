@@ -116,8 +116,8 @@ enum SongSettingItem : int {
   PSET_MIDI_THRU      = 12,
   PSET_SAVED_INST     = 13,
   PSET_EXPORT_MIDI    = 14,
-  PSET_EXPORT_AUDIO   = 15,
-  PSET_EXPORT_STEMS   = 16,
+  PSET_EXPORT_STEMS   = 15,
+  PSET_EXPORT_AUDIO   = 16,
   PSET_COUNT          = 17
 };
 
@@ -224,20 +224,21 @@ int instEditVisibleBodyRowsFrom(int startBodyIdx);
 void syncInstEditScroll();
 
 // Master page rows & columns
-// Top 8 Track Blocks (01..08 left-to-right, Audio or MIDI toggled with double-tap OPT):
-//   Row 0: Audio V### / MIDI IN (8 cols: 0..7)
-//   Row 1: Audio BAL/PAN / MIDI OUT (8 cols: 0..7)
-//   Row 2: Mute (M) & Solo (S) buttons (16 cols: 0..15, where 2*t = M, 2*t+1 = S)
-// Bottom FX / 3-Band EQ & Master Volume Row (toggled between FX and EQ with double-tap OPT):
-//   Row 3 (FX): [ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ] (7 cols: 0..6)
-//   Row 3 (EQ): [ LOW  ] [ L.FR ] [ MID  ] [ M.FR ] [ HIGH ] [ H.FR ] [ VOL ] (7 cols: 0..6)
+// Top Info & Transport Rows (0..1), Middle 8 Track Blocks (2..4), Bottom FX / 3-Band EQ & Master Volume Row (5):
+//   Row 0: Info Bar ([ IN: ... ] [ OUT: ... ] or [ BPM ] [ MET ] [ CIN ])
+//   Row 1: Transport Buttons ([ REC ] [ LOOP ] [ ZOOM ] [ |< ] [ << ] [ PLAY ] [ >> ])
+//   Row 2: Audio V### / MIDI IN (8 cols: 0..7)
+//   Row 3: Audio BAL/PAN / MIDI OUT (8 cols: 0..7)
+//   Row 4: Mute (M) & Solo (S) buttons (16 cols: 0..15, where 2*t = M, 2*t+1 = S)
+//   Row 5 (FX): [ CHOR ] [ DLAY ] [ D.FB ] [ RVRB ] [ TAPE ] [ COMP ] [ VOL ] (7 cols: 0..6)
+//   Row 5 (EQ): [ LOW  ] [ L.FR ] [ MID  ] [ M.FR ] [ HIGH ] [ H.FR ] [ VOL ] (7 cols: 0..6)
 enum MasterRow : int {
-  MASTER_ROW_TRK_PARAM1 = 0,
-  MASTER_ROW_TRK_PARAM2 = 1,
-  MASTER_ROW_TRK_MS     = 2,
-  MASTER_ROW_FX         = 3,
-  MASTER_ROW_INFO       = 4,
-  MASTER_ROW_TRANSPORT  = 5,
+  MASTER_ROW_INFO       = 0,
+  MASTER_ROW_TRANSPORT  = 1,
+  MASTER_ROW_TRK_PARAM1 = 2,
+  MASTER_ROW_TRK_PARAM2 = 3,
+  MASTER_ROW_TRK_MS     = 4,
+  MASTER_ROW_FX         = 5,
   MASTER_ROW_COUNT      = 6
 };
 
@@ -275,6 +276,11 @@ AudioParamMode audioParamMode();
 void setAudioParamMode(AudioParamMode mode);
 void cycleAudioParamMode();
 void noteAudioParamCursorCol(int cell);
+inline bool isTopAreaRow(int r) {
+  return r == HEADER_ROW || r == INFO_ROW || r == TRANSPORT_ROW;
+}
+extern int lastTopAreaRow;
+extern int lastTopAreaCell;
 bool isHeaderRowSelected();
 bool isPunchOrLoopWindowActive();
 bool isInfoPunchWindowVisible();
