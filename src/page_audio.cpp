@@ -669,7 +669,12 @@ FLASHMEM static void audioOnEditPress(bool shiftHeld) {
   int t = audioRow;
   Track &tr = tracks[t];
   if (audioCell == AUD_CELL_WAVE) {
-    if (shiftHeld) {
+    const bool recNow = (transport.mode == TransportMode::Running) &&
+                        (tr.armMode != ArmMode::Off) &&
+                        recording.activeInWindow && (recording.track == t);
+    if (recNow) {
+      armAudioTrack(t, ArmMode::Off);
+    } else if (shiftHeld) {
       stepAudioWavePunchAndArm(t);
     } else {
       stepAudioTrackArm(t, 1);

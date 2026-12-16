@@ -125,7 +125,13 @@ FLASHMEM static void applyPendingMidiWaveMute() {
   }
   int t = pendingWaveEditTapTrack;
   cancelMidiPendingWaveMute();
-  stepMidiTrackArm(t);
+  if (transport.mode == TransportMode::Running &&
+      midiTracks[t].armMode != ArmMode::Off &&
+      midiTracks[t].recWindowActive) {
+    armMidiTrack(t, ArmMode::Off);
+  } else {
+    stepMidiTrackArm(t);
+  }
   uiForceRedraw();
 }
 
@@ -816,7 +822,14 @@ FLASHMEM static void midiOnEditPress(bool shiftHeld) {
   int t = midiRow;
   MidiTrack &tr = midiTracks[t];
   if (midiCell == MID_CELL_WAVE) {
-    if (shiftHeld) {
+    const bool recNow = (transport.mode == TransportMode::Running) &&
+                        (tr.armMode != ArmMode::Off) &&
+                        tr.recWindowActive;
+    if (recNow) {
+      cancelMidiPendingWaveMute();
+      armMidiTrack(t, ArmMode::Off);
+      uiForceRedraw();
+    } else if (shiftHeld) {
       cancelMidiPendingWaveMute();
       stepMidiWavePunchAndArm(t);
       uiForceRedraw();

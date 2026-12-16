@@ -66,7 +66,7 @@ PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
   "MONITOR LINE/USB",
   "CHROMATIC TUNER",
   "TIME SIGNATURE",
-  "TAPE SPEED LINK",
+  "TAPE SPEED PITCH CHANGE",
   "TAPE START/STOP FX",
   "MIDI CLOCK OUT",
   "MIDI CLOCK SOURCE",
@@ -909,11 +909,9 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
         snprintf(val, sizeof(val), "%s", songTimeSigLabel());
         break;
       case PSET_VARISPEED_LINK:
-        isOff = !transport.varispeedPitchLink;
-        snprintf(val, sizeof(val), transport.varispeedPitchLink ? "TAPE+SYNTH" : "TAPE ONLY");
+        snprintf(val, sizeof(val), transport.varispeedPitchLink ? "TAPE+INSTR" : "TAPE ONLY");
         break;
       case PSET_TAPE_MOTOR:
-        isOff = (transport.motorMode == TapeMotorMode::Instant);
         snprintf(val, sizeof(val), "%s", appTapeMotorModeLabel(transport.motorMode));
         break;
       case PSET_CLOCK_OUT:

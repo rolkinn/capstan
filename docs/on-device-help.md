@@ -105,7 +105,7 @@ CHORD/NOTE INPUT
 - 6-CHORD mode: maps keys to chord degrees
 - 6-NOTE mode: maps keys to scale notes
 - 6-SMPLR mode: maps keys to sampler instr
-- 6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake, SHIFT:intense)
+- 6-DUB mode: tape dub macros (L:stutter, U:delay, R:wash, D:distort, OPT:radio, EDT:brake, SHIFT:intense)
 - COMPASS, 6-CHORD play modes:
   - hold SHIFT - common borrowed chords from parallel keys
   - PLAY+U/D - changes chord voicings

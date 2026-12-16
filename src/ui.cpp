@@ -864,6 +864,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
     const int maxInfoCell = activeInfoCellCount();
     const int infoSelCell = isInfoRow ? constrain(selCell, 0, maxInfoCell - 1) : -1;
     const bool barBeatMode = isPunchBarBeatMode();
+    const bool windowActive = ps.punchEnabled || ps.loopEnabled;
 
     char cellTxt[INFO_CELL_COUNT][24];
     bool cellDim[INFO_CELL_COUNT] = {false, false, false};
@@ -901,6 +902,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
     }
     sk = hashMix(sk, (uint64_t)(infoSelCell + 2) | ((uint64_t)pageAccent << 8) |
                      ((uint64_t)winOn << 24) | ((uint64_t)barBeatMode << 25) |
+                     ((uint64_t)windowActive << 26) |
                      ((uint64_t)songTimeSigIndex() << 28));
 
     if (full || sk != prevStripKey) {
@@ -922,7 +924,8 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           int cx = punchX[b], cw = punchW[b];
           uint16_t bg = boxSel ? DARK : PANEL;
           uint16_t border = boxSel ? pageAccent : MID;
-          uint16_t fg = boxSel ? INK : LIGHT;
+          uint16_t fg = !windowActive ? DIM : (boxSel ? INK : LIGHT);
+          uint16_t pfxFg = !windowActive ? DIM : (boxSel ? pageAccent : LIGHT);
 
           s.fillRect(cx, 0, cw, stripH, border);
           s.fillRect(cx + 1, 1, cw - 2, stripH - 2, bg);
@@ -975,7 +978,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
           const int pillY = max(1, ty - SY(2));
           const int pillH = min(stripH - 1 - pillY, FONT_H + SY(4));
 
-          s.drawText(lblX, ty, PUNCH_PREFIX[b], boxSel ? pageAccent : LIGHT);
+          s.drawText(lblX, ty, PUNCH_PREFIX[b], pfxFg);
 
           const int minValX = lblX + pfxW + PX + 1;
           const int valZoneX = max(minValX, cx + SX(29));
@@ -1148,7 +1151,7 @@ FLASHMEM void drawTransportBar(bool isSelectedRow, int selCell, bool full) {
       const bool loopOn = ps.loopEnabled;
       uint16_t lBg = loopOn ? pageAccent : (sel ? DARK : PANEL);
       uint16_t lBorder = loopOn ? (sel ? INK : pageAccent) : (sel ? pageAccent : MID);
-      uint16_t lFg = loopOn ? BG : (sel ? pageAccent : LIGHT);
+      uint16_t lFg = loopOn ? BG : DIM;
 
       uint64_t bk = hashMix(hashInit(),
                             (uint64_t)lBg | ((uint64_t)lBorder << 16) |

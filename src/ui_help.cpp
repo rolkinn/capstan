@@ -127,7 +127,7 @@ PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
     "0|6-CHORD mode: maps keys to chord degrees\n"
     "0|6-NOTE mode: maps keys to scale notes\n"
     "0|6-SMPLR mode: maps keys to sampler instr\n"
-    "0|6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake, SHIFT:intense)\n"
+    "0|6-DUB mode: tape dub macros (L:stutter, U:delay, R:wash, D:distort, OPT:radio, EDT:brake, SHIFT:intense)\n"
     "0|COMPASS, 6-CHORD play modes:\n"
     "1|hold SHIFT - common borrowed chords from parallel keys\n"
     "1|PLAY+U/D - changes chord voicings\n"
