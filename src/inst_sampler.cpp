@@ -47,9 +47,9 @@ PROGMEM static const FmPatch SAMPLER_DEFAULT_PATCH = {
   "SMP_01", (uint8_t)InstType::Sampler, 0, (uint8_t)SamplerPressMode::Once,
   { { 0, 100, 100, 0, {0, 0, 0} },
     { 0, 100, 100, 0, {0, 0, 0} } },
-  { 127,  0,   0, 127,  0 },  // AMP: wide-open instant attack/sustain, 4ms de-click release
-  { 127,  0,   0, 127, 127 }, // FLT: wide-open bypass unless shaped in General View
-  {   0,  0,   0,   0,  0 },  // FX: dry by default
+  { 127,  0,  0, 127,  6 }, // AMP: instant attack, 100% sustain, ~26 ms click-free gate release
+  {   0,  0, 32,  64, 24 }, // FLT: AMT=0 transparent bypass; musical decay/sustain ready when AMT > 0
+  {   0,  0,  0,   0,  0 }, // FX: dry by default
   0
 };
 
@@ -3691,7 +3691,6 @@ static void samplerRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime
   v.startSampleOffset = 0;
   for (int i = startIdx; i < numFrames; i++) {
     if (__builtin_expect((chokedVoiceMask & vBit) != 0u, 0)) {
-      v.fltAmt = er.fltAmt;
       instAdvanceEnvelope(v.fltStage, v.fltEnv,
                           er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
       v.ampEnv -= (1.0f / 64.0f); // Click-free 64-sample (~1.45 ms) linear choke fadeout

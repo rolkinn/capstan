@@ -37,6 +37,45 @@ static_assert(sizeof(FmOpParams) == 8, "FmOpParams must be 8 bytes");
 constexpr uint8_t INST_ENV_MAX = 127;
 constexpr uint8_t INST_FX_MAX  = 100;
 
+enum class InstFilterType : uint8_t {
+  LowPass  = 0,
+  HighPass = 1
+};
+constexpr int NUM_INST_FILTER_TYPES   = 2;
+constexpr uint8_t INST_FILTER_CUT_MAX = 100;
+constexpr uint8_t INST_FILTER_RES_MAX = 100;
+constexpr uint8_t INST_FILTER_DEF_CUT = 100;
+constexpr uint8_t INST_FILTER_DEF_RES = 0;
+
+enum InstFilterCol : int {
+  INST_FLT_COL_TYPE  = 0,
+  INST_FLT_COL_CUT   = 1,
+  INST_FLT_COL_RES   = 2,
+  INST_FLT_COL_COUNT = 3
+};
+
+struct InstFilterParams {
+  uint8_t type;
+  uint8_t cutoff;
+  uint8_t res;
+};
+static_assert(sizeof(InstFilterParams) == 3, "InstFilterParams must be 3 bytes");
+
+constexpr InstFilterParams defaultInstFilterParams() {
+  return { (uint8_t)InstFilterType::LowPass, INST_FILTER_DEF_CUT, INST_FILTER_DEF_RES };
+}
+
+constexpr InstFilterParams defaultInstFilterForType(InstType type) {
+  switch (type) {
+    case InstType::Fm2Op:      return { (uint8_t)InstFilterType::LowPass,  84, 0 }; // ~5.9 kHz silky LP, flat Butterworth
+    case InstType::PhaseDist:  return { (uint8_t)InstFilterType::LowPass,  80, 8 }; // ~4.5 kHz warm analog LP, Q ~ 0.83
+    case InstType::NoiseDrone: return { (uint8_t)InstFilterType::LowPass,  74, 6 }; // ~3.0 kHz mellow pad LP, Q ~ 0.79
+    case InstType::Sampler:
+    case InstType::SoundFont:
+    default:                   return { (uint8_t)InstFilterType::LowPass, INST_FILTER_DEF_CUT, INST_FILTER_DEF_RES };
+  }
+}
+
 enum InstEnvCol : int {
   INST_ENV_AMT   = 0,
   INST_ENV_ATK   = 1,
@@ -131,13 +170,16 @@ struct FmVoice {
   float ampEnv = 0.0f;
   float fltEnv = 0.0f;
   float velScale = 1.0f;
-  float fltLp1 = 0.0f;
-  float fltLp2 = 0.0f;
-  float fltAmt = 1.0f;
-  float svfAlpha = 1.0f;
-  float svfFbG = 0.0f;
-  uint8_t svfSubPhase = 0;
+  float fltLp1 = 0.0f;       // TPT SVF state s1 (Left / Mono)
+  float fltLp2 = 0.0f;       // TPT SVF state s2 (Left / Mono)
+  float svfA1 = 0.0f;        // 1 / (1 + g * (g + k))
+  float svfA2 = 0.0f;        // g * a1
+  float svfA3 = 0.0f;        // g * a2
+  uint8_t svfSubPhase = 0;   // 0..7 control-rate counter
+  uint8_t svfMode = 0;       // 0 = Bypass, 1 = LP, 2 = HP, 3 = Closed (0 output)
+  uint8_t svfTaperQ8 = 255;  // 0..255 closure taper across effOpen in (0, 0.02)
 };
+static_assert(sizeof(FmVoice) == 76, "FmVoice must be 76 bytes");
 
 // Shared DSP utilities available to all modular instrument engines
 // (INST_LUT_BITS / INST_LUT_SIZE / INST_LUT_MASK are defined in sin_lut.h)
@@ -145,6 +187,10 @@ struct FmVoice {
 struct FmInstEnvRates {
   InstEnvParams lastAmp;
   InstEnvParams lastFlt;
+  InstFilterParams lastFilter;
+  uint8_t fltType;           // 0 = LP, 1 = HP
+  uint8_t fltEnvModActive;   // 1 if FLT: ENVELOPE dynamically modulates openness
+  uint8_t svfStaticBypass;   // 1 if CUT==100 && RES==0 && flt.amt==0
   float ampAmt;
   float ampAtkInc;
   float ampDecMul;
@@ -155,6 +201,9 @@ struct FmInstEnvRates {
   float fltDecMul;
   float fltSusLvl;
   float fltRelMul;
+  float svfCutNorm;          // 0.0f .. 1.0f (cutoff / 100.0f)
+  float svfK;                // damping 1/Q from RES 0..100
+  float svfQComp;            // high-Q passband headroom compensation
 };
 
 extern const SinLutTable sinLut;
@@ -223,7 +272,6 @@ static inline void instAdvanceEnvelope(EnvStage &stage, float &env, float atkInc
 }
 
 static inline bool instAdvanceVoiceEnvelopesWithRates(FmVoice &v, const FmInstEnvRates &er) {
-  v.fltAmt = er.fltAmt;
   instAdvanceEnvelope(v.fltStage, v.fltEnv,
                       er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
   instAdvanceEnvelope(v.ampStage, v.ampEnv,
@@ -237,73 +285,41 @@ static inline bool instAdvanceVoiceEnvelopesWithRates(FmVoice &v, const FmInstEn
   return true;
 }
 
-static inline void instUpdateVoiceSvfCoeffsFast(FmVoice &v, const FmInstEnvRates &er) {
-  if ((v.svfSubPhase++ & 3u) == 0u) {
-    float fltMod = instEffectiveFltMod(er.fltAmt, v.fltEnv);
-    if (fltMod < 0.0f) fltMod = 0.0f;
-    if (fltMod < 0.995f) {
-      float m2 = fltMod * fltMod;
-      v.svfAlpha = 0.028f + m2 * (0.22f + 0.752f * m2);
-      v.svfFbG = 0.20f * (1.0f - 0.5f * fltMod);
-    } else {
-      v.svfAlpha = 1.0f;
-      v.svfFbG = 0.0f;
-    }
+void instUpdateVoiceSvfCoeffsSlow(FmVoice &v, const FmInstEnvRates &er);
+float instApplyVoiceFilterActive(FmVoice &v, const FmInstEnvRates &er, float rawSample);
+void instApplyVoiceStereoFilterActive(FmVoice &v, const FmInstEnvRates &er,
+                                      float rawL, float rawR,
+                                      float &filtL, float &filtR);
+
+static inline float instApplyVoiceFilterOnly(FmVoice &v, const FmInstEnvRates &er, float rawSample) {
+  if (__builtin_expect((er.svfStaticBypass != 0u) && (v.svfMode == 0u), 1)) {
+    return rawSample;
   }
+  return instApplyVoiceFilterActive(v, er, rawSample);
+}
+
+static inline void instApplyVoiceStereoFilterOnly(FmVoice &v, const FmInstEnvRates &er,
+                                                  float rawL, float rawR,
+                                                  float &filtL, float &filtR) {
+  if (__builtin_expect((er.svfStaticBypass != 0u) && (v.svfMode == 0u), 1)) {
+    filtL = rawL;
+    filtR = rawR;
+    return;
+  }
+  instApplyVoiceStereoFilterActive(v, er, rawL, rawR, filtL, filtR);
 }
 
 static inline float instApplyVoiceFilterAndAmpWithRates(FmVoice &v, const FmInstEnvRates &er,
                                                         float rawSample, float voiceGain) {
-  instUpdateVoiceSvfCoeffsFast(v, er);
-  float filtered = rawSample;
-  if (v.svfAlpha < 0.999f) {
-    const float alpha = v.svfAlpha;
-    const float fb = v.svfFbG * (v.fltLp1 - v.fltLp2);
-    const float in = softLimitVoiceSvf(rawSample + fb);
-    v.fltLp1 += alpha * (in - v.fltLp1);
-    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
-    filtered = v.fltLp2;
-  } else {
-    v.fltLp1 = rawSample;
-    v.fltLp2 = rawSample;
-  }
+  const float filtered = instApplyVoiceFilterOnly(v, er, rawSample);
   return filtered * (er.ampAmt * v.ampEnv) * voiceGain;
 }
 
 static inline void instApplyVoiceStereoFilterAndAmpWithRates(FmVoice &v, const FmInstEnvRates &er,
                                                              float rawL, float rawR, float voiceGain,
                                                              float &outL, float &outR) {
-  instUpdateVoiceSvfCoeffsFast(v, er);
-  float filtL = rawL;
-  float filtR = rawR;
-  if (v.svfAlpha < 0.999f) {
-    const float alpha = v.svfAlpha;
-    const float fbG = v.svfFbG;
-
-    const float fbL = fbG * (v.fltLp1 - v.fltLp2);
-    const float inL = softLimitVoiceSvf(rawL + fbL);
-    v.fltLp1 += alpha * (inL - v.fltLp1);
-    v.fltLp2 += alpha * (v.fltLp1 - v.fltLp2);
-    filtL = v.fltLp2;
-
-    if (rawR == rawL) {
-      v.opPrev[0] = v.fltLp1;
-      v.opPrev[1] = v.fltLp2;
-      filtR = filtL;
-    } else {
-      const float fbR = fbG * (v.opPrev[0] - v.opPrev[1]);
-      const float inR = softLimitVoiceSvf(rawR + fbR);
-      v.opPrev[0] += alpha * (inR - v.opPrev[0]);
-      v.opPrev[1] += alpha * (v.opPrev[0] - v.opPrev[1]);
-      filtR = v.opPrev[1];
-    }
-  } else {
-    v.fltLp1 = rawL;
-    v.fltLp2 = rawL;
-    v.opPrev[0] = rawR;
-    v.opPrev[1] = rawR;
-  }
-
+  float filtL = 0.0f, filtR = 0.0f;
+  instApplyVoiceStereoFilterOnly(v, er, rawL, rawR, filtL, filtR);
   const float g = (er.ampAmt * v.ampEnv) * voiceGain;
   outL = filtL * g;
   outR = filtR * g;
@@ -377,6 +393,13 @@ uint8_t instGetTape(int instIdx);
 void instSetTape(int instIdx, int pct);
 uint8_t instGetComp(int instIdx);
 void instSetComp(int instIdx, int pct);
+InstFilterParams instGetFilter(int instIdx);
+uint8_t instGetFilterType(int instIdx);
+void instSetFilterType(int instIdx, int type);
+uint8_t instGetFilterCutoff(int instIdx);
+void instSetFilterCutoff(int instIdx, int cutoff);
+uint8_t instGetFilterRes(int instIdx);
+void instSetFilterRes(int instIdx, int res);
 
 // Real-time MIDI / Note control (ISR-safe & loop-safe via lock-free SynthEvent queue)
 bool fmSynthNoteOn(int instIdx, uint8_t note, uint8_t velocity, uint8_t sampleOffset = 0,

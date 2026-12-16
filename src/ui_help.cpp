@@ -117,6 +117,7 @@ PROGMEM static const char HELP_BODY_INSTRUMENT[] =
     "2|keys C2..B5 (C4 = 60), SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)\n"
     "1|NOISE TEXTURE DRONE\n"
     "1|SOUNDFONT\n"
+    "0|FILTER section: LP/HP type, CUT (0 closed..100 open), and RES (0..100)\n"
     "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n";
 
 PROGMEM static const char HELP_TITLE_CHORD_INPUT[] = "CHORD/NOTE INPUT";

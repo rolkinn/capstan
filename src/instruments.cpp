@@ -23,6 +23,9 @@ namespace looper {
 // 1024-point sine lookup table in compile-time PROGMEM Flash (saves 4,096 B RAM2)
 PROGMEM extern constexpr SinLutTable sinLut{};
 
+// 129-point prewarped TPT SVF integrator gain LUT (18 Hz .. 18 kHz) in PROGMEM Flash
+PROGMEM static constexpr SvfGLutTable svfGLut{};
+
 // Post-Drive Instrument Output Level table (0..100, unity 80, 0.3 dB/step, +6.0 dB at 100) in PROGMEM
 PROGMEM static const float INST_LEVEL_LUT[VOLUME_MAX + 1] = {
   0.0f, 0.0653131f, 0.0676083f, 0.0699842f, 0.0724436f, 0.0749894f, 0.0776247f, 0.0803526f,
@@ -86,11 +89,13 @@ static volatile uint32_t synthEvTail = 0;
 static FmPatch patches[NUM_INSTRUMENTS];
 static uint8_t instTapePct[NUM_INSTRUMENTS] = {};
 static uint8_t instCompPct[NUM_INSTRUMENTS] = {};
+static InstFilterParams instFilter[NUM_INSTRUMENTS];
 
 // Copy/Paste clipboard for Instruments page
 DMAMEM static FmPatch clipboardPatch;
 static uint8_t clipboardTapePct = 0;
 static uint8_t clipboardCompPct = 0;
+static InstFilterParams clipboardFilter;
 static bool clipboardValid = false;
 
 // Per-instrument runtime state (pitch bend, CC, telemetry) and cached envelope rates
@@ -175,6 +180,7 @@ static int8_t instPreviewSysSlot = -1;
 static FmPatch instPreviewBackupPatch = {};
 static uint8_t instPreviewBackupTape = 0;
 static uint8_t instPreviewBackupComp = 0;
+static InstFilterParams instPreviewBackupFilter = {};
 static MidiCcMapEntry instPreviewBackupMap[INST_MIDI_MAP_TOTAL_SLOTS] = {};
 static char instPreviewLoadedPath[144] = "";
 static volatile bool instPreviewCursorReady = false;
@@ -238,6 +244,132 @@ __attribute__((noinline)) float softLimitVoiceSvfSlow(float x) {
   float u = ax - 1.8f;
   float y = 1.8f + (W * u) / (W + u);
   return (x >= 0.0f) ? y : -y;
+}
+
+// Shared control-rate TPT SVF coefficient update (runs every 8 samples = 5.51 kHz per active voice)
+__attribute__((noinline, optimize("Os"))) void instUpdateVoiceSvfCoeffsSlow(FmVoice &v, const FmInstEnvRates &er) {
+  float fltMod = instEffectiveFltMod(er.fltAmt, v.fltEnv);
+  if (fltMod < 0.0f) fltMod = 0.0f;
+  else if (fltMod > 1.0f) fltMod = 1.0f;
+  const float effOpen = er.svfCutNorm * fltMod;
+
+  if (effOpen <= 0.0001f) {
+    v.svfMode = 3u;
+    v.svfTaperQ8 = 0u;
+    return;
+  }
+  if (er.lastFilter.res == 0u && effOpen >= 0.995f) {
+    v.svfMode = 0u;
+    v.svfTaperQ8 = 255u;
+    return;
+  }
+
+  if (effOpen < 0.02f) {
+    int q = (int)(effOpen * (255.0f / 0.02f) + 0.5f);
+    v.svfTaperQ8 = (uint8_t)constrain(q, 1, 254);
+  } else {
+    v.svfTaperQ8 = 255u;
+  }
+
+  // Option A: effOpen == 1.0 is completely open for both LP (high Hz) and HP (low Hz)
+  const float freqNorm = (er.fltType == (uint8_t)InstFilterType::HighPass)
+                             ? (1.0f - effOpen)
+                             : effOpen;
+  const float pos = freqNorm * (float)SVF_G_LUT_STEPS;
+  const uint32_t idx = min((uint32_t)pos, SVF_G_LUT_STEPS - 1u);
+  const float frac = pos - (float)idx;
+  const float g0 = svfGLut.v[idx];
+  const float g = g0 + frac * (svfGLut.v[idx + 1u] - g0);
+
+  const float a1 = 1.0f / (1.0f + g * (g + er.svfK));
+  const float a2 = g * a1;
+  v.svfA1 = a1;
+  v.svfA2 = a2;
+  v.svfA3 = g * a2;
+  v.svfMode = (er.fltType == (uint8_t)InstFilterType::HighPass) ? 2u : 1u;
+}
+
+static inline void instUpdateVoiceSvfCoeffsFast(FmVoice &v, const FmInstEnvRates &er) {
+  if (er.svfStaticBypass) {
+    v.svfMode = 0u;
+    return;
+  }
+  if ((v.svfSubPhase++ & 7u) == 0u) {
+    instUpdateVoiceSvfCoeffsSlow(v, er);
+  }
+}
+
+static __attribute__((noinline)) float instStepVoiceTptSvfChan(float x, float a1, float a2, float a3,
+                                                               float k, uint8_t mode,
+                                                               float &s1, float &s2) {
+  const float v3 = x - s2;
+  const float v1 = softLimitVoiceSvf(a1 * s1 + a2 * v3);
+  const float v2 = s2 + a2 * s1 + a3 * v3;
+  s1 = (v1 + v1) - s1;
+  s2 = (v2 + v2) - s2;
+  return (mode == 2u) ? (x - k * v1 - v2) : v2;
+}
+
+__attribute__((noinline)) float instApplyVoiceFilterActive(FmVoice &v, const FmInstEnvRates &er, float rawSample) {
+  instUpdateVoiceSvfCoeffsFast(v, er);
+  const uint8_t mode = v.svfMode;
+  if (mode == 0u) {
+    v.fltLp1 = 0.0f;
+    v.fltLp2 = 0.0f;
+    return rawSample;
+  }
+  if (mode == 3u) {
+    v.fltLp1 *= 0.95f;
+    v.fltLp2 *= 0.95f;
+    return 0.0f;
+  }
+  float out = instStepVoiceTptSvfChan(rawSample, v.svfA1, v.svfA2, v.svfA3,
+                                      er.svfK, mode, v.fltLp1, v.fltLp2) * er.svfQComp;
+  if (__builtin_expect(v.svfTaperQ8 < 255u, 0)) {
+    out *= (float)v.svfTaperQ8 * (1.0f / 255.0f);
+  }
+  return out;
+}
+
+__attribute__((noinline)) void instApplyVoiceStereoFilterActive(FmVoice &v, const FmInstEnvRates &er,
+                                                                float rawL, float rawR,
+                                                                float &filtL, float &filtR) {
+  instUpdateVoiceSvfCoeffsFast(v, er);
+  const uint8_t mode = v.svfMode;
+  if (mode == 0u) {
+    v.fltLp1 = 0.0f;
+    v.fltLp2 = 0.0f;
+    v.opPrev[0] = 0.0f;
+    v.opPrev[1] = 0.0f;
+    filtL = rawL;
+    filtR = rawR;
+    return;
+  }
+  if (mode == 3u) {
+    v.fltLp1 *= 0.95f;
+    v.fltLp2 *= 0.95f;
+    v.opPrev[0] *= 0.95f;
+    v.opPrev[1] *= 0.95f;
+    filtL = 0.0f;
+    filtR = 0.0f;
+    return;
+  }
+  const float a1 = v.svfA1;
+  const float a2 = v.svfA2;
+  const float a3 = v.svfA3;
+  const float k  = er.svfK;
+  float gComp = er.svfQComp;
+  if (__builtin_expect(v.svfTaperQ8 < 255u, 0)) {
+    gComp *= (float)v.svfTaperQ8 * (1.0f / 255.0f);
+  }
+  filtL = instStepVoiceTptSvfChan(rawL, a1, a2, a3, k, mode, v.fltLp1, v.fltLp2) * gComp;
+  if (rawR == rawL) {
+    v.opPrev[0] = v.fltLp1;
+    v.opPrev[1] = v.fltLp2;
+    filtR = filtL;
+  } else {
+    filtR = instStepVoiceTptSvfChan(rawR, a1, a2, a3, k, mode, v.opPrev[0], v.opPrev[1]) * gComp;
+  }
 }
 
 const FmVoice *fmSynthVoiceAt(int voiceIdx) {
@@ -305,6 +437,44 @@ FLASHMEM bool fmSynthIsSlotEmpty(int instIdx) {
 
 static void refreshInstEnvelopeRates(int instIdx, const FmPatch &p);
 
+FLASHMEM InstFilterParams instGetFilter(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return defaultInstFilterParams();
+  return instFilter[instIdx];
+}
+
+FLASHMEM uint8_t instGetFilterType(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return (uint8_t)InstFilterType::LowPass;
+  return instFilter[instIdx].type;
+}
+
+FLASHMEM void instSetFilterType(int instIdx, int type) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  instFilter[instIdx].type = (uint8_t)constrain(type, 0, NUM_INST_FILTER_TYPES - 1);
+  refreshInstEnvelopeRates(instIdx, patches[instIdx]);
+}
+
+FLASHMEM uint8_t instGetFilterCutoff(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return INST_FILTER_DEF_CUT;
+  return instFilter[instIdx].cutoff;
+}
+
+FLASHMEM void instSetFilterCutoff(int instIdx, int cutoff) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  instFilter[instIdx].cutoff = (uint8_t)constrain(cutoff, 0, (int)INST_FILTER_CUT_MAX);
+  refreshInstEnvelopeRates(instIdx, patches[instIdx]);
+}
+
+FLASHMEM uint8_t instGetFilterRes(int instIdx) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return INST_FILTER_DEF_RES;
+  return instFilter[instIdx].res;
+}
+
+FLASHMEM void instSetFilterRes(int instIdx, int res) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  instFilter[instIdx].res = (uint8_t)constrain(res, 0, (int)INST_FILTER_RES_MAX);
+  refreshInstEnvelopeRates(instIdx, patches[instIdx]);
+}
+
 static inline void syncInstCurLevel(int instIdx) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
   int lvl = constrain(instPatchLevel(patches[instIdx]), 0, (int)VOLUME_MAX);
@@ -341,6 +511,7 @@ FLASHMEM void fmSynthResetToDefault(int instIdx, bool keepName) {
   }
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
+  instFilter[instIdx] = defaultInstFilterForType(curType);
   instInsertTailBlocks[instIdx] = 0;
   tailFxInstMask &= (uint8_t)~(1u << instIdx);
   resetInstDriveState(instIdx);
@@ -359,6 +530,7 @@ FLASHMEM void fmSynthCreateInSlot(int instIdx, InstType type) {
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
   const InstEngineOps *ops = instEngineForType(type);
+  instFilter[instIdx] = ops ? defaultInstFilterForType(ops->type) : defaultInstFilterParams();
   if (ops) {
     const FmPatch &src = ops->defaultPatch();
     memcpy(&patches[instIdx], &src, sizeof(FmPatch));
@@ -383,6 +555,7 @@ FLASHMEM void fmSynthDeleteSlot(int instIdx) {
   instMidiMapClearInst(instIdx);
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
+  instFilter[instIdx] = defaultInstFilterParams();
   memset(&patches[instIdx], 0, sizeof(FmPatch));
   patches[instIdx].type = (uint8_t)InstType::None;
   instCurLevel[instIdx] = 1.0f;
@@ -395,6 +568,7 @@ FLASHMEM bool fmSynthCopySlot(int instIdx) {
   clipboardPatch = patches[instIdx];
   clipboardTapePct = instTapePct[instIdx];
   clipboardCompPct = instCompPct[instIdx];
+  clipboardFilter = instFilter[instIdx];
   samplerCopySlot(instIdx);
   sf2CopySlot(instIdx);
   instMidiMapCopyInst(instIdx);
@@ -410,6 +584,7 @@ FLASHMEM bool fmSynthPasteSlot(int instIdx) {
   patches[instIdx] = clipboardPatch;
   instTapePct[instIdx] = clipboardTapePct;
   instCompPct[instIdx] = clipboardCompPct;
+  instFilter[instIdx] = clipboardFilter;
   syncInstSlotInsertParams(instIdx, instTapePct[instIdx], instCompPct[instIdx]);
   syncInstCurLevel(instIdx);
   samplerPasteSlot(instIdx);
@@ -473,16 +648,19 @@ FLASHMEM void fmSynthResetAll() {
   chokedVoiceMask = 0;
   clipboardTapePct = 0;
   clipboardCompPct = 0;
+  clipboardFilter = defaultInstFilterParams();
   clipboardValid = false;
   for (int i = 0; i < NUM_INSTRUMENTS; i++) {
     memset(&patches[i], 0, sizeof(FmPatch));
     patches[i].type = (uint8_t)InstType::None;
+    instFilter[i] = defaultInstFilterParams();
     instRt[i].pitchBendRatio = 1.0f;
     instRt[i].modWheelBoost = 0.0f;
     instRt[i].sustainPedal = false;
     instCurLevel[i] = 1.0f;
     memset(&instEnvRates[i].lastAmp, 0xFF, sizeof(InstEnvParams));
     memset(&instEnvRates[i].lastFlt, 0xFF, sizeof(InstEnvParams));
+    instEnvRates[i].lastFilter = { 0xFFu, 0xFFu, 0xFFu };
   }
 }
 
@@ -530,7 +708,8 @@ FLASHMEM static float decayMultiplierForParam127(uint8_t param) {
 }
 
 FLASHMEM __attribute__((noinline)) static void refreshInstEnvelopeRates(int instIdx, const FmPatch &p) {
-  FmInstEnvRates &er = instEnvRates[constrain(instIdx, 0, NUM_INSTRUMENTS - 1)];
+  const int slot = constrain(instIdx, 0, NUM_INSTRUMENTS - 1);
+  FmInstEnvRates &er = instEnvRates[slot];
   constexpr float invMax = 1.0f / (float)INST_ENV_MAX;
   if (memcmp(&er.lastAmp, &p.amp, sizeof(InstEnvParams)) != 0) {
     er.lastAmp   = p.amp;
@@ -540,13 +719,27 @@ FLASHMEM __attribute__((noinline)) static void refreshInstEnvelopeRates(int inst
     er.ampSusLvl = constrain((int)p.amp.sustain, 0, (int)INST_ENV_MAX) * invMax;
     er.ampRelMul = decayMultiplierForParam127(p.amp.release);
   }
-  if (memcmp(&er.lastFlt, &p.flt, sizeof(InstEnvParams)) != 0) {
+  const bool fltEnvChanged = (memcmp(&er.lastFlt, &p.flt, sizeof(InstEnvParams)) != 0);
+  if (fltEnvChanged) {
     er.lastFlt   = p.flt;
     er.fltAmt    = constrain((int)p.flt.amt, 0, (int)INST_ENV_MAX) * invMax;
     er.fltAtkInc = attackIncrementForParam127(p.flt.attack);
     er.fltDecMul = decayMultiplierForParam127(p.flt.decay);
     er.fltSusLvl = constrain((int)p.flt.sustain, 0, (int)INST_ENV_MAX) * invMax;
     er.fltRelMul = decayMultiplierForParam127(p.flt.release);
+  }
+  const InstFilterParams &fltCfg = instFilter[slot];
+  if (fltEnvChanged || memcmp(&er.lastFilter, &fltCfg, sizeof(InstFilterParams)) != 0) {
+    er.lastFilter = fltCfg;
+    er.fltType    = (fltCfg.type == (uint8_t)InstFilterType::HighPass) ? 1u : 0u;
+    er.svfCutNorm = constrain((int)fltCfg.cutoff, 0, (int)INST_FILTER_CUT_MAX) * 0.01f;
+    er.svfK       = instFilterDampingK(fltCfg.res);
+    er.svfQComp   = instFilterQComp(fltCfg.res);
+    er.fltEnvModActive = ((p.flt.amt > 0u) &&
+                          (p.flt.attack > 0u || p.flt.sustain < INST_ENV_MAX || p.flt.release < INST_ENV_MAX))
+                             ? 1u
+                             : 0u;
+    er.svfStaticBypass = (fltCfg.cutoff >= INST_FILTER_CUT_MAX && fltCfg.res == 0u && p.flt.amt == 0u) ? 1u : 0u;
   }
 }
 
@@ -692,7 +885,8 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
 
   const FmInstEnvRates &erCheck = instEnvRates[instIdx];
   if (memcmp(&erCheck.lastAmp, &p.amp, sizeof(InstEnvParams)) != 0 ||
-      memcmp(&erCheck.lastFlt, &p.flt, sizeof(InstEnvParams)) != 0) {
+      memcmp(&erCheck.lastFlt, &p.flt, sizeof(InstEnvParams)) != 0 ||
+      memcmp(&erCheck.lastFilter, &instFilter[instIdx], sizeof(InstFilterParams)) != 0) {
     refreshInstEnvelopeRates(instIdx, p);
   }
 
@@ -847,8 +1041,9 @@ static void applyNoteOnInIsr(int instIdx, uint8_t note, uint8_t velocity,
   v.age = ++voiceCounter;
   v.baseStep = bStep;
   v.velScale = vScale;
-  v.fltAmt = instEnvRates[instIdx].fltAmt;
   v.svfSubPhase = 0;
+  v.svfMode = 0;
+  v.svfTaperQ8 = 255;
 
   v.ampStage = EnvStage::Attack;
   v.fltStage = EnvStage::Attack;
@@ -2113,6 +2308,24 @@ struct DiskSingleInstFxExtChunk {
   uint8_t comp;
 };
 
+struct DiskInstFilterExtChunk {
+  char magic[4];      // "IFL1"
+  uint16_t version;   // 1
+  uint16_t count;     // NUM_INSTRUMENTS (8)
+  uint8_t type[NUM_INSTRUMENTS];
+  uint8_t cutoff[NUM_INSTRUMENTS];
+  uint8_t res[NUM_INSTRUMENTS];
+};
+
+struct DiskSingleInstFilterExtChunk {
+  char magic[4];      // "IF1L"
+  uint16_t version;   // 1
+  uint8_t type;
+  uint8_t cutoff;
+  uint8_t res;
+  uint8_t reserved;
+};
+
 FLASHMEM bool fmSynthSaveSong(FsFile &f) {
   if (!f.isOpen()) return false;
   // Stage in RAM1 stack struct for DMA_SDIO cache safety
@@ -2140,6 +2353,16 @@ FLASHMEM bool fmSynthSaveSong(FsFile &f) {
   if (!samplerSave6PadSongData(f)) return false;
   if (!samplerSaveRandomSongData(f)) return false;
   if (!samplerSaveChokeSongData(f)) return false;
+  DiskInstFilterExtChunk fltExt{};
+  memcpy(fltExt.magic, "IFL1", 4);
+  fltExt.version = 1;
+  fltExt.count = NUM_INSTRUMENTS;
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    fltExt.type[i]   = instFilter[i].type;
+    fltExt.cutoff[i] = instFilter[i].cutoff;
+    fltExt.res[i]    = instFilter[i].res;
+  }
+  if (f.write(&fltExt, sizeof(fltExt)) != (int)sizeof(fltExt)) return false;
   f.truncate();
   f.sync();
   return true;
@@ -2149,6 +2372,9 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
   instMidiMapResetAll();
   memset(instTapePct, 0, sizeof(instTapePct));
   memset(instCompPct, 0, sizeof(instCompPct));
+  for (int i = 0; i < NUM_INSTRUMENTS; i++) {
+    instFilter[i] = defaultInstFilterParams();
+  }
   if (!f.isOpen() || !f.seekSet(0)) return false;
   DiskInstFile df{};
   int rd = f.read(&df, sizeof(df));
@@ -2181,6 +2407,20 @@ FLASHMEM bool fmSynthLoadSong(FsFile &f) {
     samplerLoad6PadSongData(f);
     samplerLoadRandomSongData(f);
     samplerLoadChokeSongData(f);
+    uint64_t posBeforeFlt = f.curPosition();
+    DiskInstFilterExtChunk fltExt{};
+    int fltRd = f.read(&fltExt, sizeof(fltExt));
+    if (fltRd == (int)sizeof(fltExt) && memcmp(fltExt.magic, "IFL1", 4) == 0 && fltExt.version == 1) {
+      int fn = min((int)fltExt.count, NUM_INSTRUMENTS);
+      for (int i = 0; i < fn; i++) {
+        instFilter[i].type   = (uint8_t)constrain((int)fltExt.type[i],   0, NUM_INST_FILTER_TYPES - 1);
+        instFilter[i].cutoff = (uint8_t)constrain((int)fltExt.cutoff[i], 0, (int)INST_FILTER_CUT_MAX);
+        instFilter[i].res    = (uint8_t)constrain((int)fltExt.res[i],    0, (int)INST_FILTER_RES_MAX);
+        refreshInstEnvelopeRates(i, patches[i]);
+      }
+    } else if (fltRd > 0) {
+      f.seekSet(posBeforeFlt);
+    }
     return true;
   }
   if (df.version == 2) {
@@ -2266,6 +2506,16 @@ FLASHMEM static bool saveInstrumentFileToPath(int instIdx, const char *fullPath,
   }
   if (ok) {
     ok = samplerSaveChokeSingleInstData(f, instIdx);
+  }
+  if (ok) {
+    DiskSingleInstFilterExtChunk fltExt{};
+    memcpy(fltExt.magic, "IF1L", 4);
+    fltExt.version  = 1;
+    fltExt.type     = instFilter[instIdx].type;
+    fltExt.cutoff   = instFilter[instIdx].cutoff;
+    fltExt.res      = instFilter[instIdx].res;
+    fltExt.reserved = 0;
+    ok = (f.write(&fltExt, sizeof(fltExt)) == (int)sizeof(fltExt));
   }
   f.truncate();
   f.sync();
@@ -2435,6 +2685,7 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
   resetInstDriveState(instIdx);
   instTapePct[instIdx] = 0;
   instCompPct[instIdx] = 0;
+  instFilter[instIdx] = defaultInstFilterParams();
   patches[instIdx] = sid.patch;
   validateAndClampPatch(patches[instIdx], instIdx);
   syncInstCurLevel(instIdx);
@@ -2463,6 +2714,17 @@ FLASHMEM bool fmSynthLoadInstrumentFile(int instIdx, const char *fullPath) {
     samplerLoad6PadSingleInstData(f, instIdx);
     samplerLoadRandomSingleInstData(f, instIdx);
     samplerLoadChokeSingleInstData(f, instIdx);
+  }
+  uint64_t posBeforeFlt = f.curPosition();
+  DiskSingleInstFilterExtChunk fltExt{};
+  int fltRd = f.read(&fltExt, sizeof(fltExt));
+  if (fltRd == (int)sizeof(fltExt) && memcmp(fltExt.magic, "IF1L", 4) == 0 && fltExt.version == 1) {
+    instFilter[instIdx].type   = (uint8_t)constrain((int)fltExt.type,   0, NUM_INST_FILTER_TYPES - 1);
+    instFilter[instIdx].cutoff = (uint8_t)constrain((int)fltExt.cutoff, 0, (int)INST_FILTER_CUT_MAX);
+    instFilter[instIdx].res    = (uint8_t)constrain((int)fltExt.res,    0, (int)INST_FILTER_RES_MAX);
+    refreshInstEnvelopeRates(instIdx, patches[instIdx]);
+  } else if (fltRd > 0) {
+    f.seekSet(posBeforeFlt);
   }
   f.close();
   return true;
@@ -2667,6 +2929,7 @@ FLASHMEM static bool instPreviewCaptureBackup(int slot) {
     instPreviewBackupPatch = patches[slot];
     instPreviewBackupTape = instTapePct[slot];
     instPreviewBackupComp = instCompPct[slot];
+    instPreviewBackupFilter = instFilter[slot];
     instMidiMapSnapshotInst(slot, instPreviewBackupMap);
     instPreviewBackupOnSd = false;
   }
@@ -2732,6 +2995,7 @@ FLASHMEM void instPreviewCancelAndRestore() {
         syncInstCurLevel(slot);
         instTapePct[slot] = instPreviewBackupTape;
         instCompPct[slot] = instPreviewBackupComp;
+        instFilter[slot] = instPreviewBackupFilter;
         syncInstSlotInsertParams(slot, instTapePct[slot], instCompPct[slot]);
         instMidiMapRestoreInst(slot, instPreviewBackupMap);
         fmSynthRefreshEnvelopeRates(slot);

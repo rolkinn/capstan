@@ -254,7 +254,7 @@ FLASHMEM int instGenBaseRow() {
 }
 
 FLASHMEM int instEditRowCount() {
-  return instGenBaseRow() + 4;
+  return instGenBaseRow() + INST_GEN_ROW_COUNT;
 }
 
 FLASHMEM int fmRowColCount(int row) {
@@ -265,11 +265,14 @@ FLASHMEM int fmRowColCount(int row) {
     return INST_HDR_COL_COUNT;
   }
   const int genBase = instGenBaseRow();
-  if (row == genBase + 3) {
+  if (row == genBase + INST_GEN_OFF_LEVEL) {
     return 1;
   }
-  if (row == genBase + 2) {
+  if (row == genBase + INST_GEN_OFF_FX) {
     return INST_FX_COUNT;
+  }
+  if (row == genBase + INST_GEN_OFF_FILTER) {
+    return INST_FLT_COL_COUNT;
   }
   if (row >= genBase) {
     return INST_ENV_COUNT;
@@ -344,14 +347,14 @@ FLASHMEM void syncInstEditScroll() {
       instEditScroll = 0;
       return;
     }
-    int genIdx = fmEditRow - SMP_ROW_AMP; // 0..3 (AMP, FLT, FX, LEVEL)
+    int genIdx = fmEditRow - SMP_ROW_AMP; // 0..4 (AMP, FILTER, FLT, FX, LEVEL)
     int genScroll = max(0, instEditScroll - 1);
     if (genIdx < genScroll) {
       genScroll = genIdx;
     } else if (genIdx >= genScroll + 3) {
       genScroll = genIdx - 3 + 1;
     }
-    instEditScroll = 1 + constrain(genScroll, 0, 1);
+    instEditScroll = 1 + constrain(genScroll, 0, INST_GEN_ROW_COUNT - 3);
     return;
   }
   if (iType == InstType::Fm2Op) {

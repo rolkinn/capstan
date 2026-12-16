@@ -721,19 +721,33 @@ def verify_dma_and_storage_source_invariants():
         and "syncInstEditScroll()" in page_inst_edit_cpp
         and "instGenBaseRow()" in page_inst_edit_cpp
         and "INST_FX_COUNT  = 7" in instruments_h
-        and all(lbl in page_inst_edit_cpp for lbl in ('"AMT"', '"ATK"', '"DEC"', '"SUS"', '"REL"', '"DRV"', '"CHOR"', '"DLAY"', '"D.FB"', '"RVRB"', '"TAPE"', '"COMP"'))
+        and "sizeof(FmVoice) == 76" in instruments_h
+        and "InstFilterParams" in instruments_h
+        and all(lbl in page_inst_edit_cpp for lbl in ('"FILTER"', '"TYPE"', '"CUT"', '"RES"', '"AMT"', '"ATK"', '"DEC"', '"SUS"', '"REL"', '"DRV"', '"CHOR"', '"DLAY"', '"D.FB"', '"RVRB"', '"TAPE"', '"COMP"'))
         and "instGetTape(" in instruments_cpp
         and "instSetTape(" in instruments_cpp
         and "instGetComp(" in instruments_cpp
         and "instSetComp(" in instruments_cpp
+        and "instGetFilter(" in instruments_cpp
+        and "defaultInstFilterForType(" in instruments_h
+        and "defaultInstFilterForType(" in instruments_cpp
+        and "defaultInstFilterForType(" in page_inst_edit_cpp
+        and "instSetFilterType(" in instruments_cpp
+        and "instSetFilterCutoff(" in instruments_cpp
+        and "instSetFilterRes(" in instruments_cpp
         and '"IFX1"' in instruments_cpp
         and '"IF1X"' in instruments_cpp
+        and '"IFL1"' in instruments_cpp
+        and '"IF1L"' in instruments_cpp
+        and '"FLT TYPE"' in midi_map_cpp
+        and '"FLT CUT"' in midi_map_cpp
+        and '"FLT RES"' in midi_map_cpp
         and '"FX TAPE"' in midi_map_cpp
         and '"FX COMP"' in midi_map_cpp
         and "instNeedsSharedAuxSend(" in master_fx_cpp
         and "processInstDriveSample(" in master_fx_cpp
         and "processInstFxSample(" in master_fx_cpp,
-        "Instrument Editor merges Specific & General controls into one scrollable page (no OPT double-tap toggle) with 8-voice polyphony/inst (32 global), AMP/FLT, and 7-slot FX (DRV->CHOR->DLAY->RVRB->TAPE->COMP)",
+        "Instrument Editor merges Specific & General controls into one scrollable page (no OPT double-tap toggle) with 8-voice polyphony/inst (32 global), AMP/FILTER(LP|HP,CUT,RES)/FLT, and 7-slot FX (DRV->CHOR->DLAY->RVRB->TAPE->COMP)",
     )
 
     # 1q. Sampler Instrument (4-Octave C2..B5 Keyboard, PRESS: STOP/ONCE/REP/REPTHRU, SD WAV Browser & Streaming)
@@ -865,7 +879,7 @@ def verify_dma_and_storage_source_invariants():
         and "NUM_ND_NOISE_TYPES = 6" in inst_nd_h
         and "NUM_ND_TRIG_MODES = 3" in inst_nd_h
         and "NUM_ND_CRACKLE_TYPES = 4" in inst_nd_h
-        and all(sec in inst_nd_cpp for sec in ('"NOISE DRONE"', '"NTD"', '"DRONE OSC"', '"NOISE BED"', '"CRACKLE & MOD"', 'outLabel = "PAN";', "ND_DEFAULT_PATCH", "NdWave::Grind", "{127, 17, 60, 127, 90}", "{0, 0, 0, 0, 0}"))
+        and all(sec in inst_nd_cpp for sec in ('"NOISE DRONE"', '"NTD"', '"DRONE OSC"', '"NOISE BED"', '"CRACKLE & MOD"', 'outLabel = "PAN";', "ND_DEFAULT_PATCH", "NdWave::SubSaw", "{127, 22, 50, 108, 52}", "{0, 0, 0, 0, 0}"))
         and "instNoiseDroneEngine()" in inst_nd_cpp
         and '"NOISE TEXTURE DRONE"' in page_inst_type_cpp,
         "Noise Texture Drone instrument defines 3 sections (DRONE OSC, NOISE BED, CRACKLE & MOD), PAN control, Gate/Latch/Auto triggers, and default patch",

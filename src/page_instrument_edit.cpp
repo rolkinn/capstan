@@ -276,6 +276,10 @@ PROGMEM static const char ENV_COL_LABELS[INST_ENV_COUNT][4] = {
   "AMT", "ATK", "DEC", "SUS", "REL"
 };
 
+PROGMEM static const char FILTER_COL_LABELS[INST_FLT_COL_COUNT][5] = {
+  "TYPE", "CUT", "RES"
+};
+
 PROGMEM static const char FX_COL_LABELS[INST_FX_COUNT][5] = {
   "DRV", "CHOR", "DLAY", "D.FB", "RVRB", "TAPE", "COMP"
 };
@@ -1688,7 +1692,7 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
   const int cellH   = SY(34);
   const int genBase = instGenBaseRow();
 
-  if (rowIdx == genBase) {
+  if (rowIdx == genBase + INST_GEN_OFF_AMP) {
     drawSectionTitle(slotIdx, titleY, titleH, "AMP: ENVELOPE", COLOR_PLAY, forceFull);
     for (int c = 0; c < INST_ENV_COUNT; c++) {
       int x = SX(6) + c * SX(62);
@@ -1703,7 +1707,37 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
     return;
   }
 
-  if (rowIdx == genBase + 1) {
+  if (rowIdx == genBase + INST_GEN_OFF_FILTER) {
+    const int instIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
+    const InstFilterParams flt = instGetFilter(instIdx);
+    drawSectionTitle(slotIdx, titleY, titleH, "FILTER", COLOR_MIDI, forceFull);
+    for (int c = 0; c < INST_FLT_COL_COUNT; c++) {
+      int x = SX(6) + c * SX(104);
+      int w = SX(100);
+      int gapW = (c + 1 < INST_FLT_COL_COUNT) ? SX(4) : 0;
+      char val[12];
+      int barV = 0;
+      int barMax = 100;
+      if (c == INST_FLT_COL_TYPE) {
+        snprintf(val, sizeof(val), "%s", (flt.type == (uint8_t)InstFilterType::HighPass) ? "HP" : "LP");
+        barV = (int)flt.type + 1;
+        barMax = NUM_INST_FILTER_TYPES;
+      } else if (c == INST_FLT_COL_CUT) {
+        snprintf(val, sizeof(val), "%u", (unsigned)flt.cutoff);
+        barV = (int)flt.cutoff;
+        barMax = (int)INST_FILTER_CUT_MAX;
+      } else {
+        snprintf(val, sizeof(val), "%u", (unsigned)flt.res);
+        barV = (int)flt.res;
+        barMax = (int)INST_FILTER_RES_MAX;
+      }
+      drawFmParamCell(cacheSlot, rowIdx, c, x, cellY, w, cellH, gapW,
+                      FILTER_COL_LABELS[c], val, barV, barMax, COLOR_MIDI, forceFull);
+    }
+    return;
+  }
+
+  if (rowIdx == genBase + INST_GEN_OFF_FLT_ENV) {
     drawSectionTitle(slotIdx, titleY, titleH, "FLT: ENVELOPE", COLOR_PUNCH, forceFull);
     for (int c = 0; c < INST_ENV_COUNT; c++) {
       int x = SX(6) + c * SX(62);
@@ -1718,7 +1752,7 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
     return;
   }
 
-  if (rowIdx == genBase + 2) {
+  if (rowIdx == genBase + INST_GEN_OFF_FX) {
     const int instIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
     drawSectionTitle(slotIdx, titleY, titleH, "FX: INSTRUMENT EFFECTS", ACCENT, forceFull);
     for (int c = 0; c < INST_FX_COUNT; c++) {
@@ -1736,7 +1770,7 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
     return;
   }
 
-  if (rowIdx == genBase + 3) {
+  if (rowIdx == genBase + INST_GEN_OFF_LEVEL) {
     drawSectionTitle(slotIdx, titleY, titleH, "OUT: OUTPUT LEVEL", COLOR_WARN, forceFull);
     int lvl = instPatchLevel(p);
     char val[12];
@@ -2507,22 +2541,34 @@ FLASHMEM static void instEditOnOptAdjust(int dx, int dy, int delta) {
     if (dx != 0) {
       fmEditCol = constrain(fmEditCol + dx, 0, INST_HDR_COL_COUNT - 1);
     }
-  } else if (fmEditRow == genBase) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_AMP) {
     int cur = (int)getEnvField(p.amp, fmEditCol);
     setEnvField(p.amp, fmEditCol, (uint8_t)constrain(cur + step, 0, (int)INST_ENV_MAX));
+    fmSynthRefreshEnvelopeRates(instIdx);
     if (iType == InstType::SoundFont && fmEditCol != INST_ENV_AMT) {
       sf2RefreshLivePatchParams(instIdx);
     }
     saveSessionWhenIdle();
-  } else if (fmEditRow == genBase + 1) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FILTER) {
+    if (fmEditCol == INST_FLT_COL_TYPE) {
+      int nextType = ((int)instGetFilterType(instIdx) + delta + NUM_INST_FILTER_TYPES) % NUM_INST_FILTER_TYPES;
+      instSetFilterType(instIdx, nextType);
+    } else if (fmEditCol == INST_FLT_COL_CUT) {
+      instSetFilterCutoff(instIdx, (int)instGetFilterCutoff(instIdx) + step);
+    } else if (fmEditCol == INST_FLT_COL_RES) {
+      instSetFilterRes(instIdx, (int)instGetFilterRes(instIdx) + step);
+    }
+    saveSessionWhenIdle();
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FLT_ENV) {
     int cur = (int)getEnvField(p.flt, fmEditCol);
     setEnvField(p.flt, fmEditCol, (uint8_t)constrain(cur + step, 0, (int)INST_ENV_MAX));
+    fmSynthRefreshEnvelopeRates(instIdx);
     saveSessionWhenIdle();
-  } else if (fmEditRow == genBase + 2) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FX) {
     int cur = (int)getInstFxColVal(instIdx, p, fmEditCol);
     setInstFxColVal(instIdx, p, fmEditCol, (uint8_t)constrain(cur + step, 0, (int)INST_FX_MAX));
     saveSessionWhenIdle();
-  } else if (fmEditRow == genBase + 3) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_LEVEL) {
     int cur = (int)instPatchLevel(p);
     setInstPatchLevel(p, (uint8_t)constrain(cur + step, 0, (int)VOLUME_MAX));
     saveSessionWhenIdle();
@@ -2676,7 +2722,11 @@ FLASHMEM static void instEditOnEditPress(bool shiftHeld) {
     p.algorithm = (uint8_t)(((int)p.algorithm + 1) % NUM_FM_ALGOS);
     saveSessionWhenIdle();
     uiForceRedraw();
-  } else if (!shiftHeld && fmEditRow == instGenBaseRow() + 2 && fmEditCol == INST_FX_DFB) {
+  } else if (!shiftHeld && fmEditRow == instGenBaseRow() + INST_GEN_OFF_FILTER && fmEditCol == INST_FLT_COL_TYPE) {
+    instSetFilterType(instIdx, ((int)instGetFilterType(instIdx) + 1) % NUM_INST_FILTER_TYPES);
+    saveSessionWhenIdle();
+    uiForceRedraw();
+  } else if (!shiftHeld && fmEditRow == instGenBaseRow() + INST_GEN_OFF_FX && fmEditCol == INST_FX_DFB) {
     cycleDelaySubdiv(bpm);
     saveSessionWhenIdle();
     uiShowToast(delaySubdivToastLabel());
@@ -2710,14 +2760,25 @@ FLASHMEM static void instEditOnResetParam() {
   if (fmEditRow == FM_ROW_HEADER) {
     fmSynthResetToDefault(instIdx, true);
     uiShowToast("INST RESET");
-  } else if (fmEditRow == genBase) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_AMP) {
     setEnvField(p.amp, fmEditCol, getEnvField(def.amp, fmEditCol));
+    fmSynthRefreshEnvelopeRates(instIdx);
     if (iType == InstType::SoundFont && fmEditCol != INST_ENV_AMT) {
       sf2RefreshLivePatchParams(instIdx);
     }
-  } else if (fmEditRow == genBase + 1) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FILTER) {
+    const InstFilterParams defFlt = defaultInstFilterForType(iType);
+    if (fmEditCol == INST_FLT_COL_TYPE) {
+      instSetFilterType(instIdx, (int)defFlt.type);
+    } else if (fmEditCol == INST_FLT_COL_CUT) {
+      instSetFilterCutoff(instIdx, (int)defFlt.cutoff);
+    } else if (fmEditCol == INST_FLT_COL_RES) {
+      instSetFilterRes(instIdx, (int)defFlt.res);
+    }
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FLT_ENV) {
     setEnvField(p.flt, fmEditCol, getEnvField(def.flt, fmEditCol));
-  } else if (fmEditRow == genBase + 2) {
+    fmSynthRefreshEnvelopeRates(instIdx);
+  } else if (fmEditRow == genBase + INST_GEN_OFF_FX) {
     uint8_t defVal = (fmEditCol < INST_FX_TAPE) ? getInstFxColVal(instIdx, def, fmEditCol) : 0u;
     if (fmEditCol == INST_FX_DFB && getInstFxColVal(instIdx, p, fmEditCol) == defVal &&
         getDelaySubdiv() != DLY_SUBDIV_FREE) {
@@ -2726,7 +2787,7 @@ FLASHMEM static void instEditOnResetParam() {
     } else {
       setInstFxColVal(instIdx, p, fmEditCol, defVal);
     }
-  } else if (fmEditRow == genBase + 3) {
+  } else if (fmEditRow == genBase + INST_GEN_OFF_LEVEL) {
     setInstPatchLevel(p, instPatchLevel(def));
   } else if (iType == InstType::Sampler) {
     if (fmEditRow == SMP_ROW_PRESS) {

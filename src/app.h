@@ -179,41 +179,35 @@ enum InstHeaderCol : int {
 };
 
 // Instrument Editor (Page::InstrumentEdit) rows & columns
-// Unified scrollable page with Specific controls first, followed by General controls (AMP, FLT, FX):
-//   2-Op FM & Phase Dist (7 rows):
-//     Row 0 (FM_ROW_HEADER):    Col 0: Name, Col 1: Load, Col 2: Save To...
-//     Row 1 (FM_ROW_ALGO):      2-Op FM Algorithm toggle (1 col) / Phase Dist LINE 1 (6 cols)
-//     Row 2 (FM_ROW_OP1_MAIN):  2-Op FM Operator A (4 cols) / Phase Dist LINE 2 (6 cols)
-//     Row 3 (FM_ROW_OP2_MAIN):  2-Op FM Operator B (4 cols) / Phase Dist LINE 2 > LINE 1 (3 cols)
-//     Row 4 (INST_GEN_ROW_AMP): AMP Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
-//     Row 5 (INST_GEN_ROW_FLT): FLT Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
-//     Row 6 (INST_GEN_ROW_FX):  Instrument FX (5 cols: DRIVE, CHORUS, DELAY, D.FB, REVERB 0..100)
-//   Sampler (6 rows):
-//     Row 0 (SMP_ROW_HEADER):   Col 0: Name, Col 1: Load, Col 2: Save To...
-//     Row 1 (SMP_ROW_PRESS):    Press Mode toggle (1 col) + Key Sample Status
-//     Row 2 (SMP_ROW_KEYS):     4-Octave Keyboard C2..B5 (48 cols)
-//     Row 3 (SMP_ROW_AMP):      AMP Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
-//     Row 4 (SMP_ROW_FLT):      FLT Envelope (5 cols: AMT, ATK, DEC, SUS, REL 0..127)
-//     Row 5 (SMP_ROW_FX):       Instrument FX (5 cols: DRIVE, CHORUS, DELAY, D.FB, REVERB 0..100)
-enum FmEditRow : int {
-  FM_ROW_HEADER      = 0,
-  FM_ROW_ALGO        = 1,
-  FM_ROW_OP1_MAIN    = 2,
-  FM_ROW_OP2_MAIN    = 3,
-  INST_GEN_ROW_AMP   = 4,
-  INST_GEN_ROW_FLT   = 5,
-  INST_GEN_ROW_FX    = 6,
-  INST_GEN_ROW_LEVEL = 7,
-  FM_ROW_COUNT       = 8,
+// Unified scrollable page with Specific controls first, followed by General controls (AMP, FILTER, FLT, FX, OUT):
+constexpr int INST_GEN_OFF_AMP     = 0;
+constexpr int INST_GEN_OFF_FILTER  = 1;
+constexpr int INST_GEN_OFF_FLT_ENV = 2;
+constexpr int INST_GEN_OFF_FX      = 3;
+constexpr int INST_GEN_OFF_LEVEL   = 4;
+constexpr int INST_GEN_ROW_COUNT   = 5;
 
-  SMP_ROW_HEADER     = 0,
-  SMP_ROW_PRESS      = 1,
-  SMP_ROW_KEYS       = 2,
-  SMP_ROW_AMP        = 3,
-  SMP_ROW_FLT        = 4,
-  SMP_ROW_FX         = 5,
-  SMP_ROW_LEVEL      = 6,
-  SMP_ROW_COUNT      = 7
+enum FmEditRow : int {
+  FM_ROW_HEADER       = 0,
+  FM_ROW_ALGO         = 1,
+  FM_ROW_OP1_MAIN     = 2,
+  FM_ROW_OP2_MAIN     = 3,
+  INST_GEN_ROW_AMP    = 4,
+  INST_GEN_ROW_FILTER = 5,
+  INST_GEN_ROW_FLT    = 6,
+  INST_GEN_ROW_FX     = 7,
+  INST_GEN_ROW_LEVEL  = 8,
+  FM_ROW_COUNT        = 9,
+
+  SMP_ROW_HEADER      = 0,
+  SMP_ROW_PRESS       = 1,
+  SMP_ROW_KEYS        = 2,
+  SMP_ROW_AMP         = 3,
+  SMP_ROW_FILTER      = 4,
+  SMP_ROW_FLT         = 5,
+  SMP_ROW_FX          = 6,
+  SMP_ROW_LEVEL       = 7,
+  SMP_ROW_COUNT       = 8
 };
 
 int instGenBaseRow();

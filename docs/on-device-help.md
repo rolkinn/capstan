@@ -96,6 +96,7 @@ INSTRUMENT
     - keys C2..B5 (C4 = 60), SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)
   - NOISE TEXTURE DRONE
   - SOUNDFONT
+- FILTER section: LP/HP type, CUT (0 closed..100 open), and RES (0..100)
 - tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)
 
 CHORD/NOTE INPUT

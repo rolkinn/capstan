@@ -1398,6 +1398,9 @@ PROGMEM static const char *const INST_MAP_SHARED_LABELS[INST_MIDI_MAP_SHARED_SLO
   "AMP DEC",
   "AMP SUS",
   "AMP REL",
+  "FLT TYPE",
+  "FLT CUT",
+  "FLT RES",
   "FLT AMT",
   "FLT ATK",
   "FLT DEC",
@@ -1497,11 +1500,13 @@ FLASHMEM int instMidiMapRowToSlot(InstType type, int rowIdx) {
   if (rowIdx < 0) return 0;
   if (rowIdx < eng) return rowIdx;
   int sharedIdx = constrain(rowIdx - eng, 0, INST_MIDI_MAP_SHARED_SLOTS - 1);
-  // Keep OUT LEVEL at legacy storage slot 15 while displaying FX TAPE (16) & FX COMP (17) above OUT LEVEL
-  if (sharedIdx == 15) return INST_MIDI_MAP_ENGINE_SLOTS + 16;
-  if (sharedIdx == 16) return INST_MIDI_MAP_ENGINE_SLOTS + 17;
-  if (sharedIdx == 17) return INST_MIDI_MAP_ENGINE_SLOTS + 15;
-  return INST_MIDI_MAP_ENGINE_SLOTS + sharedIdx;
+  // Preserve legacy storage slots 0..17 while inserting FLT TYPE/CUT/RES (18..20) between AMP REL and FLT AMT
+  if (sharedIdx <= 4) return INST_MIDI_MAP_ENGINE_SLOTS + sharedIdx;
+  if (sharedIdx <= 7) return INST_MIDI_MAP_ENGINE_SLOTS + 18 + (sharedIdx - 5);
+  if (sharedIdx <= 17) return INST_MIDI_MAP_ENGINE_SLOTS + (sharedIdx - 3);
+  if (sharedIdx == 18) return INST_MIDI_MAP_ENGINE_SLOTS + 16;
+  if (sharedIdx == 19) return INST_MIDI_MAP_ENGINE_SLOTS + 17;
+  return INST_MIDI_MAP_ENGINE_SLOTS + 15;
 }
 
 FLASHMEM const char *instMidiMapRowLabel(InstType type, int rowIdx) {
@@ -1679,6 +1684,24 @@ FLASHMEM static bool applyInstPatchSlotCc(FmPatch &p, InstType iType, int slot, 
         uint8_t nextPct = scaleCcTo100(val);
         if (instGetComp(instIdx) == nextPct) return false;
         instSetComp(instIdx, nextPct);
+        return true;
+      }
+      case 18: {
+        uint8_t nextType = scaleCcToEnum(val, NUM_INST_FILTER_TYPES);
+        if (instGetFilterType(instIdx) == nextType) return false;
+        instSetFilterType(instIdx, nextType);
+        return true;
+      }
+      case 19: {
+        uint8_t nextCut = scaleCcTo100(val);
+        if (instGetFilterCutoff(instIdx) == nextCut) return false;
+        instSetFilterCutoff(instIdx, nextCut);
+        return true;
+      }
+      case 20: {
+        uint8_t nextRes = scaleCcTo100(val);
+        if (instGetFilterRes(instIdx) == nextRes) return false;
+        instSetFilterRes(instIdx, nextRes);
         return true;
       }
       default: return false;
@@ -1902,15 +1925,15 @@ FLASHMEM void instMidiMapFlushRoutedCc() {
 struct DiskInstMidiMapChunk {
   char magic[4];     // "IMAP"
   uint16_t version;  // 1
-  uint16_t numSlots; // INST_MIDI_MAP_TOTAL_SLOTS (34)
+  uint16_t numSlots; // INST_MIDI_MAP_TOTAL_SLOTS (37)
   MidiCcMapEntry entries[NUM_INSTRUMENTS][INST_MIDI_MAP_TOTAL_SLOTS];
 };
-static_assert(sizeof(DiskInstMidiMapChunk) <= 576, "DiskInstMidiMapChunk size check");
+static_assert(sizeof(DiskInstMidiMapChunk) <= 608, "DiskInstMidiMapChunk size check");
 
 struct DiskSingleInstMidiMapChunk {
   char magic[4];     // "IM1P"
   uint16_t version;  // 1
-  uint16_t numSlots; // INST_MIDI_MAP_TOTAL_SLOTS (34)
+  uint16_t numSlots; // INST_MIDI_MAP_TOTAL_SLOTS (37)
   MidiCcMapEntry entries[INST_MIDI_MAP_TOTAL_SLOTS];
 };
 static_assert(sizeof(DiskSingleInstMidiMapChunk) <= 512, "DiskSingleInstMidiMapChunk must fit in one 512-byte sector");

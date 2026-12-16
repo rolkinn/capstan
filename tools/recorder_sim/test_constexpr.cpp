@@ -584,6 +584,110 @@ constexpr bool testPhase4VarispeedMotorAndDeclick() {
 }
 static_assert(testPhase4VarispeedMotorAndDeclick(), "Phase 4 varispeed, motor inertia, declick & bit-pack tests failed");
 
+// ---- 8. Instrument Resonant TPT SVF (TYPE LP/HP, CUT 0..100 Option A, RES 0..100) & MIDI Map Bijection ----
+constexpr looper::SvfGLutTable kTestSvfGLut{};
+
+constexpr float softLimitSvfModel(float x) {
+  float ax = (x < 0.0f) ? -x : x;
+  if (ax <= 1.8f) return x;
+  float u = ax - 1.8f;
+  float y = 1.8f + (0.7f * u) / (0.7f + u);
+  return (x >= 0.0f) ? y : -y;
+}
+
+constexpr bool testInstrumentTptSvfAndMap() {
+  // 1. SvfGLutTable strict monotonicity and endpoint prewarped tan(pi * fc / 44100) accuracy
+  if (cfabs(kTestSvfGLut.v[0] - 0.00128228f) > 5e-5f) return false;       // 18 Hz
+  if (cfabs(kTestSvfGLut.v[64] - 0.04057f) > 5e-4f) return false;         // ~569.2 Hz
+  if (cfabs(kTestSvfGLut.v[128] - 3.36933f) > 5e-3f) return false;        // 18 kHz
+  for (uint32_t k = 1; k <= looper::SVF_G_LUT_STEPS; k++) {
+    if (!(kTestSvfGLut.v[k] > kTestSvfGLut.v[k - 1])) return false;
+  }
+
+  // 2. Damping k = 1/Q and Q headroom compensation bounds
+  if (cfabs(looper::instFilterDampingK(0u) - 1.41421356f) > 1e-5f) return false;
+  if (cfabs(looper::instFilterDampingK(100u) - 0.07f) > 1e-5f) return false;
+  if (!(looper::instFilterDampingK(50u) < looper::instFilterDampingK(0u) &&
+        looper::instFilterDampingK(100u) < looper::instFilterDampingK(50u))) return false;
+  if (cfabs(looper::instFilterQComp(0u) - 1.0f) > 1e-6f) return false;
+  if (!(looper::instFilterQComp(100u) > 0.70f && looper::instFilterQComp(100u) < 0.80f)) return false;
+
+  // 3. TPT SVF steady-state LP vs HP response at mid cutoff (index 64 ~569 Hz, RES=0)
+  const float g = kTestSvfGLut.v[64];
+  const float k = looper::instFilterDampingK(0u);
+  const float a1 = 1.0f / (1.0f + g * (g + k));
+  const float a2 = g * a1;
+  const float a3 = g * a2;
+
+  // DC step input (+1.0): LP converges to ~1.0, HP converges to ~0.0
+  float s1 = 0.0f, s2 = 0.0f, lpOut = 0.0f, hpOut = 0.0f;
+  for (int n = 0; n < 400; n++) {
+    float x = 1.0f;
+    float v3 = x - s2;
+    float v1 = softLimitSvfModel(a1 * s1 + a2 * v3);
+    float v2 = s2 + a2 * s1 + a3 * v3;
+    s1 = (v1 + v1) - s1;
+    s2 = (v2 + v2) - s2;
+    lpOut = v2;
+    hpOut = x - k * v1 - v2;
+  }
+  if (cfabs(lpOut - 1.0f) > 0.02f) return false;
+  if (cfabs(hpOut) > 0.02f) return false;
+
+  // Nyquist alternating input (+1, -1, ...): LP attenuates to ~0.0, HP passes ~1.0
+  s1 = 0.0f; s2 = 0.0f;
+  float maxLpNyq = 0.0f, maxHpNyq = 0.0f;
+  for (int n = 0; n < 200; n++) {
+    float x = (n & 1) ? -1.0f : 1.0f;
+    float v3 = x - s2;
+    float v1 = softLimitSvfModel(a1 * s1 + a2 * v3);
+    float v2 = s2 + a2 * s1 + a3 * v3;
+    s1 = (v1 + v1) - s1;
+    s2 = (v2 + v2) - s2;
+    if (n >= 160) {
+      float aLp = cfabs(v2);
+      float aHp = cfabs(x - k * v1 - v2);
+      if (aLp > maxLpNyq) maxLpNyq = aLp;
+      if (aHp > maxHpNyq) maxHpNyq = aHp;
+    }
+  }
+  if (maxLpNyq > 0.05f) return false;
+  if (maxHpNyq < 0.90f) return false;
+
+  // 4. Max resonance (RES=100) bounded stability under full-scale square wave
+  const float kMax = looper::instFilterDampingK(100u);
+  const float a1r = 1.0f / (1.0f + g * (g + kMax));
+  const float a2r = g * a1r;
+  const float a3r = g * a2r;
+  s1 = 0.0f; s2 = 0.0f;
+  for (int n = 0; n < 300; n++) {
+    float x = ((n / 38) & 1) ? -1.0f : 1.0f;
+    float v3 = x - s2;
+    float v1 = softLimitSvfModel(a1r * s1 + a2r * v3);
+    float v2 = s2 + a2r * s1 + a3r * v3;
+    s1 = (v1 + v1) - s1;
+    s2 = (v2 + v2) - s2;
+    if (!(v2 > -10.0f && v2 < 10.0f)) return false;
+  }
+
+  // 5. Per-instrument shared MIDI CC slot bijection (21 display rows -> unique storage slots 0..20, legacy 0..17 preserved)
+  uint32_t seenMask = 0u;
+  for (int sharedIdx = 0; sharedIdx < 21; sharedIdx++) {
+    int slotOff = (sharedIdx <= 4)  ? sharedIdx
+                : (sharedIdx <= 7)  ? (18 + (sharedIdx - 5))
+                : (sharedIdx <= 17) ? (sharedIdx - 3)
+                : (sharedIdx == 18) ? 16
+                : (sharedIdx == 19) ? 17
+                                    : 15;
+    if (slotOff < 0 || slotOff >= 21) return false;
+    if ((seenMask & (1u << slotOff)) != 0u) return false;
+    seenMask |= (1u << slotOff);
+  }
+  if (seenMask != ((1u << 21) - 1u)) return false;
+  return true;
+}
+static_assert(testInstrumentTptSvfAndMap(), "Instrument TPT SVF & MIDI map bijection tests failed");
+
 } // namespace
 
 #ifndef __ARM_EABI__

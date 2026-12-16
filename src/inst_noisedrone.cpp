@@ -66,11 +66,11 @@ static inline void ndSetDrift(FmPatch &p, uint8_t drift) {
 //     p.op[1].reserved[2] = PAN   (int8_t -100..+100: voice stereo pan)
 PROGMEM static const FmPatch ND_DEFAULT_PATCH = {
   "ND_01", (uint8_t)InstType::NoiseDrone, 0, (uint8_t)NdTrigMode::Gate, {
-    {(uint8_t)NdWave::Grind,     25, ND_TUNE_ZERO, 50, {0,   (uint8_t)NdCrackleType::Vinyl, 10}},
-    {(uint8_t)NdNoiseType::Tape,  3, (uint16_t)(10u | (50u << 8)), 0, {100, 0, (uint8_t)(int8_t)0}}
+    {(uint8_t)NdWave::SubSaw,   65, ND_TUNE_ZERO, 22, {28, (uint8_t)NdCrackleType::Vinyl, 10}},
+    {(uint8_t)NdNoiseType::Tape, 8, (uint16_t)(0u | (14u << 8)), 8, {42, 35, (uint8_t)(int8_t)0}}
   },
-  {127, 17, 60, 127, 90},
-  {127, 17, 60, 127, 90},
+  {127, 22, 50, 108, 52},
+  { 26, 24, 54,  82, 52},
   {0, 0, 0, 0, 0}, 0
 };
 
@@ -503,7 +503,7 @@ static void noiseDroneRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunt
       }
 
       float cutoffNorm = constrain(freqBase + keyOffsetNorm + driftMod * 0.32f +
-                                   v.fltAmt * (v.fltEnv - 0.5f) * 0.24f,
+                                   er.fltAmt * (v.fltEnv - 0.5f) * 0.24f,
                                    0.02f, 0.98f);
       bedF = 0.012f + cutoffNorm * cutoffNorm * (0.28f + 0.58f * cutoffNorm);
       int cp = 1 + (int)((1.0f - cutoffNorm) * (1.0f - cutoffNorm) * 44.0f);

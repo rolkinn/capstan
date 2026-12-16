@@ -19,11 +19,11 @@ PROGMEM static const char *const FM_WAVE_NAMES[NUM_FM_WAVES] = {
 // InstFxParams: { drive, chorus, delay, delayFeedback, reverb } (0..100)
 PROGMEM static const FmPatch FM_DEFAULT_PATCH = {
   "FM_01", (uint8_t)InstType::Fm2Op, 0, (uint8_t)FmAlgo::Fm, {
-    {(uint8_t)FmWave::Sine,     85,  100,  4, {0, 0, 0}},
-    {(uint8_t)FmWave::Sine,     42,  200, 18, {0, 0, 0}}
+    {(uint8_t)FmWave::Sine,     82,  100,  0, {0, 0, 0}},
+    {(uint8_t)FmWave::Sine,     28,  200,  4, {0, 0, 0}}
   },
-  {127,  0, 27,  41, 16},
-  {127,  0, 17,  15, 13},
+  {127,  2, 42,  68, 26},
+  { 34,  2, 34,  56, 26},
   {0, 0, 0, 0, 0}, 0
 };
 
@@ -185,7 +185,7 @@ static void fm2OpRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &
     }
 
     float rawOut = 0.0f;
-    const float effFlt = instEffectiveFltMod(v.fltAmt, v.fltEnv);
+    const float effFlt = instEffectiveFltMod(er.fltAmt, v.fltEnv);
     if (algo == (uint8_t)FmAlgo::FmAB) {
       // Algorithm 3 ([A] > [B]): Operator A is modulator, Operator B is carrier
       uint32_t fbAOffset = cyclesToPhase32(v.opPrev[0] * fbACycles);

@@ -117,6 +117,51 @@ constexpr float instEffectiveFltMod(float fltAmt, float fltEnv) {
   return 1.0f - fltAmt * (1.0f - fltEnv);
 }
 
+// [5/4] Pade approximant to tan(w) across w in [0, pi/2) (24-bit float accuracy up to Nyquist)
+constexpr double constexprPrewarpTan(double w) {
+  constexpr double kHalfPi    = 1.57079632679489661923;
+  constexpr double kQuarterPi = 0.78539816339744830962;
+  if (w <= 0.0) return 0.0;
+  if (w > kHalfPi - 1e-4) w = kHalfPi - 1e-4;
+  const bool invert = (w > kQuarterPi);
+  const double u  = invert ? (kHalfPi - w) : w;
+  const double u2 = u * u;
+  const double u4 = u2 * u2;
+  const double t  = (u * (945.0 - 105.0 * u2 + u4)) / (945.0 - 420.0 * u2 + 15.0 * u4);
+  return invert ? (1.0 / t) : t;
+}
+
+// Compile-time 129-point prewarped TPT SVF integrator gain LUT (18 Hz .. 18 kHz @ 44.1 kHz)
+constexpr uint32_t SVF_G_LUT_STEPS = 128u;
+struct SvfGLutTable {
+  float v[SVF_G_LUT_STEPS + 1u];
+
+  constexpr SvfGLutTable() : v{} {
+    constexpr double kPiOverFs = 3.14159265358979323846 / 44100.0;
+    constexpr double kLog2Span = 9.965784284662087; // log2(18000 / 18) = log2(1000)
+    for (uint32_t k = 0; k <= SVF_G_LUT_STEPS; k++) {
+      const double u  = (double)k * (1.0 / (double)SVF_G_LUT_STEPS);
+      const double fc = 18.0 * constexprExp2Unit(kLog2Span * u);
+      v[k] = (float)constexprPrewarpTan(kPiOverFs * fc);
+    }
+  }
+};
+
+// Quadratic resonance damping k = 1/Q for RES 0..100:
+//   RES=0 -> k = 1.4142 (Butterworth Q = 0.707), RES=100 -> k = 0.07 (Q ~ 14.3)
+constexpr float instFilterDampingK(uint8_t resPct) {
+  uint8_t c = (resPct > 100u) ? 100u : resPct;
+  float omr = 1.0f - (float)c * 0.01f;
+  return 0.07f + 1.34421356f * (omr * omr);
+}
+
+// Gentle high-Q passband headroom compensation for RES 0..100 (1.0 at RES=0, ~-2.6 dB at RES=100)
+constexpr float instFilterQComp(uint8_t resPct) {
+  uint8_t c = (resPct > 100u) ? 100u : resPct;
+  float r = (float)c * 0.01f;
+  return 1.0f / (1.0f + 0.35f * r * r);
+}
+
 // 32-bit phase sine LUT lookup with 16-bit fractional linear interpolation (~114 dB RMS SNR)
 constexpr float instSinLutPhase32FromTable(const SinLutTable &tbl, uint32_t phase) {
   uint32_t idx = (phase >> (32 - INST_LUT_BITS)) & INST_LUT_MASK;

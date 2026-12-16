@@ -29,11 +29,11 @@ PROGMEM static const char *const PD_MOD_NAMES[NUM_PD_MOD_MODES] = {
 // p.algorithm         = MOD   (0..3: PdModMode::Phase, Ring, Sync, Noise)
 PROGMEM static const FmPatch PD_DEFAULT_PATCH = {
   "PD_01", (uint8_t)InstType::PhaseDist, 0, (uint8_t)PdModMode::Phase, {
-    {(uint8_t)PdWave::Saw,      85,   12, 68, {1 + (uint8_t)PdWave::SawPulse, 22, (uint8_t)(int8_t)-15}},
-    {(uint8_t)PdWave::Saw,      65, 2408, 60, {0,                             18, (uint8_t)(int8_t)+15}}
+    {(uint8_t)PdWave::Saw,      80,    0, 26, {0, 28, (uint8_t)(int8_t)-12}},
+    {(uint8_t)PdWave::Saw,      60, 2406, 22, {0, 22, (uint8_t)(int8_t)+12}}
   },
-  {127,  6, 20, 104, 13},
-  {127, 10, 18,  74, 11},
+  {127,  4, 34,  96, 28},
+  { 32,  4, 32,  70, 28},
   {0, 0, 0, 0, 0}, 0
 };
 
@@ -377,7 +377,7 @@ static void phaseDistRenderVoice(FmVoice &v, const FmPatch &p, const FmInstRunti
 
     // Recompute DCW and wave reciprocals every 8 samples (~5.5 kHz control rate)
     if (i == startIdx || (i & 7) == 0) {
-      float fltMod = (v.fltAmt * v.fltEnv) * v.velScale;
+      float fltMod = (er.fltAmt * v.fltEnv) * v.velScale;
       float dcw1 = constrain(l1BaseDcw + l1EnvDepth * fltMod + rt.modWheelBoost * 0.35f, 0.0f, 1.0f);
       if (fabsf(dcw1 - prevDcw1) > 1e-5f) {
         prevDcw1 = dcw1;

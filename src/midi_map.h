@@ -10,10 +10,10 @@ namespace looper {
 
 enum class InstType : uint8_t;
 
-// Per-Instrument MIDI CC Mapping slot layout (up to 16 Engine-specific + 18 Shared AMP/FLT/FX/OUT = 34 slots)
+// Per-Instrument MIDI CC Mapping slot layout (up to 16 Engine-specific + 21 Shared AMP/FILTER/FLT/FX/OUT = 37 slots)
 static constexpr int INST_MIDI_MAP_ENGINE_SLOTS = 16;
-static constexpr int INST_MIDI_MAP_SHARED_SLOTS = 18;
-static constexpr int INST_MIDI_MAP_TOTAL_SLOTS  = INST_MIDI_MAP_ENGINE_SLOTS + INST_MIDI_MAP_SHARED_SLOTS; // 34
+static constexpr int INST_MIDI_MAP_SHARED_SLOTS = 21;
+static constexpr int INST_MIDI_MAP_TOTAL_SLOTS  = INST_MIDI_MAP_ENGINE_SLOTS + INST_MIDI_MAP_SHARED_SLOTS; // 37
 
 // Categories shown in the System Settings -> MIDI MAPPINGS modal
 enum MidiMapCategory : uint8_t {

@@ -189,6 +189,10 @@ struct Sf2VoiceRuntime {
   float modFltCents = 0.0f;
   float fltFbG = 0.0f;
   float fltQGain = 1.0f;
+  float zoneLp1L = 0.0f;
+  float zoneLp2L = 0.0f;
+  float zoneLp1R = 0.0f;
+  float zoneLp2R = 0.0f;
   float lfoEnv = 0.0f;
   uint16_t lfoDelayBlocks = 0;
   int16_t lfoPitchCents = 0;
@@ -387,9 +391,9 @@ PROGMEM static const FmPatch SF2_DEFAULT_PATCH = {
   "SF_01", (uint8_t)InstType::SoundFont, 0, (uint8_t)Sf2LoopOverride::FromFile,
   { { (uint8_t)Sf2EnvMode::Sf2Trim, 100, SF2_TUNE_ZERO, 50, {0, 0, 0} },
     { (uint8_t)Sf2InterpMode::HermiteHq, 100, 0, 0, {0, 0, (uint8_t)(int8_t)0} } },
-  { 127, 0, 64, 64, 64 },   // AMP: neutral macro trims for SF2 mode (ATK +0, DEC 1x, SUS 0dB, REL 1x)
-  { 127, 0,  0, 127, 127 }, // FLT: wide-open neutral unless shaped
-  {   0, 0,  0,   0,   0 }, // FX: dry by default
+  { 127, 0, 64, 64, 64 }, // AMP: neutral macro trims for SF2 mode (ATK +0, DEC 1x, SUS 0dB, REL 1x)
+  {   0, 0, 32, 64, 28 }, // FLT: AMT=0 transparent Stage 2 bypass; musical shape ready when AMT > 0
+  {   0, 0,  0,  0,  0 }, // FX: dry by default
   0
 };
 
@@ -3037,6 +3041,10 @@ void sf2InitVoiceInIsr(int voiceIdx, FmVoice &v, const FmPatch &p,
   sv.prevR = 0;
   sv.lastL = 0;
   sv.lastR = 0;
+  sv.zoneLp1L = 0.0f;
+  sv.zoneLp2L = 0.0f;
+  sv.zoneLp1R = 0.0f;
+  sv.zoneLp2R = 0.0f;
   sv.zonePan = z.pan;
 
   // Base step at neutral patch tune (patch TUNE, Modulators, Vibrato LFO, & PitchBend are applied per-block)
@@ -3264,7 +3272,10 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
   out.effLoop = effectiveZoneLoopMode(z, p);
   out.useAdsrOverride = ((Sf2EnvMode)p.op[0].wave == Sf2EnvMode::CapstanAdsr);
   out.useHq = ((Sf2InterpMode)p.op[1].wave == Sf2InterpMode::HermiteHq);
-  out.userFltShaped = (p.flt.amt > 0u) && (p.flt.attack > 0u || p.flt.sustain < 127u || p.flt.release < 100u);
+  out.userFltShaped = (er.fltEnvModActive != 0u);
+  if (!out.useAdsrOverride && !out.userFltShaped) {
+    v.fltEnv = 1.0f;
+  }
 
   const int instSlot = constrain((int)v.instIdx, 0, NUM_INSTRUMENTS - 1);
   const uint8_t defOvrMask = sf2Slots[instSlot].defOverrideMask;
@@ -3347,7 +3358,7 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
 
   constexpr float SF2_VOICE_BASE_GAIN = 0.30f;
   out.ampBaseScale = er.ampAmt * (sv.zoneGain * sv.liveGainMul * lfoTremMul * SF2_VOICE_BASE_GAIN) * 32768.0f;
-  out.qGain = out.useAdsrOverride ? 1.0f : sv.fltQGain;
+  out.qGain = sv.fltQGain;
 
   int startIdx = (v.startSampleOffset < (uint8_t)numFrames) ? (int)v.startSampleOffset : 0;
   v.startSampleOffset = 0;
@@ -3369,34 +3380,21 @@ __attribute__((noinline)) static bool sf2PrepareVoiceBlock(
 }
 
 __attribute__((noinline)) static void sf2UpdateVoiceFilter16(
-    FmVoice &v, Sf2VoiceRuntime &sv, const FmInstEnvRates &er,
-    bool useAdsrOverride, bool userFltShaped, int aaMaxIdx,
+    FmVoice &v, Sf2VoiceRuntime &sv, int aaMaxIdx,
     float &curAlpha, float &curEffFbG) {
   int fltIdx = 127;
   float baseFbG = sv.fltFbG;
-  if (useAdsrOverride) {
-    float fltMod = constrain(instEffectiveFltMod(er.fltAmt, v.fltEnv), 0.0f, 1.0f);
-    if (fltMod < 0.995f) {
-      fltIdx = (int)(30.0f + fltMod * 97.0f);
-      if (baseFbG < 0.20f) baseFbG = 0.20f;
+  if ((sv.modFltCents != 0.0f || sv.modPitchCents != 0) && sv.modStage != EnvStage::Idle) {
+    if (v.ampStage == EnvStage::Release) {
+      sv.modStage = EnvStage::Release;
     }
-  } else {
-    if ((sv.modFltCents != 0.0f || sv.modPitchCents != 0) && sv.modStage != EnvStage::Idle) {
-      if (v.ampStage == EnvStage::Release) {
-        sv.modStage = EnvStage::Release;
-      }
-      instAdvanceEnvelope(sv.modStage, sv.modEnv,
-                          sv.modAtkInc16, sv.modDecMul16, sv.modSusLvl, sv.modRelMul16);
-    }
-    float fcCents = sv.baseFltCents + (float)sv.liveFltCents + (float)sv.curLfoFltCents + sv.modFltCents * sv.modEnv;
-    if (userFltShaped) {
-      float userFltNorm = constrain(instEffectiveFltMod(er.fltAmt, v.fltEnv), 0.0f, 1.0f);
-      fcCents += (userFltNorm - 1.0f) * 9600.0f;
-    }
-    if (fcCents < 13460.0f || baseFbG > 0.0f) {
-      fltIdx = constrain((int)((fcCents - 1500.0f) * (127.0f / 12000.0f) + 0.5f), 0, 127);
-      if (baseFbG > 0.0f && fltIdx > 125) fltIdx = 125;
-    }
+    instAdvanceEnvelope(sv.modStage, sv.modEnv,
+                        sv.modAtkInc16, sv.modDecMul16, sv.modSusLvl, sv.modRelMul16);
+  }
+  float fcCents = sv.baseFltCents + (float)sv.liveFltCents + (float)sv.curLfoFltCents + sv.modFltCents * sv.modEnv;
+  if (fcCents < 13460.0f || baseFbG > 0.0f) {
+    fltIdx = constrain((int)((fcCents - 1500.0f) * (127.0f / 12000.0f) + 0.5f), 0, 127);
+    if (baseFbG > 0.0f && fltIdx > 125) fltIdx = 125;
   }
   if (fltIdx > aaMaxIdx) {
     fltIdx = aaMaxIdx;
@@ -3448,16 +3446,14 @@ static void sf2RenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt
 
     if (useAdsrOverride) {
       if (sv.choked) {
-        if (userFltShaped) {
-          instAdvanceEnvelope(v.fltStage, v.fltEnv, er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
-        }
+        instAdvanceEnvelope(v.fltStage, v.fltEnv, er.fltAtkInc, er.fltDecMul, er.fltSusLvl, er.fltRelMul);
         instAdvanceEnvelope(v.ampStage, v.ampEnv, er.ampAtkInc, er.ampDecMul, er.ampSusLvl, 0.992f);
         if (v.ampStage == EnvStage::Idle) {
           retireSf2VoiceInIsr(v, sv);
           sv.declickRem = 0;
           break;
         }
-      } else if (!instAdvanceVoiceEnvelopes(v)) {
+      } else if (!instAdvanceVoiceEnvelopesWithRates(v, er)) {
         retireSf2VoiceInIsr(v, sv);
         sv.declickRem = 0;
         break;
@@ -3501,9 +3497,9 @@ static void sf2RenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt
       }
     }
 
-    // 3. 16-sample control-rate ModEnv + Resonant SVF + Anti-Aliasing cutoff update (~2.76 kHz)
+    // 3. 16-sample control-rate ModEnv + SF2 Internal Zone Filter + Anti-Aliasing cutoff update (~2.76 kHz)
     if ((fltSub++ & 15u) == 0u) {
-      sf2UpdateVoiceFilter16(v, sv, er, useAdsrOverride, userFltShaped, aaMaxIdx, curAlpha, curEffFbG);
+      sf2UpdateVoiceFilter16(v, sv, aaMaxIdx, curAlpha, curEffFbG);
     }
 
     // 4. Sample fetch (RAM1 Pre-Roll or Ring-Locked SDIO Stream) into unified 4-point window
@@ -3716,11 +3712,12 @@ static void sf2RenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt
     if (!isStereo) {
       float filtM = rawL;
       if (curAlpha < 0.999f) {
-        filtM = stepSf2SvfChan(rawL, qGain, curAlpha, curEffFbG, v.fltLp1, v.fltLp2);
+        filtM = stepSf2SvfChan(rawL, qGain, curAlpha, curEffFbG, sv.zoneLp1L, sv.zoneLp2L);
       } else {
-        v.fltLp1 = rawL;
-        v.fltLp2 = rawL;
+        sv.zoneLp1L = rawL;
+        sv.zoneLp2L = rawL;
       }
+      filtM = instApplyVoiceFilterOnly(v, er, filtM);
       float outM = filtM * envAmpScale;
       sOutL = (int32_t)(outM * panGainL);
       sOutR = (int32_t)(outM * panGainR);
@@ -3733,14 +3730,15 @@ static void sf2RenderVoice(FmVoice &v, const FmPatch &p, const FmInstRuntime &rt
       float filtL = rawL;
       float filtR = rawR;
       if (curAlpha < 0.999f) {
-        filtL = stepSf2SvfChan(rawL, qGain, curAlpha, curEffFbG, v.fltLp1, v.fltLp2);
-        filtR = stepSf2SvfChan(rawR, qGain, curAlpha, curEffFbG, v.opPrev[0], v.opPrev[1]);
+        filtL = stepSf2SvfChan(rawL, qGain, curAlpha, curEffFbG, sv.zoneLp1L, sv.zoneLp2L);
+        filtR = stepSf2SvfChan(rawR, qGain, curAlpha, curEffFbG, sv.zoneLp1R, sv.zoneLp2R);
       } else {
-        v.fltLp1 = rawL;
-        v.fltLp2 = rawL;
-        v.opPrev[0] = rawR;
-        v.opPrev[1] = rawR;
+        sv.zoneLp1L = rawL;
+        sv.zoneLp2L = rawL;
+        sv.zoneLp1R = rawR;
+        sv.zoneLp2R = rawR;
       }
+      instApplyVoiceStereoFilterOnly(v, er, filtL, filtR, filtL, filtR);
       sOutL = (int32_t)(filtL * envAmpScale * panGainL);
       sOutR = (int32_t)(filtR * envAmpScale * panGainR);
     }
