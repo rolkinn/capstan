@@ -32,83 +32,78 @@ PROGMEM static const char HELP_BODY_GLOBAL[] =
 PROGMEM static const char HELP_TITLE_TUNER[] = "TUNER";
 PROGMEM static const char HELP_BODY_TUNER[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|in A4 REF box:\n"
-    "1|SHIFT+EDIT - uses SOURCE audio to set new reference pitch\n"
-    "1|OPT+EDIT - reset back to 440 Hz\n";
+    "0|SOURCE box: select LINE IN, USB IN, TRACK 1..8, or MASTER OUT\n"
+    "0|A4 REF box (400..480 Hz, C4 = 60): tunes Tuner and all internal instruments for the song\n"
+    "1|EDIT+L/R - adjust by 0.1 Hz (EDIT+U/D by 1.0 Hz)\n"
+    "1|OPT+EDIT - reset back to 440.0 Hz\n"
+    "0|SHIFT+EDIT - match A4 REF to locked SOURCE audio pitch\n"
+    "0|LIVE/MUTE box: tap EDIT to mute output for silent tuning\n";
 
 PROGMEM static const char HELP_TITLE_TRANSPORT[] = "TRANSPORT";
 PROGMEM static const char HELP_BODY_TRANSPORT[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - when on AUDIO and MIDI pages first navigates cursor through main page area\n"
-    "0|tap EDIT - 4+ taps on BPM to set to tap tempo\n"
-    "0|2xOPT - when on BPM/MET/CNT toggles between this and punch/loop times\n"
-    "0|SHIFT+EDIT - on record button toggles punch in\n"
-    "0|OPT+U/D/L/R - on punch/loop times scrubs playhead, then SHIFT+EDIT to set IN/OUT point\n"
-    "0|SHIFT+EDIT - on << and >> buttons to seek playhead to punch/loop in and out points\n"
-    "0|SHIFT+EDIT - on play button cycles speed mode (RATIO 0.25x, SEMI +/-12st, FINE +/-50c)\n"
-    "0|EDIT+U/D - on play button flips forward and reverse direction\n"
-    "0|EDIT+L/R - on play button changes speed/pitch (armed rec supports +/-0.5x, +/-1.0x, +/-2.0x)\n"
-    "0|OPT+EDIT - on play button resets to 1.0x fwrd playback\n"
-    "0|Bar/Beat punch/loop windows rescale automatically with BPM (set TIME SIGNATURE, VARISPEED LINK, and TAPE MOTOR in Song Settings)\n";
+    "0|SHIFT+U/D - on AUDIO and MIDI pages moves between top bar, tracks, and transport before changing pages\n"
+    "0|top time/bar row: EDIT+U/D/L/R steps field, SHIFT+EDIT seeks IN/OUT, OPT+EDIT zeroes/snaps field\n"
+    "0|tap EDIT - 4+ taps on BPM sets tap tempo\n"
+    "0|2xOPT - on BPM/MET/CIN toggles punch/loop IN and OUT boxes\n"
+    "1|tap OPT - on IN/OUT toggles Time vs Bar.Beat display (Bar.Beat windows rescale with BPM)\n"
+    "1|OPT+U/D/L/R - scrubs playhead, then SHIFT+EDIT sets IN or OUT to playhead\n"
+    "0|on record button: EDIT arms last track, SHIFT+EDIT toggles punch, OPT+EDIT disarms all\n"
+    "0|on << and >> buttons: hold EDIT scrubs ms, tap OPT steps 1/32 bar, SHIFT+EDIT seeks IN/OUT\n"
+    "0|on play button:\n"
+    "1|SHIFT+EDIT - cycle speed mode (RATIO 0.25x, SEMI +/-12st, FINE +/-50c)\n"
+    "1|EDIT+U/D - set forward (U) or reverse (D) direction\n"
+    "1|EDIT+L/R - change speed/pitch (armed rec supports +/-0.5x, +/-1.0x, +/-2.0x)\n"
+    "1|OPT+EDIT - reset to 1.00x forward RATIO playback\n";
 
 PROGMEM static const char HELP_TITLE_AUDIO[] = "AUDIO";
 PROGMEM static const char HELP_BODY_AUDIO[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
-    "0|2xOPT - change timeline zoom (except when noted)\n"
-    "0|2xOPT - on VOL/BAL cycles through track FX\n"
-    "1|tap EDIT - on DFB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n"
-    "1|tap EDIT - on TAP cycles tape oxide mode (CHROME, WORN 4-TRK, STUDIO)\n"
+    "0|SHIFT+U/D - navigates cursor to top and bottom bars before moving pages\n"
+    "0|2xOPT - change timeline zoom (except on VOL/BAL and info strip)\n"
+    "0|2xOPT - on VOL/BAL cycles track FX (DRV/CHR, DLY/DFB, RVB/TAP, COMP)\n"
+    "1|tap EDIT - on DFB (subdiv) cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n"
+    "1|tap EDIT - on TAP (WRN/STD) cycles tape oxide mode (CHROME, WORN 4-TRK, STUDIO)\n"
+    "1|OPT+EDIT - on DFB or TAP resets % to OFF, then resets FREE or CHROME\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool (defaults to 6-DUB tape dub macros)\n"
-    "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
-    "0|on VOL box:\n"
-    "1|EDIT - toggle track SOLO on/off\n"
-    "1|SHIFT+EDIT - toggle track MUTED on/off\n"
+    "0|on track header (01..08): EDIT cycles arm/overdub (and mono L/R/LR on 05..08), SHIFT+EDIT toggles punch\n"
+    "0|on SRC / TRG boxes: select input/stem/bus source and threshold auto-start\n"
+    "0|on VOL / BAL(PAN) boxes:\n"
+    "1|EDIT on VOL - toggle SOLO (SHIFT+EDIT toggles MUTED)\n"
+    "1|EDIT on BAL/PAN - center balance/pan\n"
     "0|on track waveform box:\n"
-    "1|EDIT - toggle arm recording on/off\n"
-    "1|SHIFT+EDIT - toggle punch+arm recording on/off\n"
-    "1|OPT+EDIT - undo/redo last audio pass or clear track\n"
-    "1|SHIFT+OPT - start track editor selection. then:\n"
-    "2|OPT - toggle between defining start/end points\n"
-    "2|when selecting start/end - use cursor in top timeline bar to define point\n"
-    "2|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
-    "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
-    "2|then SHIFT+OPT to confirm region and open track edit options\n"
-    "2|OPT - at any point after this cancels operation\n"
-    "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
-    "2|BOUNCE TO SAMPLER - bounces/slices region (1, 4, 8, 16 keys) directly to Sampler\n"
-    "2|if COPY/CUT chosen:\n"
-    "3|use EDIT to select destination track\n"
-    "3|then define start point\n"
-    "3|then EDIT again to confirm\n";
+    "1|EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)\n"
+    "1|OPT+EDIT - UNDO/REDO last recording pass, CLEAR track, or quick seek/punch/loop\n"
+    "1|SHIFT+OPT - start track editor selection, then:\n"
+    "2|OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)\n"
+    "2|SHIFT+OPT - confirm region and open edit menu (OPT cancels)\n"
+    "2|REV / CLR / CROP / TRIM and EXPORT / LOAD AUDIO CLIP (PLAY previews WAV)\n"
+    "2|BOUNCE TO SAMPLER - bounces/chops region (1, 4, 8, 16 keys, DRY/WET/MIX) to Sampler\n"
+    "2|if COPY/CUT chosen: EDIT picks destination track, set start point, EDIT opens PASTE / PASTE REV\n";
 
 PROGMEM static const char HELP_TITLE_MIDI[] = "MIDI";
 PROGMEM static const char HELP_BODY_MIDI[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|SHIFT+U/D - navigates cursor first to top and bottom transport bars before moving pages\n"
-    "0|2xOPT - change timeline zoom (except when noted)\n"
-    "0|2xEDIT - on track waveform to invoke piano roll editor\n"
+    "0|SHIFT+U/D - navigates cursor to top and bottom bars before moving pages\n"
+    "0|2xOPT - change timeline zoom (except on info strip)\n"
+    "0|2xEDIT - on track waveform to open piano roll editor\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
-    "0|SHIFT+EDIT - on track header box will toggle punch recording on/off\n"
-    "0|on IN box:\n"
-    "1|EDIT - toggle track SOLO on/off\n"
-    "1|SHIFT+EDIT - toggle track MUTED on/off\n"
+    "0|on track header (01..08): EDIT cycles arm/overdub, SHIFT+EDIT toggles punch\n"
+    "0|on TRG box: EDIT toggles MIDI note-triggered recording start\n"
+    "0|on IN / OUT boxes:\n"
+    "1|EDIT on IN - toggle SOLO (SHIFT+EDIT toggles MUTED)\n"
+    "1|EDIT on OUT - cycle OFF, C01..C16, I01..I08 (SHIFT+EDIT on I01..I08 jumps to Instrument)\n"
     "0|on track waveform box:\n"
-    "1|EDIT - toggle arm recording on/off\n"
-    "1|SHIFT+EDIT - toggle punch+arm recording on/off\n"
-    "1|SHIFT+OPT - start track editor selection. then:\n"
-    "2|OPT - toggle between defining start/end points\n"
-    "2|when selecting start/end - use cursor in top timeline bar to define point\n"
-    "2|when selecting start/end - OPT+U/D/L/R can be used for ms and beat adjustment\n"
-    "2|when selecting start/end - SHIFT+EDIT set highlight region to match punch/loop window\n"
-    "2|then SHIFT+OPT to confirm region and open track edit options\n"
-    "2|OPT - at any point after this cancels operation\n"
-    "2|QUANTIZE - opens live-audition modal (GRID, STRENGTH, SWING)\n"
-    "2|-> SMPLR - bounces/slices MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"
-    "2|if COPY/CUT chosen:\n"
-    "3|use EDIT to select destination track\n"
-    "3|then define start point\n"
-    "3|then EDIT again to confirm\n";
+    "1|EDIT - toggle arm recording (SHIFT+EDIT toggles punch+arm)\n"
+    "1|OPT+EDIT - CLEAR (ALL, NOTES, CC/PB) or quick seek/punch/loop\n"
+    "1|SHIFT+OPT - start track editor selection, then:\n"
+    "2|OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)\n"
+    "2|SHIFT+OPT - confirm region and open edit menu (OPT cancels)\n"
+    "2|QUANTIZE - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)\n"
+    "2|GENERATE / MUTATE / HUMANIZE - live loop audition (PLAY), SEED/REROLL/APPLY (OPT restores)\n"
+    "2|CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXP / LOAD CLIP (.mid)\n"
+    "2|-> SMPLR - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"
+    "2|if COPY/CUT chosen: EDIT picks destination track, set start point, EDIT confirms PASTE\n";
 
 PROGMEM static const char HELP_TITLE_INSTRUMENT[] = "INSTRUMENT";
 PROGMEM static const char HELP_BODY_INSTRUMENT[] =
@@ -119,7 +114,7 @@ PROGMEM static const char HELP_BODY_INSTRUMENT[] =
     "1|2-OP FM\n"
     "1|PHASE DIST\n"
     "1|SAMPLER\n"
-    "2|keys C2..B5 (C4 = 60); SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)\n"
+    "2|keys C2..B5 (C4 = 60), SHIFT+EDIT on key for CHOKE groups (OFF, 1..4)\n"
     "1|NOISE TEXTURE DRONE\n"
     "1|SOUNDFONT\n"
     "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4)\n";
@@ -132,7 +127,7 @@ PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
     "0|6-CHORD mode: maps keys to chord degrees\n"
     "0|6-NOTE mode: maps keys to scale notes\n"
     "0|6-SMPLR mode: maps keys to sampler instr\n"
-    "0|6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake; SHIFT:intense)\n"
+    "0|6-DUB mode: momentary tape dub macros (L:stutter, U:dub dly, R:verb wash, D:flutter, OPT:radio EQ, EDT:brake, SHIFT:intense)\n"
     "0|COMPASS, 6-CHORD play modes:\n"
     "1|hold SHIFT - common borrowed chords from parallel keys\n"
     "1|PLAY+U/D - changes chord voicings\n"
@@ -142,26 +137,20 @@ PROGMEM static const char HELP_BODY_CHORD_INPUT[] =
 PROGMEM static const char HELP_TITLE_PIANO_ROLL[] = "PIANO ROLL EDITOR";
 PROGMEM static const char HELP_BODY_PIANO_ROLL[] =
     "0|[see also pg1 GLOBAL help]\n"
-    "0|U/D/L/R - navigate cursor across grid\n"
-    "0|EDIT - start note placement\n"
-    "1|L/R - change note length (hold SHIFT for larger adjustments)\n"
-    "1|U/D - change note pitch\n"
-    "1|SHIFT+U/D - change note velocity\n"
-    "1|EDIT again to confirm note placement\n"
+    "0|SHIFT+OPT - close piano roll editor\n"
+    "0|U/D/L/R - move cursor (SHIFT+L/R jumps beat/bar, SHIFT+U/D jumps 5 semitones, 2xOPT zooms)\n"
+    "0|EDIT - start note/chord placement (or 1-press stamp & advance when STP is active)\n"
+    "1|L/R - change length (hold SHIFT for beat steps), U/D - pitch, SHIFT+U/D - velocity\n"
+    "1|EDIT confirms placement, OPT+EDIT cancels and restores note\n"
     "0|if cursor on existing note:\n"
-    "1|EDIT - allow changing note length and pitch\n"
-    "1|OPT+EDIT - delete note\n"
-    "1|SHIFT+EDIT - add note to multiselection\n"
-    "2|EDIT+U/D/L/R - change all notes pitch and position\n"
-    "0|OPT+U/D - cycle through chord degrees\n"
-    "0|OPT+L - toggle bass note on/off\n"
-    "0|OPT+R - toggle extended note on/off\n"
-    "0|PLAY+U/D - cycle through chord voicings\n"
-    "0|PLAY+L/R - cycle through chord inversions\n"
-    "0|2xSHIFT - open top quick bar\n"
-    "1|STP supports straight and triplet grids (1/16T, 1/8T, 1/4T)\n"
-    "0|if cursor on empty space:\n"
-    "1|OPT+EDIT - reset all chord/voicings to single note entry\n";
+    "1|EDIT - pick up to resize/re-pitch, OPT+EDIT - delete note\n"
+    "1|SHIFT+EDIT - toggle note in multiselection\n"
+    "2|EDIT+U/D/L/R moves selection, SHIFT+EDIT on empty space pastes copy, OPT+EDIT deletes selection, tap OPT clears selection\n"
+    "0|OPT+U/D - step cursor in-scale, OPT+L - toggle bass note, OPT+R - toggle extended note\n"
+    "0|PLAY+U/D - cycle chord voicings, PLAY+L/R - cycle chord inversions\n"
+    "0|2xSHIFT - toggle top quick bar (KEY, SCALE, CHD, STP):\n"
+    "1|STP supports OFF, straight, and triplet grids (1/16T, 1/8T, 1/4T) plus external MIDI step input\n"
+    "0|on empty space (no selection): OPT+EDIT resets chord/voicing to single-note entry\n";
 
 PROGMEM static const char HELP_TITLE_MASTER[] = "MASTER";
 PROGMEM static const char HELP_BODY_MASTER[] =
@@ -172,8 +161,9 @@ PROGMEM static const char HELP_BODY_MASTER[] =
     "1|SHIFT+EDIT - toggle track MUTED on/off\n"
     "0|EDIT+L/R - in the M and S boxes will toggle all tracks in the direction pressed\n"
     "0|2xOPT - in bottom FX/EQ row will toggle between FX/EQ\n"
-    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4); OPT+EDIT resets % then FREE\n"
-    "0|tap EDIT - on TAPE cycles oxide mode (CHROME, WORN 4-TRK, STUDIO); OPT+EDIT resets % then CHROME\n"
+    "0|SHIFT+EDIT - in bottom FX/EQ row bypasses all Master FX or EQ\n"
+    "0|tap EDIT - on D.FB cycles tempo-synced Delay (FREE, 1/16, 1/8T, 1/8, 1/8D, 1/4), OPT+EDIT resets % then FREE\n"
+    "0|tap EDIT - on TAPE cycles oxide mode (CHROME, WORN 4-TRK, STUDIO), OPT+EDIT resets % then CHROME\n"
     "0|2xSHIFT - invoke 6-DUB momentary tape dub macros\n";
 
 struct HelpPageDef {
@@ -422,7 +412,7 @@ FLASHMEM static HelpPageId resolveHelpPageForCurrentContext() {
 
   const bool bottomBarObscured =
       trackEditIsModalOpen() || isClearTrackModalOpen() || isClearTrackModalRevealing() ||
-      isMidiClipBrowserOpen() || isMidiGenModalOpen();
+      isMidiClipBrowserOpen() || isMidiGenModalOpen() || isBounceSamplerModalOpen();
   if (!bottomBarObscured) {
     if ((pg == Page::Audio && (audioRow == INFO_ROW || audioRow == TRANSPORT_ROW)) ||
         (pg == Page::Midi && (midiRow == INFO_ROW || midiRow == TRANSPORT_ROW)) ||
@@ -433,7 +423,7 @@ FLASHMEM static HelpPageId resolveHelpPageForCurrentContext() {
 
   if (pg == Page::Audio)          return HELP_PAGE_AUDIO;
   if (pg == Page::Midi)           return HELP_PAGE_MIDI;
-  if (pg == Page::InstrumentEdit) return HELP_PAGE_INSTRUMENT;
+  if (pg == Page::Instruments || pg == Page::InstrumentType || pg == Page::InstrumentEdit) return HELP_PAGE_INSTRUMENT;
   if (pg == Page::Master)         return HELP_PAGE_MASTER;
   return HELP_PAGE_GLOBAL;
 }
