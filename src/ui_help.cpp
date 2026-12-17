@@ -110,6 +110,7 @@ PROGMEM static const char HELP_BODY_INSTRUMENT[] =
     "0|[see also pg1 GLOBAL help]\n"
     "0|SHIFT+R/L - flip between instrument MIDI learn assignments and edit views\n"
     "0|2xSHIFT - invoke CHORD/NOTE input tool\n"
+    "0|on LOAD button: hold OPT (INIT?), then OPT+EDIT resets instrument\n"
     "0|Currently available instruments:\n"
     "1|2-OP FM\n"
     "1|PHASE DIST\n"

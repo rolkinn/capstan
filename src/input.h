@@ -6,6 +6,7 @@ void pollKeys();
 bool inputOptHeld();
 bool inputShiftHeld();
 bool inputEditHeld();
+bool inputIsModalKeySwallowed();
 int inputOptHeaderHighlightCell();
 void inputSetMidiModifierHeld(uint8_t keyBit, bool held);
 void inputClearMidiModifierHeld(uint8_t keyBit);

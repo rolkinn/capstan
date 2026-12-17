@@ -89,6 +89,7 @@ INSTRUMENT
 - [see also pg1 GLOBAL help]
 - SHIFT+R/L - flip between instrument MIDI learn assignments and edit views
 - 2xSHIFT - invoke CHORD/NOTE input tool
+- on LOAD button: hold OPT (INIT?), then OPT+EDIT resets instrument
 - Currently available instruments:
   - 2-OP FM
   - PHASE DIST

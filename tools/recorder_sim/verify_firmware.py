@@ -723,7 +723,10 @@ def verify_dma_and_storage_source_invariants():
         and "INST_FX_COUNT  = 7" in instruments_h
         and "sizeof(FmVoice) == 76" in instruments_h
         and "InstFilterParams" in instruments_h
-        and all(lbl in page_inst_edit_cpp for lbl in ('"FILTER"', '"TYPE"', '"CUT"', '"RES"', '"AMT"', '"ATK"', '"DEC"', '"SUS"', '"REL"', '"DRV"', '"CHOR"', '"DLAY"', '"D.FB"', '"RVRB"', '"TAPE"', '"COMP"'))
+        and all(lbl in page_inst_edit_cpp for lbl in ('"FILTER"', '"FILTER: ENVELOPE"', '"INSTRUMENT FX"', '"INIT?"', '"%s INIT"', '"TYPE"', '"CUT"', '"RES"', '"AMT"', '"ATK"', '"DEC"', '"SUS"', '"REL"', '"DRV"', '"CHOR"', '"DLAY"', '"D.FB"', '"RVRB"', '"TAPE"', '"COMP"'))
+        and '"FLT: ENVELOPE"' not in page_inst_edit_cpp
+        and '"FX: INSTRUMENT EFFECTS"' not in page_inst_edit_cpp
+        and '"INST RESET"' not in page_inst_edit_cpp
         and "instGetTape(" in instruments_cpp
         and "instSetTape(" in instruments_cpp
         and "instGetComp(" in instruments_cpp

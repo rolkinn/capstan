@@ -62,6 +62,10 @@ FLASHMEM bool inputEditHeld() {
   return ((effectiveKeys() & BTN_EDIT) != 0) || midiEditHeld;
 }
 
+FLASHMEM bool inputIsModalKeySwallowed() {
+  return swallowModalKeys || swallowWakeKeys;
+}
+
 FLASHMEM void inputSwallowModalKeys() {
   swallowModalKeys = true;
 }
@@ -1245,6 +1249,7 @@ FLASHMEM void pollKeys() {
   if (swallowModalKeys) {
     if (now == 0) {
       swallowModalKeys = false;
+      uiForceRedraw();
     }
     repeatDir = 0;
     waveOptScrubDir = 0;
@@ -2354,6 +2359,9 @@ FLASHMEM void pollKeys() {
     editSawShift = true;
   }
   if (released & BTN_EDIT) {
+    uiForceRedraw();
+  }
+  if ((pressed | released) & (BTN_OPT | BTN_SHIFT)) {
     uiForceRedraw();
   }
   if (pressed & BTN_PLAY) {

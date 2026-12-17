@@ -1738,7 +1738,7 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
   }
 
   if (rowIdx == genBase + INST_GEN_OFF_FLT_ENV) {
-    drawSectionTitle(slotIdx, titleY, titleH, "FLT: ENVELOPE", COLOR_PUNCH, forceFull);
+    drawSectionTitle(slotIdx, titleY, titleH, "FILTER: ENVELOPE", COLOR_PUNCH, forceFull);
     for (int c = 0; c < INST_ENV_COUNT; c++) {
       int x = SX(6) + c * SX(62);
       int w = SX(60);
@@ -1754,7 +1754,7 @@ FLASHMEM static void drawSectionRowInSlot(const FmPatch &p, InstType iType, cons
 
   if (rowIdx == genBase + INST_GEN_OFF_FX) {
     const int instIdx = constrain(instListCursor, 0, NUM_INSTRUMENTS - 1);
-    drawSectionTitle(slotIdx, titleY, titleH, "FX: INSTRUMENT EFFECTS", ACCENT, forceFull);
+    drawSectionTitle(slotIdx, titleY, titleH, "INSTRUMENT FX", ACCENT, forceFull);
     for (int c = 0; c < INST_FX_COUNT; c++) {
       int x = SX(6) + (c * SX(266)) / 6;
       int nextX = (c + 1 < INST_FX_COUNT) ? (SX(6) + ((c + 1) * SX(266)) / 6) : SX(314);
@@ -2306,24 +2306,28 @@ FLASHMEM static void instEditDrawPage(bool full) {
     PROGMEM static const int btnW[2] = { SX(58),  SX(90)  };
     PROGMEM static const char *const btnLbl[2] = { "LOAD", "SAVE TO..." };
 
+    const bool overlayOpen = isInstSaveToModalOpen() || isSamplerKeyModalOpen() || isOverwriteConfirmModalOpen();
     for (int b = 0; b < 2; b++) {
       int colIdx = INST_HDR_LOAD + b;
       int bx = btnX[b];
       int bw = btnW[b];
       bool sel = (fmEditRow == FM_ROW_HEADER && fmEditCol == colIdx);
+      bool showInit = (colIdx == INST_HDR_LOAD) && sel && !overlayOpen &&
+                      !inputIsModalKeySwallowed() && inputOptHeld() && !inputShiftHeld();
       bool editHeld = sel && inputEditHeld();
-      uint16_t bg = sel ? (editHeld ? INK : ACCENT) : PANEL;
+      const char *lbl = showInit ? "INIT?" : btnLbl[b];
+      uint16_t bg = sel ? (showInit ? COLOR_REC : (editHeld ? INK : ACCENT)) : PANEL;
       uint16_t border = sel ? INK : MID;
       uint16_t fg = sel ? BG : LIGHT;
 
-      uint64_t k = hashStr(hashInit(), btnLbl[b]);
+      uint64_t k = hashStr(hashInit(), lbl);
       k = hashMix(k, (uint64_t)bg | ((uint64_t)border << 16) | ((uint64_t)fg << 32));
       if (full || k != prevFmCellKey[0][colIdx]) {
         prevFmCellKey[0][colIdx] = k;
         Surface s(bw, h0);
         s.drawBox(bg, border);
-        int lw = textWidth(btnLbl[b]);
-        s.drawText(max(SX(2), (bw - lw) / 2), TY(h0), btnLbl[b], fg);
+        int lw = textWidth(lbl);
+        s.drawText(max(SX(2), (bw - lw) / 2), TY(h0), lbl, fg);
         s.blit(bx, y0);
       }
     }
@@ -2758,8 +2762,16 @@ FLASHMEM static void instEditOnResetParam() {
   const int genBase = instGenBaseRow();
 
   if (fmEditRow == FM_ROW_HEADER) {
+    if (fmEditCol != INST_HDR_LOAD) {
+      return;
+    }
     fmSynthResetToDefault(instIdx, true);
-    uiShowToast("INST RESET");
+    if (iType == InstType::SoundFont) {
+      syncInstEditScroll();
+    }
+    char toast[32];
+    snprintf(toast, sizeof(toast), "%s INIT", instTypeName(iType));
+    uiShowToast(toast);
   } else if (fmEditRow == genBase + INST_GEN_OFF_AMP) {
     setEnvField(p.amp, fmEditCol, getEnvField(def.amp, fmEditCol));
     fmSynthRefreshEnvelopeRates(instIdx);
