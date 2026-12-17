@@ -130,6 +130,8 @@ PIANO ROLL EDITOR
 - 2xSHIFT - toggle top quick bar (KEY, SCALE, CHD, STP):
   - STP supports OFF, straight, and triplet grids (1/16T, 1/8T, 1/4T) plus external MIDI step input
 - on empty space (no selection): OPT+EDIT resets chord/voicing to single-note entry
+- top MSG row (above G9):
+  - EDIT - open MIDI message transmitter overlay, OPT+EDIT - clear cell
 
 MASTER
 - [see also pg1 GLOBAL help]

@@ -503,6 +503,54 @@ static volatile MidiPacket usbPktQueue[USB_PKT_QUEUE];
 static volatile uint32_t usbPktHead = 0, usbPktTail = 0;
 static volatile bool usbOut = false;
 
+// Dedicated low-priority outgoing rings for Piano Roll MIDI MSG packages (strictly yield to track notes/Thru)
+struct LowMidiPkt {
+  uint8_t status;
+  uint8_t d1;
+  uint8_t d2;
+  uint8_t len;
+};
+static_assert(sizeof(LowMidiPkt) == 4, "LowMidiPkt must be 4 bytes");
+static constexpr uint32_t LOW_PKT_QUEUE = 32;
+static volatile LowMidiPkt trsLowPktQueue[LOW_PKT_QUEUE];
+static volatile uint32_t trsLowPktHead = 0, trsLowPktTail = 0;
+static volatile LowMidiPkt usbLowPktQueue[LOW_PKT_QUEUE];
+static volatile uint32_t usbLowPktHead = 0, usbLowPktTail = 0;
+
+FLASHMEM __attribute__((noinline)) static void serviceTrsLowPrioSlow(uint32_t now) {
+  while (trsLowPktTail != trsLowPktHead && trsPktTail == trsPktHead) {
+    if (trsTickTail != trsTickHead && (int32_t)(now - trsTickDue[trsTickTail % TICK_QUEUE]) >= 0) {
+      break;
+    }
+    if (midiPort->availableForWrite() <= 0) return;
+    LowMidiPkt pkt{};
+    uint32_t irq = saveIrq();
+    bool got = false;
+    if (trsLowPktTail != trsLowPktHead && trsPktTail == trsPktHead) {
+      uint32_t idx = trsLowPktTail % LOW_PKT_QUEUE;
+      pkt.status = trsLowPktQueue[idx].status;
+      pkt.d1     = trsLowPktQueue[idx].d1;
+      pkt.d2     = trsLowPktQueue[idx].d2;
+      pkt.len    = trsLowPktQueue[idx].len;
+      trsLowPktTail++;
+      got = true;
+    }
+    restoreIrq(irq);
+    if (!got) break;
+    uint8_t n = (pkt.len > 3u) ? 3u : pkt.len;
+    if (n == 0u) continue;
+    trsActiveBytes[0] = pkt.status;
+    if (n >= 2u) trsActiveBytes[1] = pkt.d1;
+    if (n >= 3u) trsActiveBytes[2] = pkt.d2;
+    trsActivePos = 0;
+    trsActiveLen = n;
+    while (trsActivePos < trsActiveLen) {
+      if (midiPort->availableForWrite() <= 0) return;
+      midiPort->write(trsActiveBytes[trsActivePos++]);
+    }
+  }
+}
+
 static inline bool isMidiPacketDue(uint32_t dueUs, uint32_t nowUs) {
   return dueUs == 0u || (int32_t)(nowUs - dueUs) >= 0;
 }
@@ -606,6 +654,9 @@ void midiServiceTrsInOut() {
       midiPort->write(trsActiveBytes[trsActivePos++]);
     }
   }
+  if (__builtin_expect(trsLowPktTail != trsLowPktHead && trsPktTail == trsPktHead && trsActivePos >= trsActiveLen, 0)) {
+    serviceTrsLowPrioSlow(now);
+  }
 }
 
 FLASHMEM void midiBegin(HardwareSerial *port) {
@@ -686,6 +737,35 @@ void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMa
   restoreIrq(irq);
 }
 
+FLASHMEM void midiSendMsgLowPrio(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask) {
+  if (masterExportActive || !portMask || len <= 0) return;
+  if (status >= 0xFAu && status <= 0xFCu) {
+    portMask = midiInFilterOutgoingTransport(status, portMask);
+    if (!portMask) return;
+  }
+  uint8_t n = (len > 3) ? 3u : (uint8_t)len;
+  uint8_t b1 = d1 & 0x7Fu;
+  uint8_t b2 = d2 & 0x7Fu;
+  uint32_t irq = saveIrq();
+  if ((portMask & MIDI_PORT_TRS) && midiPort && (trsLowPktHead - trsLowPktTail < LOW_PKT_QUEUE)) {
+    uint32_t idx = trsLowPktHead % LOW_PKT_QUEUE;
+    trsLowPktQueue[idx].status = status;
+    trsLowPktQueue[idx].d1     = b1;
+    trsLowPktQueue[idx].d2     = b2;
+    trsLowPktQueue[idx].len    = n;
+    trsLowPktHead++;
+  }
+  if ((portMask & MIDI_PORT_USB) && usbOut && (usbLowPktHead - usbLowPktTail < LOW_PKT_QUEUE)) {
+    uint32_t idx = usbLowPktHead % LOW_PKT_QUEUE;
+    usbLowPktQueue[idx].status = status;
+    usbLowPktQueue[idx].d1     = b1;
+    usbLowPktQueue[idx].d2     = b2;
+    usbLowPktQueue[idx].len    = n;
+    usbLowPktHead++;
+  }
+  restoreIrq(irq);
+}
+
 static void queueTick(uint32_t due) {
   if (masterExportActive) return;
   uint8_t clkMask = midiActiveClockOutPorts();
@@ -704,12 +784,13 @@ FLASHMEM void midiOutAttachUsb() {
   uint32_t irq = saveIrq();
   usbTickTail = usbTickHead;
   usbPktTail = usbPktHead;
+  usbLowPktTail = usbLowPktHead;
   usbOut = true;
   restoreIrq(irq);
 }
 
 bool midiOutHasUsbPending(uint32_t now) {
-  if (usbTickTail == usbTickHead && usbPktTail == usbPktHead) return false;
+  if (usbTickTail == usbTickHead && usbPktTail == usbPktHead && usbLowPktTail == usbLowPktHead) return false;
   uint32_t irq = saveIrq();
   if (usbTickTail != usbTickHead && (int32_t)(now - usbTickDue[usbTickTail % TICK_QUEUE]) >= 0) {
     restoreIrq(irq);
@@ -733,6 +814,9 @@ bool midiOutHasUsbPending(uint32_t now) {
     if (isChan) blockedChMask |= chBit;
     else        blockedSys = true;
   }
+  if (!anyDue && count == 0u && usbLowPktTail != usbLowPktHead) {
+    anyDue = true;
+  }
   restoreIrq(irq);
   return anyDue;
 }
@@ -742,6 +826,26 @@ int midiOutTakeUsbPackets(MidiPacket *out, int max, uint32_t nowUs, bool forceAl
   uint32_t irq = saveIrq();
   while (n < max && popDueMidiPacket(usbPktQueue, USB_PKT_QUEUE, usbPktHead, usbPktTail, nowUs, forceAll, out[n])) {
     n++;
+  }
+  restoreIrq(irq);
+  return n;
+}
+
+FLASHMEM __attribute__((noinline)) int midiOutTakeUsbLowPrioPackets(MidiPacket *out, int max, bool forceAll) {
+  if (usbLowPktTail == usbLowPktHead) return 0;
+  int n = 0;
+  uint32_t irq = saveIrq();
+  if (forceAll || usbPktTail == usbPktHead) {
+    while (n < max && usbLowPktTail != usbLowPktHead) {
+      uint32_t idx = usbLowPktTail % LOW_PKT_QUEUE;
+      out[n].dueUs  = 0u;
+      out[n].status = usbLowPktQueue[idx].status;
+      out[n].d1     = usbLowPktQueue[idx].d1;
+      out[n].d2     = usbLowPktQueue[idx].d2;
+      out[n].len    = usbLowPktQueue[idx].len;
+      usbLowPktTail++;
+      n++;
+    }
   }
   restoreIrq(irq);
   return n;

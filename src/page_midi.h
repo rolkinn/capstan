@@ -32,3 +32,13 @@ void midiNoteEditorFlushSelectionForPlay();
 void midiNoteEditorMoveSelected(uint8_t dir);
 void flushMidiPendingWaveEdit();
 void serviceMidiPendingWaveMute(uint8_t currentKeys, bool editUsedAsMod);
+
+// Piano Roll MIDI MSG Transmitter Table Overlay (2xEDIT on top "MIDI MSG" row)
+bool isMidiMsgModalOpen();
+void openMidiMsgModal(int track, uint32_t cellTick);
+void closeMidiMsgModal(bool commit = true);
+void drawMidiMsgModal(bool full);
+void midiMsgModalDir(uint8_t dir);
+void midiMsgModalAdjust(int dx, int dy, int delta);
+void midiMsgModalEditPress();
+void midiMsgModalResetPress();

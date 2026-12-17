@@ -1336,6 +1336,35 @@ def verify_dma_and_storage_source_invariants():
         "Phase 4 invariants (P4.1 chromatic varispeed/TAPE+SYNTH/0.5x-2x rec, P4.2 motor inertia & MIDI brake, P4.3 bounce-to-sampler chopper, P4.4 _UNDO.TMP pass undo, P4.5 micro-splice declicker & oxide modes, P4.6 6-DUB tape dub macros) are enforced",
     )
 
+    # 1af. Piano Roll Top MIDI MSG Row & Table Overlay Transmitter
+    midi_seq_h = (SRC_DIR / "midi_seq.h").read_text(encoding="utf-8")
+    check(
+        "PIANO_ROW_MIDI_MSG = 128" in page_midi_cpp
+        and "drawMidiMsgModal(" in page_midi_cpp
+        and "midiSendMsgLowPrio(" in engine_cpp
+        and "midiSendMsgLowPrio(" in midi_seq_cpp
+        and "sf2RequestBankPreset(" in inst_sf2_cpp
+        and "sf2RequestBankPreset(" in midi_seq_cpp
+        and "MIDI_MSG_ST_SONG_SEL" in midi_seq_h
+        and "isMidiMsgModalOpen()" in ui_cpp
+        and "isMidiMsgModalOpen()" in input_cpp
+        and '"M%d MIDI MSG at %03ld.%ld.%ld.%ld.%ld"' in page_midi_cpp
+        and '"ADD CC#: VALUE"' in page_midi_cpp
+        and all(
+            lbl in page_midi_cpp
+            for lbl in (
+                '"Song Select"',
+                '"Start/Cont/Stop"',
+                '"Set SPP"',
+                '"Bank / PC"',
+                '"All Notes Off"',
+                '"All Sounds Off"',
+                '"CC#: VALUE"',
+            )
+        ),
+        "Piano Roll top MIDI MSG row (above G9), 7-row + NEW table overlay, low-priority TRS/USB queue, and deferred SF2 Bank/PC hooks are wired",
+    )
+
 
 def verify_wav_and_binary_headers():
     print("\n=== 2. Binary Format & WAV Sector-Alignment Checks ===")

@@ -4,6 +4,7 @@
 #include "midi_map.h"
 #include "instruments.h"
 #include "inst_sampler.h"
+#include "inst_sf2.h"
 #include "storage.h"
 #include "paged_dir_scanner.h"
 #include "tuner.h"
@@ -1035,13 +1036,26 @@ FLASHMEM static bool eraseEventsInRange(int t, uint32_t fromTick, uint32_t toTic
   return false;
 }
 
-// Insert an event in sorted tick order into track t (at identical ticks, Note-Offs precede Note-Ons)
+static inline uint8_t midiMsgOrderRank(uint8_t st) {
+  if (st == MIDI_MSG_ST_SONG_SEL) return 1u;
+  if (st == MIDI_MSG_ST_SET_SPP) return 2u;
+  if (st == MIDI_MSG_ST_ALL_SOUNDS_OFF) return 3u;
+  if (st == MIDI_MSG_ST_ALL_NOTES_OFF) return 4u;
+  if (st >= MIDI_MSG_ST_BANK_PC_BASE && st <= (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + MIDI_MSG_DEST_MAX)) return 5u;
+  if (st >= MIDI_MSG_ST_CC_BASE && st <= (uint8_t)(MIDI_MSG_ST_CC_BASE + MIDI_MSG_DEST_MAX)) return 6u;
+  if (st == MIDI_MSG_ST_TRANSPORT) return 7u;
+  return 8u;
+}
+
+// Insert an event in sorted tick order into track t (at identical ticks: Note-Offs, then MIDI MSG in wire order, then Note-Ons)
 FLASHMEM static bool insertEventSorted(int t, const MidiEvent &e, bool fromRecording = false) {
   SeqEditGuard guard;
   MidiTrack &mt = midiTracks[t];
   if (!ensureTrackPoolCap(t, mt.eventCount + 1u)) return false;
   MidiEvent *ev = trackEvents(t);
   const bool eIsOff = isNoteOffEv(e);
+  const bool eIsMsg = isMidiMsgEvent(e);
+  const uint8_t eMsgRank = eIsMsg ? midiMsgOrderRank(e.status) : 0u;
 
   // Fast path: append at end if tick >= last event's tick
   uint32_t pos = mt.eventCount;
@@ -1052,11 +1066,19 @@ FLASHMEM static bool insertEventSorted(int t, const MidiEvent &e, bool fromRecor
       pos--;
       continue;
     }
-    if (prev.tick == e.tick && eIsOff && !isNoteOffEv(prev)) {
-      if (!(fromRecording && (prev.status & 0xF0) == 0x90 && prev.data1 == e.data1)) {
-        ev[pos] = prev;
-        pos--;
-        continue;
+    if (prev.tick == e.tick) {
+      if (eIsOff && !isNoteOffEv(prev)) {
+        if (!(fromRecording && (prev.status & 0xF0) == 0x90 && prev.data1 == e.data1)) {
+          ev[pos] = prev;
+          pos--;
+          continue;
+        }
+      } else if (eIsMsg && !isNoteOffEv(prev)) {
+        if (!isMidiMsgEvent(prev) || midiMsgOrderRank(prev.status) > eMsgRank) {
+          ev[pos] = prev;
+          pos--;
+          continue;
+        }
       }
     }
     break;
@@ -1311,6 +1333,78 @@ FLASHMEM void midiSeqOnSeek(uint32_t tapeFrame, float bpm) {
   midiSeqAllNotesOff();
 }
 
+FLASHMEM static uint8_t midiMsgPortMaskFromCode(uint8_t code) {
+  if (code == MIDI_MSG_PORT_TRS) return MIDI_PORT_TRS;
+  if (code == MIDI_MSG_PORT_USB) return MIDI_PORT_USB;
+  return MIDI_PORT_BOTH;
+}
+
+FLASHMEM __attribute__((noinline)) static void dispatchMidiMsgEventSlow(
+    int t, uint8_t trackOutCh, const MidiEvent &e) {
+  const uint8_t st = e.status;
+  if (st == MIDI_MSG_ST_SONG_SEL) {
+    if (e.data2 <= 127u) {
+      midiSendMsgLowPrio(0xF3u, e.data2, 0u, 2, midiMsgPortMaskFromCode(e.data1));
+    }
+    return;
+  }
+  if (st == MIDI_MSG_ST_SET_SPP) {
+    uint32_t spp = e.tick / 120u;
+    if (spp > 16383u) spp = 16383u;
+    midiSendMsgLowPrio(0xF2u, (uint8_t)(spp & 0x7Fu), (uint8_t)((spp >> 7) & 0x7Fu), 3,
+                       midiMsgPortMaskFromCode(e.data1));
+    return;
+  }
+  if (st == MIDI_MSG_ST_TRANSPORT) {
+    uint8_t rt = (e.data2 == MIDI_MSG_TR_START) ? 0xFAu
+               : (e.data2 == MIDI_MSG_TR_CONT)  ? 0xFBu
+               : (e.data2 == MIDI_MSG_TR_STOP)  ? 0xFCu : 0u;
+    if (rt != 0u) {
+      midiSendMsgLowPrio(rt, 0u, 0u, 1, midiMsgPortMaskFromCode(e.data1));
+    }
+    return;
+  }
+  if (st == MIDI_MSG_ST_ALL_SOUNDS_OFF || st == MIDI_MSG_ST_ALL_NOTES_OFF) {
+    uint8_t rawDest = e.data1;
+    uint8_t effDest = (rawDest == MIDI_MSG_DEST_TRK) ? trackOutCh : rawDest;
+    uint8_t ccNum = (st == MIDI_MSG_ST_ALL_SOUNDS_OFF) ? 120u : 123u;
+    if (effDest >= 1u && effDest <= 16u) {
+      midiSendMsgLowPrio((uint8_t)(0xB0u | (effDest - 1u)), ccNum, 0u, 3, MIDI_PORT_BOTH);
+    } else if (effDest >= 17u && effDest <= MAX_MIDI_OUT_CHAN) {
+      fmSynthCC((int)effDest - 17, ccNum, 0u, (uint8_t)t);
+    }
+    return;
+  }
+  if (st >= MIDI_MSG_ST_BANK_PC_BASE && st <= (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + MIDI_MSG_DEST_MAX)) {
+    uint8_t rawDest = (uint8_t)(st - MIDI_MSG_ST_BANK_PC_BASE);
+    uint8_t effDest = (rawDest == MIDI_MSG_DEST_TRK) ? trackOutCh : rawDest;
+    if (effDest >= 1u && effDest <= 16u) {
+      uint8_t ch0 = (uint8_t)(effDest - 1u);
+      if (e.data1 <= 127u) {
+        midiSendMsgLowPrio((uint8_t)(0xB0u | ch0), 0u, e.data1, 3, MIDI_PORT_BOTH);
+      }
+      if (e.data2 <= 127u) {
+        midiSendMsgLowPrio((uint8_t)(0xC0u | ch0), e.data2, 0u, 2, MIDI_PORT_BOTH);
+      }
+    } else if (effDest >= 17u && effDest <= MAX_MIDI_OUT_CHAN) {
+      int16_t b = (e.data1 <= 127u) ? (int16_t)e.data1 : (int16_t)-1;
+      int16_t p = (e.data2 <= 127u) ? (int16_t)e.data2 : (int16_t)-1;
+      sf2RequestBankPreset((int)effDest - 17, b, p);
+    }
+    return;
+  }
+  if (st >= MIDI_MSG_ST_CC_BASE && st <= (uint8_t)(MIDI_MSG_ST_CC_BASE + MIDI_MSG_DEST_MAX)) {
+    if (e.data1 > 127u || e.data2 > 127u) return;
+    uint8_t rawDest = (uint8_t)(st - MIDI_MSG_ST_CC_BASE);
+    uint8_t effDest = (rawDest == MIDI_MSG_DEST_TRK) ? trackOutCh : rawDest;
+    if (effDest >= 1u && effDest <= 16u) {
+      midiSendMsgLowPrio((uint8_t)(0xB0u | (effDest - 1u)), e.data1, e.data2, 3, MIDI_PORT_BOTH);
+    } else if (effDest >= 17u && effDest <= MAX_MIDI_OUT_CHAN) {
+      fmSynthCC((int)effDest - 17, e.data1, e.data2, (uint8_t)t);
+    }
+  }
+}
+
 // Dispatch due playback events across all unmuted MIDI tracks up to curTick (with forward 128-sample lookahead).
 // Safe to call from both 1 kHz usbTimer ISR (fromIsr == true) and loop() / keepStreaming() (fromIsr == false).
 static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
@@ -1402,7 +1496,8 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
       continue;
     }
     const MidiEvent *ev = trackEvents(t);
-    bool audible = !mt.muted && (!anyMidiSolo || mt.solo) && (mt.outChannel != 0);
+    const bool trackActive = !mt.muted && (!anyMidiSolo || mt.solo);
+    const bool audible = trackActive && (mt.outChannel != 0);
     if (!audible) {
       cancelDeferredNotesForTrack((uint8_t)t);
       clearTrackActiveNotes(t);
@@ -1410,6 +1505,10 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
     if (rev) {
       while (mt.playIndex > 0 && ev[mt.playIndex - 1].tick >= curTick) {
         const MidiEvent &e = ev[mt.playIndex - 1];
+        if (__builtin_expect((e.status & 0x80u) == 0u, 0)) {
+          mt.playIndex--;
+          continue;
+        }
         if (audible) {
           uint8_t hi = e.status & 0xF0;
           uint8_t outStatus = e.status;
@@ -1463,6 +1562,14 @@ static void midiSeqDispatchPlayback(float curBpm, bool fromIsr) {
       const uint32_t limitTick = (mt.recWindowActive && mt.armMode == ArmMode::Record) ? curTick : lookaheadTick;
       while (mt.playIndex < mt.eventCount && ev[mt.playIndex].tick <= limitTick) {
         const MidiEvent &e = ev[mt.playIndex];
+        if (__builtin_expect((e.status & 0x80u) == 0u, 0)) {
+          if (trackActive && isMidiMsgEvent(e)) {
+            dispatchMidiMsgEventSlow(t, mt.outChannel, e);
+            mt.lastActivityMs = nowMs;
+          }
+          mt.playIndex++;
+          continue;
+        }
         if (audible) {
           uint8_t hi = e.status & 0xF0;
           if (hi == 0x90 && e.data2 == 0) {
@@ -1587,7 +1694,7 @@ FLASHMEM static void drainMidiInputRing(float curBpm, int selectedMidiTrack, boo
     const bool isLocalInst  = (m.source >= 10 && m.source < 10 + NUM_INSTRUMENTS);
 
     if (!msgRunning && !isLocalTrack && !isLocalInst && isMidiNoteEditorOpen() &&
-        (typeHi == 0x90 || typeHi == 0x80)) {
+        !isMidiMsgModalOpen() && (typeHi == 0x90 || typeHi == 0x80)) {
       midiNoteEditorExternalMidi(typeHi == 0x90 && m.d2 > 0, m.d1, m.d2);
     }
 
@@ -2787,7 +2894,7 @@ FLASHMEM bool midiSeqQuantizeRegion(int track, uint32_t startFrame, uint32_t end
           openIdx[note] = -1;
         }
       }
-    } else {
+    } else if (!isMidiMsgEvent(ev[i])) {
       if (ev[i].tick >= startTick && ev[i].tick < endTick) {
         uint32_t qTick = quantizeTick(ev[i].tick);
         if (qTick != ev[i].tick) {
@@ -3328,6 +3435,224 @@ FLASHMEM bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick
 }
 
 // ============================================================================
+// Piano Roll MIDI MSG Transmitter Cell Load / Save / Clear (1/32nd Grid Cells)
+// ============================================================================
+FLASHMEM void midiMsgPackageInitDefault(MidiMsgPackage &pkg) {
+  memset(&pkg, 0, sizeof(pkg));
+  pkg.songSelPort   = MIDI_MSG_PORT_BOTH;
+  pkg.songSelVal    = MIDI_MSG_VAL_NONE;
+  pkg.transportPort = MIDI_MSG_PORT_BOTH;
+  pkg.transportCmd  = MIDI_MSG_TR_NONE;
+  pkg.sppPort       = MIDI_MSG_PORT_BOTH;
+  pkg.sppOn         = 0u;
+  pkg.bankPcDest    = MIDI_MSG_DEST_TRK;
+  pkg.bankVal       = MIDI_MSG_VAL_NONE;
+  pkg.pcVal         = MIDI_MSG_VAL_NONE;
+  pkg.allNotesDest  = MIDI_MSG_DEST_TRK;
+  pkg.allNotesOn    = 0u;
+  pkg.allSoundsDest = MIDI_MSG_DEST_TRK;
+  pkg.allSoundsOn   = 0u;
+  pkg.ccCount       = 1u;
+  for (int i = 0; i < MAX_MIDI_MSG_CC_ROWS; i++) {
+    pkg.ccs[i] = {MIDI_MSG_DEST_TRK, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
+  }
+}
+
+FLASHMEM int midiSeqCountMidiMsgAtCell(int track, uint32_t cellTick) {
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return 0;
+  const uint32_t stepTicks = MIDI_PPQN / 8u;
+  const uint32_t cStart = (cellTick / stepTicks) * stepTicks;
+  const uint32_t cEnd = cStart + stepTicks;
+  const MidiTrack &mt = midiTracks[track];
+  const MidiEvent *ev = trackEvents(track);
+  int count = 0;
+  for (uint32_t i = 0; i < mt.eventCount; i++) {
+    if (ev[i].tick < cStart) continue;
+    if (ev[i].tick >= cEnd) break;
+    if (isMidiMsgEvent(ev[i])) count++;
+  }
+  return count;
+}
+
+FLASHMEM void midiSeqLoadMidiMsgCell(int track, uint32_t cellTick, MidiMsgPackage &outPkg) {
+  midiMsgPackageInitDefault(outPkg);
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return;
+  const uint32_t stepTicks = MIDI_PPQN / 8u;
+  const uint32_t cStart = (cellTick / stepTicks) * stepTicks;
+  const uint32_t cEnd = cStart + stepTicks;
+  const MidiTrack &mt = midiTracks[track];
+  const MidiEvent *ev = trackEvents(track);
+  uint8_t loadedCcs = 0u;
+
+  for (uint32_t i = 0; i < mt.eventCount; i++) {
+    const MidiEvent &e = ev[i];
+    if (e.tick < cStart) continue;
+    if (e.tick >= cEnd) break;
+    if (!isMidiMsgEvent(e)) continue;
+    const uint8_t st = e.status;
+    if (st == MIDI_MSG_ST_SONG_SEL) {
+      outPkg.songSelPort = min(e.data1, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+      outPkg.songSelVal  = (e.data2 <= 127u) ? e.data2 : MIDI_MSG_VAL_NONE;
+    } else if (st == MIDI_MSG_ST_SET_SPP) {
+      outPkg.sppPort = min(e.data1, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+      outPkg.sppOn   = (e.data2 != 0u) ? 1u : 0u;
+    } else if (st == MIDI_MSG_ST_TRANSPORT) {
+      outPkg.transportPort = min(e.data1, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+      outPkg.transportCmd  = min(e.data2, (uint8_t)(MIDI_MSG_TR_COUNT - 1u));
+    } else if (st == MIDI_MSG_ST_ALL_NOTES_OFF) {
+      outPkg.allNotesDest = min(e.data1, MIDI_MSG_DEST_MAX);
+      outPkg.allNotesOn   = (e.data2 != 0u) ? 1u : 0u;
+    } else if (st == MIDI_MSG_ST_ALL_SOUNDS_OFF) {
+      outPkg.allSoundsDest = min(e.data1, MIDI_MSG_DEST_MAX);
+      outPkg.allSoundsOn   = (e.data2 != 0u) ? 1u : 0u;
+    } else if (st >= MIDI_MSG_ST_BANK_PC_BASE && st <= (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + MIDI_MSG_DEST_MAX)) {
+      outPkg.bankPcDest = (uint8_t)(st - MIDI_MSG_ST_BANK_PC_BASE);
+      outPkg.bankVal    = (e.data1 <= 127u) ? e.data1 : MIDI_MSG_VAL_NONE;
+      outPkg.pcVal      = (e.data2 <= 127u) ? e.data2 : MIDI_MSG_VAL_NONE;
+    } else if (st >= MIDI_MSG_ST_CC_BASE && st <= (uint8_t)(MIDI_MSG_ST_CC_BASE + MIDI_MSG_DEST_MAX)) {
+      if (loadedCcs < MAX_MIDI_MSG_CC_ROWS && e.data1 <= 127u && e.data2 <= 127u) {
+        outPkg.ccs[loadedCcs++] = {(uint8_t)(st - MIDI_MSG_ST_CC_BASE), e.data1, e.data2};
+      }
+    }
+  }
+  outPkg.ccCount = (loadedCcs > 0u) ? loadedCcs : 1u;
+}
+
+FLASHMEM bool midiSeqSaveMidiMsgCell(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
+                                     float bpm, bool *outPoolFull) {
+  if (outPoolFull) *outPoolFull = false;
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
+
+  const uint32_t stepTicks = MIDI_PPQN / 8u;
+  const uint32_t maxAllowedTick = max(1u, framesToMidiTicks(MAX_REC_FRAMES, bpm));
+  const uint32_t cStart = min((cellTick / stepTicks) * stepTicks, maxAllowedTick - 1u);
+  const uint32_t cEnd = cStart + stepTicks;
+
+  // Build ordered active MIDI MSG events (MIDI 1.0 safe wire order)
+  MidiEvent want[6 + MAX_MIDI_MSG_CC_ROWS];
+  uint32_t wantCnt = 0u;
+
+  if (pkg.songSelVal <= 127u) {
+    want[wantCnt++] = {cStart, MIDI_MSG_ST_SONG_SEL,
+                       min(pkg.songSelPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u)), pkg.songSelVal, 0u};
+  }
+  if (pkg.sppOn != 0u) {
+    want[wantCnt++] = {cStart, MIDI_MSG_ST_SET_SPP,
+                       min(pkg.sppPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u)), 1u, 0u};
+  }
+  if (pkg.allSoundsOn != 0u) {
+    want[wantCnt++] = {cStart, MIDI_MSG_ST_ALL_SOUNDS_OFF,
+                       min(pkg.allSoundsDest, MIDI_MSG_DEST_MAX), 1u, 0u};
+  }
+  if (pkg.allNotesOn != 0u) {
+    want[wantCnt++] = {cStart, MIDI_MSG_ST_ALL_NOTES_OFF,
+                       min(pkg.allNotesDest, MIDI_MSG_DEST_MAX), 1u, 0u};
+  }
+  if (pkg.bankVal <= 127u || pkg.pcVal <= 127u) {
+    uint8_t d = min(pkg.bankPcDest, MIDI_MSG_DEST_MAX);
+    want[wantCnt++] = {cStart, (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + d),
+                       (pkg.bankVal <= 127u) ? pkg.bankVal : MIDI_MSG_VAL_NONE,
+                       (pkg.pcVal <= 127u) ? pkg.pcVal : MIDI_MSG_VAL_NONE, 0u};
+  }
+  uint8_t ccLim = min(pkg.ccCount, (uint8_t)MAX_MIDI_MSG_CC_ROWS);
+  for (uint8_t i = 0; i < ccLim; i++) {
+    if (pkg.ccs[i].cc <= 127u && pkg.ccs[i].val <= 127u) {
+      uint8_t d = min(pkg.ccs[i].dest, MIDI_MSG_DEST_MAX);
+      want[wantCnt++] = {cStart, (uint8_t)(MIDI_MSG_ST_CC_BASE + d), pkg.ccs[i].cc, pkg.ccs[i].val, 0u};
+    }
+  }
+  if (pkg.transportCmd >= MIDI_MSG_TR_START && pkg.transportCmd < MIDI_MSG_TR_COUNT) {
+    want[wantCnt++] = {cStart, MIDI_MSG_ST_TRANSPORT,
+                       min(pkg.transportPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u)), pkg.transportCmd, 0u};
+  }
+
+  // Compare against existing MIDI MSG events in [cStart, cEnd) so no-op opens never dirty the song
+  {
+    const MidiTrack &mt = midiTracks[track];
+    const MidiEvent *ev = trackEvents(track);
+    uint32_t existCnt = 0u;
+    bool identical = true;
+    for (uint32_t i = 0; i < mt.eventCount; i++) {
+      if (ev[i].tick < cStart) continue;
+      if (ev[i].tick >= cEnd) break;
+      if (!isMidiMsgEvent(ev[i])) continue;
+      if (existCnt >= wantCnt ||
+          ev[i].tick != want[existCnt].tick ||
+          ev[i].status != want[existCnt].status ||
+          ev[i].data1 != want[existCnt].data1 ||
+          ev[i].data2 != want[existCnt].data2) {
+        identical = false;
+      }
+      existCnt++;
+    }
+    if (identical && existCnt == wantCnt) {
+      return true;
+    }
+    if (wantCnt > existCnt && (wantCnt - existCnt) > midiSeqRemainingPoolEvents()) {
+      if (outPoolFull) *outPoolFull = true;
+      return false;
+    }
+  }
+
+  // Remove existing MIDI MSG events in [cStart, cEnd), then insert the updated package
+  {
+    SeqEditGuard guard;
+    MidiTrack &mt = midiTracks[track];
+    MidiEvent *ev = trackEvents(track);
+    uint32_t writeIdx = 0u;
+    for (uint32_t i = 0; i < mt.eventCount; i++) {
+      if (ev[i].tick >= cStart && ev[i].tick < cEnd && isMidiMsgEvent(ev[i])) {
+        continue;
+      }
+      if (writeIdx != i) ev[writeIdx] = ev[i];
+      writeIdx++;
+    }
+    mt.eventCount = writeIdx;
+    mt.overviewVersion++;
+  }
+
+  bool ok = true;
+  for (uint32_t i = 0; i < wantCnt; i++) {
+    if (!insertEventSorted(track, want[i])) {
+      ok = false;
+      if (outPoolFull) *outPoolFull = true;
+      break;
+    }
+  }
+  midiSeqFinalizeBatchEdit(track, bpm);
+  return ok;
+}
+
+FLASHMEM bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm) {
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
+  const uint32_t stepTicks = MIDI_PPQN / 8u;
+  const uint32_t cStart = (cellTick / stepTicks) * stepTicks;
+  const uint32_t cEnd = cStart + stepTicks;
+  bool removed = false;
+  {
+    SeqEditGuard guard;
+    MidiTrack &mt = midiTracks[track];
+    MidiEvent *ev = trackEvents(track);
+    uint32_t writeIdx = 0u;
+    for (uint32_t i = 0; i < mt.eventCount; i++) {
+      if (ev[i].tick >= cStart && ev[i].tick < cEnd && isMidiMsgEvent(ev[i])) {
+        removed = true;
+        continue;
+      }
+      if (writeIdx != i) ev[writeIdx] = ev[i];
+      writeIdx++;
+    }
+    if (removed) {
+      mt.eventCount = writeIdx;
+      mt.overviewVersion++;
+    }
+  }
+  if (!removed) return false;
+  midiSeqFinalizeBatchEdit(track, bpm);
+  return true;
+}
+
+// ============================================================================
 // Standard MIDI File (.mid, SMF Format 0) Export to /Capstan/SONGS/<Song>/MIDI/
 // ============================================================================
 FLASHMEM static void formatGridPointForMid(uint32_t frames, float curBpm, char *out, size_t sz) {
@@ -3462,6 +3787,50 @@ FLASHMEM static bool writeStandardMidiFile(const char *filePath, int track,
     if (isClip) {
       if (e.tick < startTick) continue;
       if (e.tick > endTick) break;
+    }
+
+    if (isMidiMsgEvent(e)) {
+      if (isClip && e.tick == endTick) continue;
+      uint32_t relTick = isClip ? min(e.tick - startTick, clipSpanTicks) : e.tick;
+      uint8_t st = e.status;
+      auto resolveSmfCh = [&](uint8_t rawDest, uint8_t &outCh0) FLASHMEM -> bool {
+        if (rawDest == MIDI_MSG_DEST_TRK) {
+          outCh0 = ch;
+          return true;
+        }
+        if (rawDest >= 1u && rawDest <= 16u) {
+          outCh0 = (uint8_t)((rawDest - 1u) & 0x0Fu);
+          return true;
+        }
+        return false;
+      };
+      auto emitSmf3 = [&](uint8_t sByte, uint8_t b1, uint8_t b2) FLASHMEM -> bool {
+        uint32_t delta = (relTick >= prevTick) ? (relTick - prevTick) : 0u;
+        prevTick = relTick;
+        return emitVlq(delta) && emitByte(sByte) && emitByte(b1 & 0x7Fu) && emitByte(b2 & 0x7Fu);
+      };
+      auto emitSmf2 = [&](uint8_t sByte, uint8_t b1) FLASHMEM -> bool {
+        uint32_t delta = (relTick >= prevTick) ? (relTick - prevTick) : 0u;
+        prevTick = relTick;
+        return emitVlq(delta) && emitByte(sByte) && emitByte(b1 & 0x7Fu);
+      };
+      uint8_t outCh0 = ch;
+      if (st == MIDI_MSG_ST_ALL_SOUNDS_OFF && resolveSmfCh(e.data1, outCh0)) {
+        if (!emitSmf3((uint8_t)(0xB0u | outCh0), 120u, 0u)) { ok = false; break; }
+      } else if (st == MIDI_MSG_ST_ALL_NOTES_OFF && resolveSmfCh(e.data1, outCh0)) {
+        if (!emitSmf3((uint8_t)(0xB0u | outCh0), 123u, 0u)) { ok = false; break; }
+      } else if (st >= MIDI_MSG_ST_BANK_PC_BASE && st <= (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + MIDI_MSG_DEST_MAX)) {
+        if (resolveSmfCh((uint8_t)(st - MIDI_MSG_ST_BANK_PC_BASE), outCh0)) {
+          if (e.data1 <= 127u && !emitSmf3((uint8_t)(0xB0u | outCh0), 0u, e.data1)) { ok = false; break; }
+          if (e.data2 <= 127u && !emitSmf2((uint8_t)(0xC0u | outCh0), e.data2)) { ok = false; break; }
+        }
+      } else if (st >= MIDI_MSG_ST_CC_BASE && st <= (uint8_t)(MIDI_MSG_ST_CC_BASE + MIDI_MSG_DEST_MAX)) {
+        if (e.data1 <= 127u && e.data2 <= 127u &&
+            resolveSmfCh((uint8_t)(st - MIDI_MSG_ST_CC_BASE), outCh0)) {
+          if (!emitSmf3((uint8_t)(0xB0u | outCh0), e.data1, e.data2)) { ok = false; break; }
+        }
+      }
+      continue;
     }
 
     uint8_t hi = e.status & 0xF0;

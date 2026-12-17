@@ -253,6 +253,8 @@ static uint16_t clipboardSf2Preset = 0;
 static uint8_t clipboardSf2CcCount = 0;
 static uint8_t clipboardSf2CcPairs[64] = {};
 static volatile int8_t pendingCcPreset[NUM_INSTRUMENTS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static volatile int8_t pendingReqBank[NUM_INSTRUMENTS] = { -2, -2, -2, -2, -2, -2, -2, -2 };
+static volatile int8_t pendingReqPreset[NUM_INSTRUMENTS] = { -2, -2, -2, -2, -2, -2, -2, -2 };
 
 // Fast O(1) ISR/Note-On envelope, hold, delay, LFO, and SVF cutoff LUTs in Flash (PROGMEM)
 PROGMEM static const float sf2AtkIncLut[128] = {
@@ -2696,6 +2698,17 @@ FLASHMEM void sf2RequestCcPreset(int instIdx, uint8_t ccVal127) {
   pendingCcPreset[instIdx] = (int8_t)(ccVal127 & 0x7Fu);
 }
 
+FLASHMEM void sf2RequestBankPreset(int instIdx, int16_t bank, int16_t preset) {
+  if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS) return;
+  int8_t b = (bank >= 0 && bank <= 127) ? (int8_t)bank : (int8_t)-1;
+  int8_t p = (preset >= 0 && preset <= 127) ? (int8_t)preset : (int8_t)-1;
+  if (b < 0 && p < 0) return;
+  uint32_t irq = saveIrq();
+  pendingReqBank[instIdx] = b;
+  pendingReqPreset[instIdx] = p;
+  restoreIrq(irq);
+}
+
 FLASHMEM bool sf2StepPreset(int instIdx, int delta) {
   if (instIdx < 0 || instIdx >= NUM_INSTRUMENTS || !sf2Slots[instIdx].valid) return false;
   int total = (int)sf2Slots[instIdx].totalPresets;
@@ -2745,6 +2758,8 @@ FLASHMEM void sf2ResetAll() {
   for (int i = 0; i < NUM_INSTRUMENTS; i++) {
     sf2Slots[i] = Sf2SlotMeta{};
     pendingCcPreset[i] = -1;
+    pendingReqBank[i] = -2;
+    pendingReqPreset[i] = -2;
     sf2ResetModControllers(i);
   }
   clipboardSf2SrcSlot = -1;
@@ -2768,6 +2783,8 @@ FLASHMEM void sf2ClearSlot(int instIdx) {
   releaseSlotZonesAndStreams(instIdx, true);
   sf2Slots[instIdx] = Sf2SlotMeta{};
   pendingCcPreset[instIdx] = -1;
+  pendingReqBank[instIdx] = -2;
+  pendingReqPreset[instIdx] = -2;
   sf2ResetModControllers(instIdx);
   sf2SlotDir[instIdx][0] = '\0';
   sf2SlotFile[instIdx][0] = '\0';
@@ -3124,6 +3141,40 @@ FLASHMEM void sf2ServiceStreams(bool fromCheckpoint) {
             if (sf2SelectPresetByIndex(inst, wantIdx)) {
               markSongDirty();
               uiForceRedraw();
+            }
+          }
+        }
+      }
+      int8_t reqB = -2, reqP = -2;
+      {
+        uint32_t irq = saveIrq();
+        reqB = pendingReqBank[inst];
+        reqP = pendingReqPreset[inst];
+        if ((reqB >= -1 || reqP >= -1) && !(isSf2BrowserOpen() && sf2BrowserTargetSlot() == inst)) {
+          pendingReqBank[inst] = -2;
+          pendingReqPreset[inst] = -2;
+        } else {
+          reqB = -2;
+          reqP = -2;
+        }
+        restoreIrq(irq);
+      }
+      if (reqB >= -1 || reqP >= -1) {
+        if ((InstType)fmSynthPatch(inst).type == InstType::SoundFont && sf2Slots[inst].valid) {
+          int wantBank = (reqB >= 0) ? (int)reqB : (int)sf2Slots[inst].curBank;
+          int wantPreset = (reqP >= 0) ? (int)reqP : (int)sf2Slots[inst].curPresetNum;
+          if (wantBank != (int)sf2Slots[inst].curBank || wantPreset != (int)sf2Slots[inst].curPresetNum) {
+            char fullPath[SAMPLER_PATH_MAX];
+            resolveSf2FullPath(inst, fullPath, sizeof(fullPath));
+            FsFile f = SD.sdfs.open(fullPath, O_RDONLY);
+            if (f.isOpen()) {
+              fmSynthSilenceInst(inst);
+              bool ok = loadSf2PresetForSlot(inst, f, wantBank, wantPreset, -1);
+              f.close();
+              if (ok) {
+                samplerPrewarmSf2File(fullPath, sf2Slots[inst].fileTag);
+                uiForceRedraw();
+              }
             }
           }
         }

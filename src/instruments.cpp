@@ -1123,6 +1123,15 @@ static void applyCcInIsr(int instIdx, uint8_t cc, uint8_t val) {
   val &= 0x7F;
   if (cc == 120 || cc == 123) {
     applySilenceInstInIsr(instIdx);
+    if (cc == 120) {
+      for (int i = 0; i < NUM_FM_VOICES; i++) {
+        if (voices[i].active && voices[i].instIdx == (uint8_t)instIdx) {
+          voices[i].active = false;
+          voices[i].ampStage = EnvStage::Idle;
+          voices[i].fltStage = EnvStage::Idle;
+        }
+      }
+    }
     return;
   }
   if (instMidiMapHasRoutedCc(instIdx, cc)) {

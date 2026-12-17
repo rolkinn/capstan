@@ -310,9 +310,11 @@ uint8_t midiActiveClockOutPorts();
 void midiSendNow(uint8_t status, uint8_t portMask = MIDI_PORT_BOTH);
 void midiSendClockNow(uint8_t status);
 void midiSendMsg(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask = MIDI_PORT_BOTH, uint32_t dueUs = 0);
+void midiSendMsgLowPrio(uint8_t status, uint8_t d1, uint8_t d2, int len, uint8_t portMask = MIDI_PORT_BOTH);
 void midiOutAttachUsb();
 bool midiOutHasUsbPending(uint32_t now);
 int midiOutTakeUsbPackets(MidiPacket *out, int max, uint32_t nowUs = 0, bool forceAll = false);
+int midiOutTakeUsbLowPrioPackets(MidiPacket *out, int max, bool forceAll = false);
 int midiOutTakeUsbTicks(uint32_t now, int max);
 
 class LooperEngine : public AudioStream {

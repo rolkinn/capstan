@@ -15,11 +15,12 @@ static int lastMidiTrackRow = -1;
 static int lastMidiTrackCell = -1;
 
 // MIDI Note Sequence Editor (Multi-Octave Dynamic Magnifier Piano Roll + 1/32nd Timeline Grid Overlay) state
-static constexpr int PIANO_MAX_STRIPS  = 56;      // Up to ~4.3 octaves visible at 4px/6px compact key height
+static constexpr int PIANO_ROW_MIDI_MSG = 128;    // Virtual top row right above G9 (127)
+static constexpr int PIANO_MAX_STRIPS   = 58;     // Up to ~4.3 octaves + MIDI MSG row visible at 4px/6px
 static constexpr int PIANO_DEFAULT_BASE_NOTE = 36; // Starts anchored at C2 (cursor at C4 = 60)
 static bool noteEdActive = false;
 static int noteEdTrack = 0;
-static int noteEdCursorNote = 60; // C4 (Middle C in Scientific Pitch C4 = 60)
+static int noteEdCursorNote = 60; // C4 (Middle C in Scientific Pitch C4 = 60), 128 = MIDI MSG row
 static int noteEdBaseNote = PIANO_DEFAULT_BASE_NOTE;
 static uint32_t noteEdTick = 0;
 static bool noteEdPlacing = false;
@@ -45,6 +46,21 @@ static uint8_t extStepHeldCount = 0;
 static uint8_t extStepVel       = 100;
 static char    midiSeqHdrBuf[12] = "M1:SEQ";
 static uint64_t prevPianoStripKey[PIANO_MAX_STRIPS] = {};
+
+// Piano Roll MIDI MSG Transmitter Table Overlay state (reuses prevPianoStripKey[0..7] for dirty keys)
+static constexpr int MIDI_MSG_VISIBLE_ROWS = 7;
+static constexpr uint8_t MIDI_MSG_ZONE_LIST = 0u;
+static constexpr uint8_t MIDI_MSG_ZONE_CLR  = 1u;
+static bool midiMsgModalOpen = false;
+static uint8_t midiMsgZone = MIDI_MSG_ZONE_LIST;
+static int8_t midiMsgRow = 0;
+static int8_t midiMsgScroll = 0;
+static int8_t midiMsgCol = 0;
+static bool midiMsgClrConfirm = false;
+static uint32_t midiMsgClrConfirmUntilMs = 0;
+static uint8_t midiMsgTrack = 0;
+static uint32_t midiMsgCellTick = 0;
+static MidiMsgPackage midiMsgPkg{};
 
 static constexpr uint8_t STEP_ADV_COUNT = 10;
 PROGMEM static const char *const STEP_ADV_LABELS[STEP_ADV_COUNT] = {
@@ -162,6 +178,10 @@ FLASHMEM void serviceMidiPendingWaveMute(uint8_t currentKeys, bool editUsedAsMod
 }
 
 FLASHMEM static const char *midiHeaderTitle() {
+  if (midiMsgModalOpen) {
+    snprintf(midiSeqHdrBuf, sizeof(midiSeqHdrBuf), "M%d:MSG", constrain((int)midiMsgTrack + 1, 1, 8));
+    return midiSeqHdrBuf;
+  }
   if (noteEdActive) {
     snprintf(midiSeqHdrBuf, sizeof(midiSeqHdrBuf), "M%d:SEQ", constrain(noteEdTrack + 1, 1, 8));
     return midiSeqHdrBuf;
@@ -473,6 +493,18 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
         for (uint32_t i = startIdx; i < evCnt; i++) {
           const MidiEvent &e = evs[i];
           if (e.tick > endTick && openCount <= 0) break;
+
+          if (isMidiMsgEvent(e)) {
+            if (e.tick >= startTick && e.tick <= endTick) {
+              int64_t rel = (int64_t)e.tick - (int64_t)curTick;
+              int mx = playCol + (int)((rel * innerW) / windowTicks);
+              if (mx >= 0 && mx < innerW) {
+                int mw = min(max(1, SX(2)), innerW - mx);
+                s.fillRect(offX + mx, offY, mw, 2, (mt.muted || silencedBySolo) ? DIM : ACCENT);
+              }
+            }
+            continue;
+          }
 
           uint8_t hi = e.status & 0xF0;
           uint8_t note = e.data1 & 0x7F;
@@ -949,6 +981,12 @@ FLASHMEM static int buildActiveEditorStamp(uint8_t baseNote, uint8_t outNotes[MU
 // Build 128-bit mask of keys that expand to 2x height (main cursor + active chord ghost tones)
 FLASHMEM static void buildExpandedKeyMask(uint32_t outMask[4], int &outMinNote, int &outMaxNote, int &outCount) {
   memset(outMask, 0, sizeof(uint32_t) * 4);
+  if (noteEdCursorNote >= PIANO_ROW_MIDI_MSG) {
+    outMinNote = PIANO_ROW_MIDI_MSG;
+    outMaxNote = PIANO_ROW_MIDI_MSG;
+    outCount = 1;
+    return;
+  }
   const int cur = constrain(noteEdCursorNote, 0, 127);
   outMask[cur >> 5] |= (1u << (cur & 31));
   outMinNote = cur;
@@ -973,7 +1011,7 @@ FLASHMEM static void buildExpandedKeyMask(uint32_t outMask[4], int &outMinNote, 
 
 // Exact pixel height for a given MIDI note row:
 // - Highlighted cursor / chord keys: 12px (Model:01) / 16px (Model:02)
-// - Un-highlighted C landmark keys:   6px (Model:01) /  8px (Model:02)
+// - Un-highlighted C / MIDI MSG landmark rows: 6px (Model:01) / 8px (Model:02)
 // - All other un-highlighted keys:    4px (Model:01) /  6px (Model:02)
 static constexpr int PIANO_SMALL_KEY_H =
 #if defined(ARDUINO_TEENSY_MICROMOD)
@@ -985,6 +1023,9 @@ static constexpr int PIANO_SMALL_KEY_H =
 FLASHMEM static inline int pianoRowHeightPx(int note, const uint32_t expMask[4]) {
   constexpr int cKeyH    = SY(6);  // 6px on Model:01, 8px on Model:02
   constexpr int tallKeyH = SY(12); // 12px on Model:01, 16px on Model:02
+  if (note >= PIANO_ROW_MIDI_MSG) {
+    return (noteEdCursorNote == PIANO_ROW_MIDI_MSG) ? tallKeyH : cKeyH;
+  }
   int n = constrain(note, 0, 127);
   if ((expMask[n >> 5] & (1u << (n & 31))) != 0) {
     return tallKeyH;
@@ -992,14 +1033,14 @@ FLASHMEM static inline int pianoRowHeightPx(int note, const uint32_t expMask[4])
   return ((n % 12) == 0) ? cKeyH : PIANO_SMALL_KEY_H;
 }
 
-// Highest baseNote whose [baseNote..127] suffix fits note 127 at full height inside totalOverlayH
+// Highest baseNote whose [baseNote..PIANO_ROW_MIDI_MSG] suffix fits MIDI MSG row at full height inside totalOverlayH
 FLASHMEM static int computeMaxValidPianoBase(int totalOverlayH, const uint32_t expMask[4]) {
   int maxValidBase = 0;
   int suffixPx = 0;
-  for (int n = 127; n >= 0; n--) {
+  for (int n = PIANO_ROW_MIDI_MSG; n >= 0; n--) {
     int h = pianoRowHeightPx(n, expMask);
     if (suffixPx + h > totalOverlayH) {
-      maxValidBase = min(127, n + 1);
+      maxValidBase = min(PIANO_ROW_MIDI_MSG, n + 1);
       break;
     }
     suffixPx += h;
@@ -1041,16 +1082,17 @@ FLASHMEM static void computeFramedBaseRange(int targetMin, int targetMax,
 // Dead-zone vertical camera with Smart Chord Framing & 3-tier pixel height accounting
 FLASHMEM static void syncNoteEditorViewport() {
   constexpr int totalOverlayH = SCREEN_H - SY(24); // 216px on Model:01, 288px on Model:02
-  const int cur = constrain(noteEdCursorNote, 0, 127);
+  const int cur = constrain(noteEdCursorNote, 0, PIANO_ROW_MIDI_MSG);
+  const bool onMsgRow = (cur == PIANO_ROW_MIDI_MSG);
   uint32_t expMask[4];
   int minReq = cur, maxReq = cur, expCount = 1;
   buildExpandedKeyMask(expMask, minReq, maxReq, expCount);
 
   const int maxValidBase = computeMaxValidPianoBase(totalOverlayH, expMask);
 
-  const bool chordActive = !noteEdHasPickup && (noteEdStampShape != STAMP_SINGLE);
-  const bool optPrevNow = noteEdOptPreview && inputOptHeld();
-  const bool twoLineChordBox = !noteEdHasPickup &&
+  const bool chordActive = !onMsgRow && !noteEdHasPickup && (noteEdStampShape != STAMP_SINGLE);
+  const bool optPrevNow = !onMsgRow && noteEdOptPreview && inputOptHeld();
+  const bool twoLineChordBox = !onMsgRow && !noteEdHasPickup &&
                                (chordActive || optPrevNow) &&
                                (noteEdPlacing || selNoteCount <= 0 || optPrevNow);
   const int wantTopPx = SY(24);
@@ -1215,6 +1257,7 @@ FLASHMEM void openMidiNoteEditor(int track) {
   noteEdHasPickup = false;
   noteEdToolBarOpen = false;
   noteEdOptPreview = false;
+  midiMsgModalOpen = false;
   extStepCount = 0;
   extStepHeldCount = 0;
   selNoteCount = 0;
@@ -1260,6 +1303,9 @@ FLASHMEM void midiNoteEditorCommitIfPlacing() {
 }
 
 FLASHMEM void closeMidiNoteEditor() {
+  if (midiMsgModalOpen) {
+    closeMidiMsgModal(true);
+  }
   if (!noteEdActive) return;
   midiNoteEditorCommitIfPlacing();
   commitSelectedNotes(false);
@@ -1307,7 +1353,9 @@ FLASHMEM void midiNoteEditorToolBarAdjust(int delta) {
       noteEdAddExt = false;
       noteEdAddBass = false;
     }
-    auditionNoteEditorStamp((uint8_t)noteEdCursorNote, (uint8_t)constrain(noteEdVelocity, 1, 127), false);
+    if (noteEdCursorNote < PIANO_ROW_MIDI_MSG) {
+      auditionNoteEditorStamp((uint8_t)noteEdCursorNote, (uint8_t)constrain(noteEdVelocity, 1, 127), false);
+    }
   } else {
     noteEdStepAdv = (uint8_t)constrain((int)noteEdStepAdv + delta, 0, (int)STEP_ADV_COUNT - 1);
   }
@@ -1334,7 +1382,9 @@ FLASHMEM void midiNoteEditorPlayDir(int dx, int dy) {
   }
   if (changed) {
     syncNoteEditorViewport();
-    auditionNoteEditorStamp((uint8_t)noteEdCursorNote, (uint8_t)constrain(noteEdVelocity, 1, 127), noteEdHasPickup);
+    if (noteEdCursorNote < PIANO_ROW_MIDI_MSG) {
+      auditionNoteEditorStamp((uint8_t)noteEdCursorNote, (uint8_t)constrain(noteEdVelocity, 1, 127), noteEdHasPickup);
+    }
     invalidateMidiNoteEditorCache();
     uiForceRedraw();
   }
@@ -1345,6 +1395,16 @@ FLASHMEM void midiNoteEditorOptDir(uint8_t dir) {
   int dy = ((dir & BTN_UP) ? 1 : 0) - ((dir & BTN_DOWN) ? 1 : 0);
   const bool left  = (dir & BTN_LEFT) != 0;
   const bool right = (dir & BTN_RIGHT) != 0;
+  if (noteEdCursorNote >= PIANO_ROW_MIDI_MSG) {
+    if (dy < 0) {
+      noteEdCursorNote = musicStepScaleNote(127, 0, musicRoot(), musicScale(),
+                                            noteEdStampShape != STAMP_SINGLE);
+      syncNoteEditorViewport();
+      invalidateMidiNoteEditorCache();
+      uiForceRedraw();
+    }
+    return;
+  }
   bool changed = false;
 
   if (right && !left) {
@@ -1503,7 +1563,7 @@ FLASHMEM void midiNoteEditorDir(uint8_t dir, bool shiftHeld) {
   }
   if (dy != 0) {
     int pitchStep = dy * (shiftHeld ? 5 : 1);
-    noteEdCursorNote = constrain(noteEdCursorNote + pitchStep, 0, 127);
+    noteEdCursorNote = constrain(noteEdCursorNote + pitchStep, 0, PIANO_ROW_MIDI_MSG);
     syncNoteEditorViewport();
   }
   uiForceRedraw();
@@ -1598,6 +1658,16 @@ FLASHMEM void midiNoteEditorEditPress(bool shiftHeld) {
 
   const uint32_t stepTicks = MIDI_PPQN / 8; // 60 ticks per 1/32nd
   const uint32_t maxTick = max(1u, framesToMidiTicks(MAX_REC_FRAMES, bpm));
+
+  if (noteEdCursorNote >= PIANO_ROW_MIDI_MSG) {
+    if (shiftHeld || noteEdPlacing) return;
+    if (selNoteCount > 0) {
+      commitSelectedNotes(false);
+    }
+    const uint32_t cellTick = (noteEdTick / stepTicks) * stepTicks;
+    openMidiMsgModal(noteEdTrack, cellTick);
+    return;
+  }
 
   if (shiftHeld && !noteEdPlacing) {
     uint32_t curTick = noteEdTick;
@@ -1824,6 +1894,16 @@ FLASHMEM void midiNoteEditorResetPress() {
     uiForceRedraw();
     return;
   }
+  if (noteEdCursorNote >= PIANO_ROW_MIDI_MSG) {
+    const uint32_t stepTicks = MIDI_PPQN / 8u;
+    const uint32_t cellTick = (noteEdTick / stepTicks) * stepTicks;
+    if (midiSeqClearMidiMsgCell(noteEdTrack, cellTick, bpm)) {
+      uiShowToast("MSG CLEARED");
+      invalidateMidiNoteEditorCache();
+    }
+    uiForceRedraw();
+    return;
+  }
   const uint32_t curTick = noteEdTick;
   const uint8_t curNote = (uint8_t)constrain(noteEdCursorNote, 0, 127);
   uint32_t fStart = 0, fEnd = 0;
@@ -1895,6 +1975,8 @@ FLASHMEM static uint64_t miniKeyGlyphBits(char c) {
     case 'E': return 0b11111100001000011110100001000011111ULL;
     case 'F': return 0b11111100001000011110100001000010000ULL;
     case 'G': return 0b01110100011000010111100011000101110ULL;
+    case 'M': return 0b10001110111010110101100011000110001ULL;
+    case 'S': return 0b01111100001000001110000010000111110ULL;
     case 'b': return 0b10000100001111010001100011000111110ULL;
     case 'x': return 0b00000000001000101010001000101010001ULL;
     case '#': return 0b01010010101111101010111110101001010ULL;
@@ -1971,6 +2053,8 @@ FLASHMEM static uint32_t miniKeyGlyphBits5(char c, int &outW) {
     case 'E': return 0b1111010000111001000011110u;
     case 'F': return 0b1111010000111001000010000u;
     case 'G': return 0b0111010000101101001001110u;
+    case 'M': outW = 5; return 0b1000111011101011000110001u;
+    case 'S': return 0b0111010000011000001011100u;
     case 'b': return 0b1000010000111001001011100u;
     case 'x': return 0b0000010010011000110010010u;
     case '#': outW = 5; return 0b0101011111010101111101010u;
@@ -2027,7 +2111,8 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
   int stampPreviewCount = 0;
   uint32_t stampNoteMask[4] = {};
   uint32_t expandedKeyMask[4] = {};
-  {
+  const bool cursorOnMsgRow = (noteEdCursorNote >= PIANO_ROW_MIDI_MSG);
+  if (!cursorOnMsgRow) {
     uint8_t cn = (uint8_t)constrain(noteEdCursorNote, 0, 127);
     expandedKeyMask[cn >> 5] |= (1u << (cn & 31));
     if (!noteEdHasPickup && noteEdStampShape != STAMP_SINGLE) {
@@ -2044,7 +2129,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
     }
   }
 
-  // Pack rows upward from baseNote into TOTAL_OVERLAY_H (12/16px highlighted, 6/8px C keys, 4/6px other keys)
+  // Pack rows upward from baseNote into TOTAL_OVERLAY_H (12/16px highlighted, 6/8px C/MIDI MSG, 4/6px other keys)
   uint8_t stripNote[PIANO_MAX_STRIPS];
   int16_t stripY[PIANO_MAX_STRIPS];
   uint8_t stripH[PIANO_MAX_STRIPS];
@@ -2057,7 +2142,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
     uint8_t upNote[PIANO_MAX_STRIPS];
     uint8_t upH[PIANO_MAX_STRIPS];
     int remPx = TOTAL_OVERLAY_H;
-    for (int n = baseNote; n <= 127 && remPx > 0 && visCount < PIANO_MAX_STRIPS; n++) {
+    for (int n = baseNote; n <= PIANO_ROW_MIDI_MSG && remPx > 0 && visCount < PIANO_MAX_STRIPS; n++) {
       int wantH = pianoRowHeightPx(n, expandedKeyMask);
       if (wantH > remPx) {
         // Only absorb tiny <4px/<6px slivers into the previous row; never drop a valid >=smallKeyH top row
@@ -2118,10 +2203,20 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
     uint8_t sel;
     uint8_t pad;
   };
+  struct VisMsgCell {
+    int16_t x0;
+    int16_t x1;
+    uint8_t count;
+    uint8_t hit;
+  };
   static constexpr int MAX_VIS_NOTES = 160;
+  static constexpr int MAX_VIS_MSG_CELLS = 64;
   static constexpr int MAX_OFFSCREEN_TICKS = 64;
   VisNoteBox visNotes[MAX_VIS_NOTES];
   int visNoteCount = 0;
+  VisMsgCell visMsgCells[MAX_VIS_MSG_CELLS];
+  int visMsgCellCount = 0;
+  uint32_t lastMsgCellIdx = 0xFFFFFFFFu;
   const int unselVisCap = MAX_VIS_NOTES - min(selNoteCount, 64);
   OffscreenTick topTicks[MAX_OFFSCREEN_TICKS];
   OffscreenTick botTicks[MAX_OFFSCREEN_TICKS];
@@ -2220,6 +2315,37 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
       const MidiEvent &e = evs[i];
       if (e.tick > endTick && openCount <= 0) break;
 
+      if (isMidiMsgEvent(e)) {
+        if (e.tick >= startTick && e.tick <= endTick) {
+          uint32_t cellIdx = e.tick / stepTicks;
+          if (cellIdx == lastMsgCellIdx && visMsgCellCount > 0) {
+            if (visMsgCells[visMsgCellCount - 1].count < 255u) {
+              visMsgCells[visMsgCellCount - 1].count++;
+            }
+          } else {
+            lastMsgCellIdx = cellIdx;
+            uint32_t t0 = cellIdx * stepTicks;
+            uint32_t t1 = t0 + stepTicks;
+            int64_t rel0 = (int64_t)t0 - (int64_t)curTick;
+            int64_t rel1 = (int64_t)t1 - (int64_t)curTick;
+            int px0 = PLAY_COL + (int)((rel0 * GRID_INNER_W) / windowTicks);
+            int px1 = PLAY_COL + (int)((rel1 * GRID_INNER_W) / windowTicks);
+            if (px1 <= px0) px1 = px0 + max(2, stepPxW);
+            if (px1 > 0 && px0 < GRID_INNER_W) {
+              int16_t cx0 = (int16_t)constrain(px0, 0, GRID_INNER_W - 1);
+              int16_t cx1 = (int16_t)constrain(px1, (int)cx0 + 1, GRID_INNER_W);
+              if (PIANO_ROW_MIDI_MSG > topVisNote) {
+                pushOffTick(topTicks, topTickCount, cx0, cx1, true);
+              } else if (visMsgCellCount < MAX_VIS_MSG_CELLS) {
+                uint8_t hit = (cursorOnMsgRow && (curTick / stepTicks) == cellIdx) ? 1u : 0u;
+                visMsgCells[visMsgCellCount++] = {cx0, cx1, 1u, hit};
+              }
+            }
+          }
+        }
+        continue;
+      }
+
       uint8_t hi = e.status & 0xF0;
       uint8_t note = e.data1 & 0x7F;
       bool isNoteOn = (hi == 0x90 && e.data2 > 0);
@@ -2288,7 +2414,13 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
   uint8_t infoNote = (uint8_t)constrain(noteEdCursorNote, 0, 127);
   uint8_t infoVel = (uint8_t)constrain(noteEdVelocity, 1, 127);
   bool cursorOnNote = false;
-  if (noteEdPlacing) {
+  const uint32_t curMsgCellTick = (curTick / stepTicks) * stepTicks;
+  const int curMsgCellCount = cursorOnMsgRow ? midiSeqCountMidiMsgAtCell(noteEdTrack, curMsgCellTick) : 0;
+
+  if (cursorOnMsgRow) {
+    showNoteInfoBox = true;
+    warnInfoBox = (curMsgCellCount > 0);
+  } else if (noteEdPlacing) {
     showNoteInfoBox = true;
     cursorOnNote = true;
   } else {
@@ -2306,7 +2438,7 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
     }
     showNoteInfoBox = cursorOnNote || (selNoteCount > 0) || (noteEdStampShape != STAMP_SINGLE) || (noteEdStepAdv > 0) || optPreviewNow;
   }
-  const bool showStampNotes = !noteEdHasPickup && ((noteEdStampShape != STAMP_SINGLE) || optPreviewNow);
+  const bool showStampNotes = !cursorOnMsgRow && !noteEdHasPickup && ((noteEdStampShape != STAMP_SINGLE) || optPreviewNow);
   const bool twoLineInfoBox = showNoteInfoBox && showStampNotes && (optPreviewNow || selNoteCount <= 0 || noteEdPlacing);
   const int curInfoBoxH = twoLineInfoBox ? SY(30) : SY(18);
   const int curInfoBoxY = TOTAL_OVERLAY_H - 1 - SY(2) - curInfoBoxH;
@@ -2322,7 +2454,14 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
   if (showNoteInfoBox) {
     char noteLbl[8];
     musicFormatNoteOctave(infoNote, curRoot, curScl, noteLbl, sizeof(noteLbl));
-    if (twoLineInfoBox) {
+    if (cursorOnMsgRow) {
+      if (curMsgCellCount > 0) {
+        snprintf(infoBoxStr, sizeof(infoBoxStr), "MSG: %d ACTIVE", curMsgCellCount);
+      } else {
+        snprintf(infoBoxStr, sizeof(infoBoxStr), "MSG (EDIT)");
+      }
+      infoBoxW = min(GRID_INNER_W - SX(6), max(SX(86), textWidth(infoBoxStr) + SX(12)));
+    } else if (twoLineInfoBox) {
       snprintf(infoRightStr, sizeof(infoRightStr), "VEL%03u", (unsigned)infoVel);
       infoRightW = textWidth(infoRightStr);
       const int maxBoxW = GRID_INNER_W - SX(6);
@@ -2408,15 +2547,18 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
 
   for (int st = 0; st < visCount; st++) {
     const int note = (int)stripNote[st];
-    const int semi = note % 12;
-    const bool isBlack = (semi == 1 || semi == 3 || semi == 6 || semi == 8 || semi == 10);
+    const bool isMsgRow = (note >= PIANO_ROW_MIDI_MSG);
+    const int semi = isMsgRow ? 0 : (note % 12);
+    const bool isBlack = !isMsgRow && (semi == 1 || semi == 3 || semi == 6 || semi == 8 || semi == 10);
     const int pKeyH = (int)stripH[st];
     const int stripY0 = (int)stripY[st];
     const int stripY1 = stripY0 + pKeyH;
-    const bool isExpKey = ((expandedKeyMask[note >> 5] & (1u << (note & 31))) != 0);
+    const bool isExpKey = isMsgRow
+                              ? (noteEdCursorNote == PIANO_ROW_MIDI_MSG)
+                              : ((expandedKeyMask[note >> 5] & (1u << (note & 31))) != 0);
     const bool isTallKey = isExpKey && (pKeyH >= tallKeyH - 2);
     const bool stripHasCursor = (note == noteEdCursorNote);
-    const bool stripHasStampTone = ((stampNoteMask[note >> 5] & (1u << (note & 31))) != 0);
+    const bool stripHasStampTone = !isMsgRow && ((stampNoteMask[note >> 5] & (1u << (note & 31))) != 0);
     const bool stripInInfoBoxZone = (stripY1 > curInfoBoxY && stripY0 < curInfoBoxY + curInfoBoxH);
     const bool stripInTopBarZone  = noteEdToolBarOpen && (stripY1 > TOP_BAR_Y && stripY0 < TOP_BAR_Y + TOP_BAR_H);
 
@@ -2467,13 +2609,23 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
         hk = hashStr(hk, infoBoxStr);
       }
     }
-    for (int v = 0; v < visNoteCount; v++) {
-      if (visNotes[v].note == (uint8_t)note) {
-        hk = hashMix(hk, (uint64_t)visNotes[v].note |
-                         ((uint64_t)visNotes[v].flags << 8) |
-                         ((uint64_t)visNotes[v].vel << 16) |
-                         ((uint64_t)(uint16_t)visNotes[v].x0 << 24) |
-                         ((uint64_t)(uint16_t)visNotes[v].x1 << 40));
+    if (isMsgRow) {
+      hk = hashMix(hk, (uint64_t)visMsgCellCount | 0xA5000000ULL);
+      for (int m = 0; m < visMsgCellCount; m++) {
+        hk = hashMix(hk, (uint64_t)(uint16_t)visMsgCells[m].x0 |
+                         ((uint64_t)(uint16_t)visMsgCells[m].x1 << 16) |
+                         ((uint64_t)visMsgCells[m].count << 32) |
+                         ((uint64_t)visMsgCells[m].hit << 40));
+      }
+    } else {
+      for (int v = 0; v < visNoteCount; v++) {
+        if (visNotes[v].note == (uint8_t)note) {
+          hk = hashMix(hk, (uint64_t)visNotes[v].note |
+                           ((uint64_t)visNotes[v].flags << 8) |
+                           ((uint64_t)visNotes[v].vel << 16) |
+                           ((uint64_t)(uint16_t)visNotes[v].x0 << 24) |
+                           ((uint64_t)(uint16_t)visNotes[v].x1 << 40));
+        }
       }
     }
     if (st == 0) {
@@ -2498,8 +2650,26 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
 
     Surface s(SCREEN_W, pKeyH);
 
-    // 1. Draw Realistic Piano Key (shorter black keys w/ wrapped white-key shoulders) & Grid Row Background
-    {
+    // 1. Draw Realistic Piano Key (or top "MIDI MSG" header row) & Grid Row Background
+    if (isMsgRow) {
+      s.fillRect(0, 0, PX, pKeyH, COLOR_MIDI);
+      s.fillRect(PIANO_W - PX, 0, PX, pKeyH, stripHasCursor ? INK : ACCENT);
+      uint16_t capBg = stripHasCursor ? ACCENT : blend565(ACCENT, PANEL, 56);
+      uint16_t capFg = stripHasCursor ? BG : ACCENT;
+      s.fillRect(PX, 0, PIANO_W - 2 * PX, pKeyH - 1, capBg);
+      s.fillRect(PX, pKeyH - 1, PIANO_W - 2 * PX, 1, DARK);
+      int fontH = isTallKey ? TALL_KEY_FONT_H : COMPACT_KEY_FONT_H;
+      int lblY = max(0, (pKeyH - 1 - fontH) / 2);
+      if (isTallKey) {
+        drawTallKeyLabel(s, PX + SX(2), lblY, "MSG", capFg);
+      } else {
+        drawCompactKeyLabel(s, PX + SX(2), lblY, "MSG", capFg);
+      }
+      uint16_t rowBg = stripHasCursor ? blend565(ACCENT, BG, 42) : blend565(ACCENT, BG, 16);
+      s.fillRect(GRID_X, 0, GRID_INNER_W, pKeyH - 1, rowBg);
+      s.fillRect(GRID_X, pKeyH - 1, GRID_INNER_W, 1, ACCENT_DARK);
+      s.fillRect(SCREEN_W - PX, 0, PX, pKeyH, COLOR_MIDI);
+    } else {
       bool isCurNote = stripHasCursor;
       bool isStampHarmony = !isCurNote && stripHasStampTone;
       bool inScale = (curScl != SCALE_CHROMATIC) && musicNoteInScale((uint8_t)note, curRoot, curScl);
@@ -2651,77 +2821,94 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
       }
     }
 
-    // 3. Draw Recorded Horizontal Rectangular Note Boxes
+    // 3. Draw Recorded Horizontal Rectangular Note Boxes (or MIDI MSG Cell Markers on top row)
     {
       int by = (pKeyH <= 4) ? 0 : 1;
       int bh = max(2, pKeyH - 1 - by);
 
-      for (int v = 0; v < visNoteCount; v++) {
-        if (visNotes[v].note != (uint8_t)note) continue;
-        int bx = GRID_X + visNotes[v].x0;
-        int bw = max(2, (int)(visNotes[v].x1 - visNotes[v].x0));
-        if (bx + bw > GRID_X + GRID_INNER_W) bw = GRID_X + GRID_INNER_W - bx;
-        if (bw <= 0) continue;
-
-        bool cursorInside = (visNotes[v].flags & 1u) != 0;
-        bool isSel = (visNotes[v].flags & 2u) != 0;
-        int vel = constrain((int)visNotes[v].vel, 1, 127);
-        uint16_t boxBorder;
-        uint16_t boxFill;
-        if (isSel) {
-          boxBorder = cursorInside ? INK : COLOR_WARN;
-          uint8_t selFillW = cursorInside ? 225u : (uint8_t)(105 + (vel * 115) / 127);
-          boxFill = blend565(COLOR_WARN, BG, selFillW);
-        } else if (trackMuted) {
-          boxBorder = cursorInside ? INK : blend565(DIM, BG, (uint8_t)(110 + (vel * 145) / 127));
-          boxFill = blend565(MID, BG, (uint8_t)(65 + (vel * 125) / 127));
-        } else {
-          uint16_t velBorder;
-          if (vel <= 100) {
-            uint8_t bdW = (uint8_t)(105 + ((vel - 1) * 150) / 99);
-            uint8_t flW = (uint8_t)(68 + ((vel - 1) * 104) / 99);
-            velBorder = blend565(COLOR_MIDI, BG, bdW);
-            boxFill = blend565(COLOR_MIDI, BG, flW);
-          } else {
-            uint8_t hiBdW = (uint8_t)(((vel - 100) * 160) / 27);
-            uint8_t baseFlW = (uint8_t)min(255, 172 + ((vel - 100) * 83) / 27);
-            velBorder = blend565(INK, COLOR_MIDI, hiBdW);
-            boxFill = blend565(COLOR_MIDI, BG, baseFlW);
-            if (vel >= 112) {
-              boxFill = blend565(INK, boxFill, (uint8_t)(((vel - 111) * 110) / 16));
-            }
+      if (isMsgRow) {
+        for (int m = 0; m < visMsgCellCount; m++) {
+          int bx = GRID_X + visMsgCells[m].x0;
+          int bw = max(2, (int)(visMsgCells[m].x1 - visMsgCells[m].x0));
+          if (bx + bw > GRID_X + GRID_INNER_W) bw = GRID_X + GRID_INNER_W - bx;
+          if (bw <= 0) continue;
+          bool hit = (visMsgCells[m].hit != 0u);
+          uint16_t boxBorder = hit ? INK : (trackMuted ? DIM : ACCENT);
+          uint16_t boxFill = trackMuted ? blend565(MID, BG, 110)
+                                        : (hit ? ACCENT : blend565(ACCENT, BG, 165));
+          s.fillRect(bx, by, bw, bh, boxBorder);
+          if (bw > 2 && bh > 2) {
+            s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, boxFill);
           }
-          boxBorder = cursorInside ? INK : velBorder;
+        }
+      } else {
+        for (int v = 0; v < visNoteCount; v++) {
+          if (visNotes[v].note != (uint8_t)note) continue;
+          int bx = GRID_X + visNotes[v].x0;
+          int bw = max(2, (int)(visNotes[v].x1 - visNotes[v].x0));
+          if (bx + bw > GRID_X + GRID_INNER_W) bw = GRID_X + GRID_INNER_W - bx;
+          if (bw <= 0) continue;
+
+          bool cursorInside = (visNotes[v].flags & 1u) != 0;
+          bool isSel = (visNotes[v].flags & 2u) != 0;
+          int vel = constrain((int)visNotes[v].vel, 1, 127);
+          uint16_t boxBorder;
+          uint16_t boxFill;
+          if (isSel) {
+            boxBorder = cursorInside ? INK : COLOR_WARN;
+            uint8_t selFillW = cursorInside ? 225u : (uint8_t)(105 + (vel * 115) / 127);
+            boxFill = blend565(COLOR_WARN, BG, selFillW);
+          } else if (trackMuted) {
+            boxBorder = cursorInside ? INK : blend565(DIM, BG, (uint8_t)(110 + (vel * 145) / 127));
+            boxFill = blend565(MID, BG, (uint8_t)(65 + (vel * 125) / 127));
+          } else {
+            uint16_t velBorder;
+            if (vel <= 100) {
+              uint8_t bdW = (uint8_t)(105 + ((vel - 1) * 150) / 99);
+              uint8_t flW = (uint8_t)(68 + ((vel - 1) * 104) / 99);
+              velBorder = blend565(COLOR_MIDI, BG, bdW);
+              boxFill = blend565(COLOR_MIDI, BG, flW);
+            } else {
+              uint8_t hiBdW = (uint8_t)(((vel - 100) * 160) / 27);
+              uint8_t baseFlW = (uint8_t)min(255, 172 + ((vel - 100) * 83) / 27);
+              velBorder = blend565(INK, COLOR_MIDI, hiBdW);
+              boxFill = blend565(COLOR_MIDI, BG, baseFlW);
+              if (vel >= 112) {
+                boxFill = blend565(INK, boxFill, (uint8_t)(((vel - 111) * 110) / 16));
+              }
+            }
+            boxBorder = cursorInside ? INK : velBorder;
+          }
+
+          s.fillRect(bx, by, bw, bh, boxBorder);
+          if (bw > 2 && bh > 2) {
+            s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, boxFill);
+          }
+          uint16_t atkCol = isSel ? INK
+                                  : (cursorInside ? COLOR_WARN
+                                                  : blend565(INK, BG, (uint8_t)(115 + (vel * 140) / 127)));
+          s.fillRect(bx, by, 1, bh, atkCol);
         }
 
-        s.fillRect(bx, by, bw, bh, boxBorder);
-        if (bw > 2 && bh > 2) {
-          s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, boxFill);
-        }
-        uint16_t atkCol = isSel ? INK
-                                : (cursorInside ? COLOR_WARN
-                                                : blend565(INK, BG, (uint8_t)(115 + (vel * 140) / 127)));
-        s.fillRect(bx, by, 1, bh, atkCol);
-      }
-
-      // 4. Draw In-Progress Note/Chord Preview Boxes when defining note length (noteEdPlacing)
-      if (noteEdPlacing && stripHasStampTone) {
-        uint32_t t0 = noteEdStartTick;
-        uint32_t t1 = (noteEdTick > noteEdStartTick) ? noteEdTick : (noteEdStartTick + curGridTicks);
-        int64_t rel0 = (int64_t)t0 - (int64_t)curTick;
-        int64_t rel1 = (int64_t)t1 - (int64_t)curTick;
-        int px0 = PLAY_COL + (int)((rel0 * GRID_INNER_W) / windowTicks);
-        int px1 = PLAY_COL + (int)((rel1 * GRID_INNER_W) / windowTicks);
-        if (px1 <= px0) px1 = px0 + max(2, stepPxW);
-        int cx0 = constrain(px0, 0, GRID_INNER_W - 1);
-        int cx1 = constrain(px1, cx0 + 1, GRID_INNER_W);
-        int bx = GRID_X + cx0;
-        int bw = max(2, cx1 - cx0);
-        s.fillRect(bx, by, bw, bh, INK);
-        if (bw > 2 && bh > 2) {
-          uint16_t basePrevCol = stripHasCursor ? COLOR_WARN : ACCENT;
-          uint8_t pVelW = (uint8_t)(100 + (constrain(noteEdVelocity, 1, 127) * 155) / 127);
-          s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, blend565(basePrevCol, BG, pVelW));
+        // 4. Draw In-Progress Note/Chord Preview Boxes when defining note length (noteEdPlacing)
+        if (noteEdPlacing && stripHasStampTone) {
+          uint32_t t0 = noteEdStartTick;
+          uint32_t t1 = (noteEdTick > noteEdStartTick) ? noteEdTick : (noteEdStartTick + curGridTicks);
+          int64_t rel0 = (int64_t)t0 - (int64_t)curTick;
+          int64_t rel1 = (int64_t)t1 - (int64_t)curTick;
+          int px0 = PLAY_COL + (int)((rel0 * GRID_INNER_W) / windowTicks);
+          int px1 = PLAY_COL + (int)((rel1 * GRID_INNER_W) / windowTicks);
+          if (px1 <= px0) px1 = px0 + max(2, stepPxW);
+          int cx0 = constrain(px0, 0, GRID_INNER_W - 1);
+          int cx1 = constrain(px1, cx0 + 1, GRID_INNER_W);
+          int bx = GRID_X + cx0;
+          int bw = max(2, cx1 - cx0);
+          s.fillRect(bx, by, bw, bh, INK);
+          if (bw > 2 && bh > 2) {
+            uint16_t basePrevCol = stripHasCursor ? COLOR_WARN : ACCENT;
+            uint8_t pVelW = (uint8_t)(100 + (constrain(noteEdVelocity, 1, 127) * 155) / 127);
+            s.fillRect(bx + 1, by + 1, bw - 2, bh - 2, blend565(basePrevCol, BG, pVelW));
+          }
         }
       }
     }
@@ -2827,5 +3014,665 @@ FLASHMEM void drawMidiNoteEditorOverlay(bool full) {
   }
   for (int st = visCount; st < PIANO_MAX_STRIPS; st++) {
     prevPianoStripKey[st] = 0;
+  }
+}
+
+// ============================================================================
+// Piano Roll MIDI MSG Transmitter Table Overlay (EDIT on top "MSG" row)
+// ============================================================================
+PROGMEM static const char *const MIDI_MSG_PORT_LABELS[MIDI_MSG_PORT_COUNT] = {
+  "BOTH", "TRS", "USB"
+};
+PROGMEM static const char *const MIDI_MSG_TR_LABELS[MIDI_MSG_TR_COUNT] = {
+  "---", "START", "CONT", "STOP"
+};
+PROGMEM static const char *const MIDI_MSG_FIXED_ROW_LABELS[6] = {
+  "Song Select",
+  "Start/Cont/Stop",
+  "Set SPP",
+  "Bank / PC",
+  "All Notes Off",
+  "All Sounds Off"
+};
+
+FLASHMEM static int midiMsgTotalRows() {
+  int ccCnt = constrain((int)midiMsgPkg.ccCount, 1, MAX_MIDI_MSG_CC_ROWS);
+  return 6 + ccCnt + 1; // 6 fixed rows + 1..16 CC#: VALUE rows + 1 bottom NEW button row
+}
+
+FLASHMEM static int midiMsgRowColCount(int row) {
+  int total = midiMsgTotalRows();
+  if (row == total - 1) return 1; // NEW button row
+  if (row == 3 || (row >= 6 && row < total - 1)) return 4; // Bank / PC & CC#: VALUE
+  return 3; // Song Select, Start/Cont/Stop, Set SPP, All Notes Off, All Sounds Off
+}
+
+FLASHMEM static bool activeMidiMsgClrConfirm() {
+  if (!midiMsgClrConfirm) return false;
+  if ((int32_t)(millis() - midiMsgClrConfirmUntilMs) >= 0) {
+    midiMsgClrConfirm = false;
+    return false;
+  }
+  return true;
+}
+
+FLASHMEM static void syncMidiMsgScroll() {
+  int total = midiMsgTotalRows();
+  midiMsgRow = (int8_t)constrain((int)midiMsgRow, 0, max(0, total - 1));
+  int maxScroll = max(0, total - MIDI_MSG_VISIBLE_ROWS);
+  if ((int)midiMsgRow < (int)midiMsgScroll) {
+    midiMsgScroll = midiMsgRow;
+  } else if ((int)midiMsgRow >= (int)midiMsgScroll + MIDI_MSG_VISIBLE_ROWS) {
+    midiMsgScroll = (int8_t)((int)midiMsgRow - MIDI_MSG_VISIBLE_ROWS + 1);
+  }
+  midiMsgScroll = (int8_t)constrain((int)midiMsgScroll, 0, maxScroll);
+  midiMsgCol = (int8_t)constrain((int)midiMsgCol, 0, midiMsgRowColCount((int)midiMsgRow) - 1);
+}
+
+FLASHMEM static void commitMidiMsgModalNow() {
+  bool poolFull = false;
+  midiSeqSaveMidiMsgCell((int)midiMsgTrack, midiMsgCellTick, midiMsgPkg, bpm, &poolFull);
+  if (poolFull) {
+    uiShowToast("MIDI POOL FULL");
+  }
+}
+
+FLASHMEM static void formatMidiMsgDestLabel(uint8_t dest, char *out, size_t sz) {
+  if (dest == MIDI_MSG_DEST_TRK) {
+    snprintf(out, sz, "TRK");
+  } else if (dest <= 16u) {
+    snprintf(out, sz, "C%02u", (unsigned)dest);
+  } else {
+    snprintf(out, sz, "I%02u", (unsigned)(dest - 16u));
+  }
+}
+
+FLASHMEM static uint8_t stepMidiMsgDest(uint8_t cur, int dx, int dy, int delta) {
+  if (dy > 0) {
+    if (cur == MIDI_MSG_DEST_TRK) return 1u;
+    if (cur <= 16u) return 17u;
+    return MIDI_MSG_DEST_MAX;
+  }
+  if (dy < 0) {
+    if (cur >= 17u) return 1u;
+    if (cur >= 1u) return MIDI_MSG_DEST_TRK;
+    return MIDI_MSG_DEST_TRK;
+  }
+  (void)dx;
+  return (uint8_t)constrain((int)cur + delta, 0, (int)MIDI_MSG_DEST_MAX);
+}
+
+FLASHMEM static uint8_t stepOptional127(uint8_t cur, int step) {
+  if (step == 0) return cur;
+  if (cur > 127u) {
+    return (step > 0) ? 0u : MIDI_MSG_VAL_NONE;
+  }
+  if (cur == 0u && step < 0) {
+    return MIDI_MSG_VAL_NONE;
+  }
+  int next = (int)cur + step;
+  if (next < 0) next = 0;
+  if (next > 127) next = 127;
+  return (uint8_t)next;
+}
+
+FLASHMEM bool isMidiMsgModalOpen() {
+  return noteEdActive && midiMsgModalOpen;
+}
+
+FLASHMEM void openMidiMsgModal(int track, uint32_t cellTick) {
+  if (!noteEdActive) return;
+  const uint32_t stepTicks = MIDI_PPQN / 8u;
+  midiMsgTrack = (uint8_t)constrain(track, 0, NUM_MIDI_TRACKS - 1);
+  midiMsgCellTick = (cellTick / stepTicks) * stepTicks;
+  midiSeqLoadMidiMsgCell((int)midiMsgTrack, midiMsgCellTick, midiMsgPkg);
+  midiMsgZone = MIDI_MSG_ZONE_LIST;
+  midiMsgRow = 0;
+  midiMsgScroll = 0;
+  midiMsgCol = 1;
+  midiMsgClrConfirm = false;
+  midiMsgModalOpen = true;
+  syncMidiMsgScroll();
+  invalidateMidiNoteEditorCache();
+  uiShowToast("", 0);
+  inputSwallowModalKeys();
+  uiForceRedraw();
+}
+
+FLASHMEM void closeMidiMsgModal(bool commit) {
+  if (!midiMsgModalOpen) return;
+  if (commit) {
+    commitMidiMsgModalNow();
+  }
+  midiMsgModalOpen = false;
+  midiMsgClrConfirm = false;
+  invalidateMidiNoteEditorCache();
+  inputSwallowModalKeys();
+  uiForceRedraw();
+}
+
+FLASHMEM void midiMsgModalDir(uint8_t dir) {
+  if (!isMidiMsgModalOpen()) return;
+  int dx = ((dir & BTN_RIGHT) ? 1 : 0) - ((dir & BTN_LEFT) ? 1 : 0);
+  int dy = ((dir & BTN_DOWN) ? 1 : 0) - ((dir & BTN_UP) ? 1 : 0);
+  const int total = midiMsgTotalRows();
+
+  if (dy != 0) {
+    midiMsgClrConfirm = false;
+    if (midiMsgZone == MIDI_MSG_ZONE_CLR) {
+      if (dy > 0 && total > 0) {
+        midiMsgZone = MIDI_MSG_ZONE_LIST;
+        midiMsgRow = 0;
+        midiMsgScroll = 0;
+        midiMsgCol = (int8_t)constrain((int)midiMsgCol, 0, midiMsgRowColCount(0) - 1);
+      }
+    } else if (dy < 0 && midiMsgRow <= 0) {
+      midiMsgZone = MIDI_MSG_ZONE_CLR;
+    } else {
+      int prevCols = midiMsgRowColCount((int)midiMsgRow);
+      bool wasOnClr = (prevCols >= 3 && (int)midiMsgCol == prevCols - 1);
+      midiMsgRow = (int8_t)constrain((int)midiMsgRow + dy, 0, max(0, total - 1));
+      int nextCols = midiMsgRowColCount((int)midiMsgRow);
+      if (wasOnClr && nextCols >= 3) {
+        midiMsgCol = (int8_t)(nextCols - 1);
+      } else {
+        midiMsgCol = (int8_t)constrain((int)midiMsgCol, 0, nextCols - 1);
+      }
+      syncMidiMsgScroll();
+    }
+  }
+  if (dx != 0) {
+    midiMsgClrConfirm = false;
+    if (midiMsgZone == MIDI_MSG_ZONE_LIST) {
+      int cols = midiMsgRowColCount((int)midiMsgRow);
+      midiMsgCol = (int8_t)constrain((int)midiMsgCol + dx, 0, max(0, cols - 1));
+    }
+  }
+  uiForceRedraw();
+}
+
+FLASHMEM void midiMsgModalAdjust(int dx, int dy, int delta) {
+  if (!isMidiMsgModalOpen() || delta == 0) return;
+  midiMsgClrConfirm = false;
+  if (midiMsgZone != MIDI_MSG_ZONE_LIST) return;
+  syncMidiMsgScroll();
+
+  const int row = (int)midiMsgRow;
+  const int col = (int)midiMsgCol;
+  const int total = midiMsgTotalRows();
+  if (row >= total - 1) return; // NEW button row
+
+  const int numStep = (dx != 0) ? dx : (dy * 10);
+  bool changed = false;
+
+  if (row == 0) { // Song Select
+    if (col == 0) {
+      uint8_t next = (uint8_t)(((int)midiMsgPkg.songSelPort + delta + (int)MIDI_MSG_PORT_COUNT) % (int)MIDI_MSG_PORT_COUNT);
+      changed = (next != midiMsgPkg.songSelPort);
+      midiMsgPkg.songSelPort = next;
+    } else if (col == 1) {
+      uint8_t next = stepOptional127(midiMsgPkg.songSelVal, numStep);
+      changed = (next != midiMsgPkg.songSelVal);
+      midiMsgPkg.songSelVal = next;
+    }
+  } else if (row == 1) { // Start / Cont / Stop
+    if (col == 0) {
+      uint8_t next = (uint8_t)(((int)midiMsgPkg.transportPort + delta + (int)MIDI_MSG_PORT_COUNT) % (int)MIDI_MSG_PORT_COUNT);
+      changed = (next != midiMsgPkg.transportPort);
+      midiMsgPkg.transportPort = next;
+    } else if (col == 1) {
+      uint8_t next = (uint8_t)(((int)midiMsgPkg.transportCmd + delta + (int)MIDI_MSG_TR_COUNT) % (int)MIDI_MSG_TR_COUNT);
+      changed = (next != midiMsgPkg.transportCmd);
+      midiMsgPkg.transportCmd = next;
+    }
+  } else if (row == 2) { // Set SPP
+    if (col == 0) {
+      uint8_t next = (uint8_t)(((int)midiMsgPkg.sppPort + delta + (int)MIDI_MSG_PORT_COUNT) % (int)MIDI_MSG_PORT_COUNT);
+      changed = (next != midiMsgPkg.sppPort);
+      midiMsgPkg.sppPort = next;
+    } else if (col == 1) {
+      midiMsgPkg.sppOn = (midiMsgPkg.sppOn == 0u) ? 1u : 0u;
+      changed = true;
+    }
+  } else if (row == 3) { // Bank / PC
+    if (col == 0) {
+      uint8_t next = stepMidiMsgDest(midiMsgPkg.bankPcDest, dx, dy, delta);
+      changed = (next != midiMsgPkg.bankPcDest);
+      midiMsgPkg.bankPcDest = next;
+    } else if (col == 1) {
+      uint8_t next = stepOptional127(midiMsgPkg.bankVal, numStep);
+      changed = (next != midiMsgPkg.bankVal);
+      midiMsgPkg.bankVal = next;
+    } else if (col == 2) {
+      uint8_t next = stepOptional127(midiMsgPkg.pcVal, numStep);
+      changed = (next != midiMsgPkg.pcVal);
+      midiMsgPkg.pcVal = next;
+    }
+  } else if (row == 4) { // All Notes Off
+    if (col == 0) {
+      uint8_t next = stepMidiMsgDest(midiMsgPkg.allNotesDest, dx, dy, delta);
+      changed = (next != midiMsgPkg.allNotesDest);
+      midiMsgPkg.allNotesDest = next;
+    } else if (col == 1) {
+      midiMsgPkg.allNotesOn = (midiMsgPkg.allNotesOn == 0u) ? 1u : 0u;
+      changed = true;
+    }
+  } else if (row == 5) { // All Sounds Off
+    if (col == 0) {
+      uint8_t next = stepMidiMsgDest(midiMsgPkg.allSoundsDest, dx, dy, delta);
+      changed = (next != midiMsgPkg.allSoundsDest);
+      midiMsgPkg.allSoundsDest = next;
+    } else if (col == 1) {
+      midiMsgPkg.allSoundsOn = (midiMsgPkg.allSoundsOn == 0u) ? 1u : 0u;
+      changed = true;
+    }
+  } else if (row >= 6) { // CC#: VALUE
+    int ccIdx = row - 6;
+    if (ccIdx >= 0 && ccIdx < (int)midiMsgPkg.ccCount) {
+      MidiMsgCcEntry &ce = midiMsgPkg.ccs[ccIdx];
+      if (col == 0) {
+        uint8_t next = stepMidiMsgDest(ce.dest, dx, dy, delta);
+        changed = (next != ce.dest);
+        ce.dest = next;
+      } else if (col == 1) {
+        uint8_t next = stepOptional127(ce.cc, numStep);
+        if (next != ce.cc) {
+          ce.cc = next;
+          if (ce.cc <= 127u && ce.val > 127u) ce.val = 0u;
+          changed = true;
+        }
+      } else if (col == 2) {
+        uint8_t next = stepOptional127(ce.val, numStep);
+        if (next != ce.val) {
+          ce.val = next;
+          if (ce.val <= 127u && ce.cc > 127u) ce.cc = 0u;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    commitMidiMsgModalNow();
+  }
+  uiForceRedraw();
+}
+
+FLASHMEM static void clearOrRemoveMidiMsgRow(int row) {
+  if (row == 0) {
+    midiMsgPkg.songSelPort = MIDI_MSG_PORT_BOTH;
+    midiMsgPkg.songSelVal  = MIDI_MSG_VAL_NONE;
+  } else if (row == 1) {
+    midiMsgPkg.transportPort = MIDI_MSG_PORT_BOTH;
+    midiMsgPkg.transportCmd  = MIDI_MSG_TR_NONE;
+  } else if (row == 2) {
+    midiMsgPkg.sppPort = MIDI_MSG_PORT_BOTH;
+    midiMsgPkg.sppOn   = 0u;
+  } else if (row == 3) {
+    midiMsgPkg.bankPcDest = MIDI_MSG_DEST_TRK;
+    midiMsgPkg.bankVal    = MIDI_MSG_VAL_NONE;
+    midiMsgPkg.pcVal      = MIDI_MSG_VAL_NONE;
+  } else if (row == 4) {
+    midiMsgPkg.allNotesDest = MIDI_MSG_DEST_TRK;
+    midiMsgPkg.allNotesOn   = 0u;
+  } else if (row == 5) {
+    midiMsgPkg.allSoundsDest = MIDI_MSG_DEST_TRK;
+    midiMsgPkg.allSoundsOn   = 0u;
+  } else if (row >= 6) {
+    int ccIdx = row - 6;
+    if (ccIdx >= 0 && ccIdx < (int)midiMsgPkg.ccCount) {
+      if (midiMsgPkg.ccCount > 1u) {
+        for (int i = ccIdx; i + 1 < (int)midiMsgPkg.ccCount; i++) {
+          midiMsgPkg.ccs[i] = midiMsgPkg.ccs[i + 1];
+        }
+        midiMsgPkg.ccCount--;
+        midiMsgPkg.ccs[midiMsgPkg.ccCount] = {MIDI_MSG_DEST_TRK, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
+        int maxCcRow = 6 + (int)midiMsgPkg.ccCount - 1;
+        if ((int)midiMsgRow > maxCcRow) {
+          midiMsgRow = (int8_t)maxCcRow;
+        }
+      } else {
+        midiMsgPkg.ccs[0] = {MIDI_MSG_DEST_TRK, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
+      }
+    }
+  }
+  syncMidiMsgScroll();
+  commitMidiMsgModalNow();
+}
+
+FLASHMEM void midiMsgModalEditPress() {
+  if (!isMidiMsgModalOpen()) return;
+  syncMidiMsgScroll();
+
+  if (midiMsgZone == MIDI_MSG_ZONE_CLR) {
+    if (activeMidiMsgClrConfirm()) {
+      midiMsgClrConfirm = false;
+      midiMsgPackageInitDefault(midiMsgPkg);
+      midiMsgRow = 0;
+      midiMsgScroll = 0;
+      midiMsgCol = 1;
+      syncMidiMsgScroll();
+      commitMidiMsgModalNow();
+      uiShowToast("MIDI MSG CLEARED");
+    } else {
+      midiMsgClrConfirm = true;
+      midiMsgClrConfirmUntilMs = millis() + 3000u;
+      uiShowToast("CLR ALL? EDIT AGAIN", 3000);
+    }
+    uiForceRedraw();
+    return;
+  }
+
+  midiMsgClrConfirm = false;
+  const int row = (int)midiMsgRow;
+  const int col = (int)midiMsgCol;
+  const int total = midiMsgTotalRows();
+
+  // Bottom [ NEW ] button row: append another "CC#: VALUE" row
+  if (row == total - 1) {
+    if (midiMsgPkg.ccCount < MAX_MIDI_MSG_CC_ROWS) {
+      int newIdx = (int)midiMsgPkg.ccCount;
+      midiMsgPkg.ccs[newIdx] = {MIDI_MSG_DEST_TRK, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
+      midiMsgPkg.ccCount++;
+      midiMsgRow = (int8_t)(6 + newIdx);
+      midiMsgCol = 1;
+      syncMidiMsgScroll();
+    } else {
+      uiShowToast("MAX 16 CC ROWS");
+    }
+    uiForceRedraw();
+    return;
+  }
+
+  const int cols = midiMsgRowColCount(row);
+  if (col == cols - 1) {
+    clearOrRemoveMidiMsgRow(row);
+    uiForceRedraw();
+    return;
+  }
+
+  // Toggle/cycle on single EDIT press
+  bool changed = false;
+  if (row == 0 && col == 0) {
+    midiMsgPkg.songSelPort = (uint8_t)((midiMsgPkg.songSelPort + 1u) % MIDI_MSG_PORT_COUNT);
+    changed = true;
+  } else if (row == 1) {
+    if (col == 0) {
+      midiMsgPkg.transportPort = (uint8_t)((midiMsgPkg.transportPort + 1u) % MIDI_MSG_PORT_COUNT);
+      changed = true;
+    } else if (col == 1) {
+      midiMsgPkg.transportCmd = (uint8_t)((midiMsgPkg.transportCmd + 1u) % MIDI_MSG_TR_COUNT);
+      changed = true;
+    }
+  } else if (row == 2) {
+    if (col == 0) {
+      midiMsgPkg.sppPort = (uint8_t)((midiMsgPkg.sppPort + 1u) % MIDI_MSG_PORT_COUNT);
+      changed = true;
+    } else if (col == 1) {
+      midiMsgPkg.sppOn = (midiMsgPkg.sppOn == 0u) ? 1u : 0u;
+      changed = true;
+    }
+  } else if (row == 4 && col == 1) {
+    midiMsgPkg.allNotesOn = (midiMsgPkg.allNotesOn == 0u) ? 1u : 0u;
+    changed = true;
+  } else if (row == 5 && col == 1) {
+    midiMsgPkg.allSoundsOn = (midiMsgPkg.allSoundsOn == 0u) ? 1u : 0u;
+    changed = true;
+  }
+
+  if (changed) {
+    commitMidiMsgModalNow();
+  }
+  uiForceRedraw();
+}
+
+FLASHMEM void midiMsgModalResetPress() {
+  if (!isMidiMsgModalOpen()) return;
+  midiMsgClrConfirm = false;
+  if (midiMsgZone != MIDI_MSG_ZONE_LIST) return;
+  syncMidiMsgScroll();
+
+  const int row = (int)midiMsgRow;
+  const int col = (int)midiMsgCol;
+  const int total = midiMsgTotalRows();
+  if (row >= total - 1) return;
+
+  const int cols = midiMsgRowColCount(row);
+  if (col == cols - 1) {
+    clearOrRemoveMidiMsgRow(row);
+    uiForceRedraw();
+    return;
+  }
+
+  if (row == 0) {
+    if (col == 0) midiMsgPkg.songSelPort = MIDI_MSG_PORT_BOTH;
+    else midiMsgPkg.songSelVal = MIDI_MSG_VAL_NONE;
+  } else if (row == 1) {
+    if (col == 0) midiMsgPkg.transportPort = MIDI_MSG_PORT_BOTH;
+    else midiMsgPkg.transportCmd = MIDI_MSG_TR_NONE;
+  } else if (row == 2) {
+    if (col == 0) midiMsgPkg.sppPort = MIDI_MSG_PORT_BOTH;
+    else midiMsgPkg.sppOn = 0u;
+  } else if (row == 3) {
+    if (col == 0) midiMsgPkg.bankPcDest = MIDI_MSG_DEST_TRK;
+    else if (col == 1) midiMsgPkg.bankVal = MIDI_MSG_VAL_NONE;
+    else if (col == 2) midiMsgPkg.pcVal = MIDI_MSG_VAL_NONE;
+  } else if (row == 4) {
+    if (col == 0) midiMsgPkg.allNotesDest = MIDI_MSG_DEST_TRK;
+    else midiMsgPkg.allNotesOn = 0u;
+  } else if (row == 5) {
+    if (col == 0) midiMsgPkg.allSoundsDest = MIDI_MSG_DEST_TRK;
+    else midiMsgPkg.allSoundsOn = 0u;
+  } else if (row >= 6) {
+    int ccIdx = row - 6;
+    if (ccIdx >= 0 && ccIdx < (int)midiMsgPkg.ccCount) {
+      if (col == 0) midiMsgPkg.ccs[ccIdx].dest = MIDI_MSG_DEST_TRK;
+      else if (col == 1) midiMsgPkg.ccs[ccIdx].cc = MIDI_MSG_VAL_NONE;
+      else if (col == 2) midiMsgPkg.ccs[ccIdx].val = MIDI_MSG_VAL_NONE;
+    }
+  }
+  commitMidiMsgModalNow();
+  uiForceRedraw();
+}
+
+FLASHMEM void drawMidiMsgModal(bool full) {
+  if (!isMidiMsgModalOpen()) return;
+  syncMidiMsgScroll();
+
+  const int totalRows = midiMsgTotalRows();
+  const bool confirmClr = activeMidiMsgClrConfirm();
+  const bool editHeld = inputEditHeld();
+
+  // 1. Top Control Banner: [M1 MIDI MSG at 001.1.1.1.1]  [CLR ALL]
+  {
+    const bool inClrZone = (midiMsgZone == MIDI_MSG_ZONE_CLR);
+    const int32_t total32nds = (int32_t)(midiMsgCellTick / (MIDI_PPQN / 8u));
+    const int32_t sub32Bar = max((int32_t)1, songTimeSigSub32PerBar());
+    const int32_t sub32Pulse = max((int32_t)1, songTimeSigSub32PerPulse());
+    const int32_t barNum = total32nds / sub32Bar + 1;
+    const int32_t rem32 = total32nds % sub32Bar;
+    const int32_t beatNum = rem32 / sub32Pulse + 1;
+    const int32_t eighthNum = rem32 / 4 + 1;
+    const int32_t sixteenthNum = rem32 / 2 + 1;
+    const int32_t sub32Num = rem32 + 1;
+
+    char leftTxt[44];
+    snprintf(leftTxt, sizeof(leftTxt), "M%d MIDI MSG at %03ld.%ld.%ld.%ld.%ld",
+             (int)midiMsgTrack + 1, (long)barNum, (long)beatNum,
+             (long)eighthNum, (long)sixteenthNum, (long)sub32Num);
+    while (textWidth(leftTxt) > SX(228) && strlen(leftTxt) > 8) {
+      leftTxt[strlen(leftTxt) - 1] = '\0';
+    }
+
+    uint64_t bk = hashStr(hashInit(), leftTxt);
+    bk = hashMix(bk, (uint64_t)inClrZone | ((uint64_t)confirmClr << 4) | ((uint64_t)ACCENT << 16));
+    if (full || bk != prevPianoStripKey[0]) {
+      prevPianoStripKey[0] = bk;
+      const int bw = SX(308), bh = SY(22);
+      Surface s(bw, bh);
+      s.drawBox(DARK, inClrZone ? ACCENT : MID);
+      s.drawText(SX(6), TY(bh), leftTxt, ACCENT);
+
+      const int py = max(1, (bh - SY(16)) / 2);
+      const int ph = SY(16);
+      const char *clrLbl = confirmClr ? "SURE?" : "CLR ALL";
+      uint16_t pBg = inClrZone ? (confirmClr ? COLOR_REC : COLOR_WARN)
+                               : (confirmClr ? COLOR_REC_DIM : PANEL);
+      uint16_t pFg = inClrZone ? BG : (confirmClr ? COLOR_REC : LIGHT);
+      uint16_t pBd = inClrZone ? INK : (confirmClr ? COLOR_REC : MID);
+      s.drawPill(SX(238), py, SX(64), ph, clrLbl, pFg, pBg, pBd);
+      s.blit(SX(6), SY(26));
+    }
+  }
+  keepStreaming();
+
+  // 2. Scrollable 7-Row MIDI Message Table
+  for (int vis = 0; vis < MIDI_MSG_VISIBLE_ROWS; vis++) {
+    const int idx = (int)midiMsgScroll + vis;
+    const int y = SY(50) + vis * SY(26);
+    const int rw = SX(308), rh = SY(24);
+    const int py = max(1, (rh - SY(16)) / 2);
+    const int ph = SY(16);
+
+    if (idx >= totalRows) {
+      uint64_t rk = hashMix(hashInit(), (uint64_t)(vis + 1) | 0x80000000ULL);
+      if (full || rk != prevPianoStripKey[1 + vis]) {
+        prevPianoStripKey[1 + vis] = rk;
+        Surface s(rw, rh);
+        s.drawBox(PANEL, MID);
+        s.fillRect(PX, PX, SX(3), rh - 2 * PX, DIM);
+        s.blit(SX(6), y);
+      }
+      keepStreaming();
+      continue;
+    }
+
+    const bool rowSel = (midiMsgZone == MIDI_MSG_ZONE_LIST && (int)midiMsgRow == idx);
+    const bool isNewRow = (idx == totalRows - 1);
+
+    if (isNewRow) {
+      const bool canAdd = (midiMsgPkg.ccCount < MAX_MIDI_MSG_CC_ROWS);
+      uint64_t rk = hashMix(hashInit(), 0x4E455700ULL | (rowSel ? 1ULL : 0ULL) |
+                                        (canAdd ? 2ULL : 0ULL) | ((uint64_t)midiMsgPkg.ccCount << 8));
+      if (full || rk != prevPianoStripKey[1 + vis]) {
+        prevPianoStripKey[1 + vis] = rk;
+        Surface s(rw, rh);
+        s.drawBox(rowSel ? DARK : PANEL, rowSel ? ACCENT : MID);
+        s.fillRect(PX, PX, SX(3), rh - 2 * PX, rowSel ? ACCENT : DIM);
+        uint16_t pBg = rowSel ? (canAdd ? ACCENT : DARK) : PANEL;
+        uint16_t pFg = rowSel ? (canAdd ? BG : DIM) : (canAdd ? ACCENT : DIM);
+        uint16_t pBd = rowSel ? INK : (canAdd ? ACCENT : MID);
+        s.drawPill(SX(86), py, SX(136), ph, "ADD CC#: VALUE", pFg, pBg, pBd);
+        s.blit(SX(6), y);
+      }
+      keepStreaming();
+      continue;
+    }
+
+    const char *rowLbl = (idx < 6) ? MIDI_MSG_FIXED_ROW_LABELS[idx] : "CC#: VALUE";
+    char col0[8] = "";
+    char col1[10] = "";
+    char col2[10] = "";
+    const char *sepStr = nullptr;
+    bool activeRow = false;
+    int colCount = 3;
+
+    if (idx == 0) {
+      snprintf(col0, sizeof(col0), "%s", MIDI_MSG_PORT_LABELS[midiMsgPkg.songSelPort % MIDI_MSG_PORT_COUNT]);
+      if (midiMsgPkg.songSelVal <= 127u) {
+        snprintf(col1, sizeof(col1), "%u", (unsigned)midiMsgPkg.songSelVal);
+        activeRow = true;
+      } else {
+        snprintf(col1, sizeof(col1), "---");
+      }
+    } else if (idx == 1) {
+      snprintf(col0, sizeof(col0), "%s", MIDI_MSG_PORT_LABELS[midiMsgPkg.transportPort % MIDI_MSG_PORT_COUNT]);
+      snprintf(col1, sizeof(col1), "%s", MIDI_MSG_TR_LABELS[midiMsgPkg.transportCmd % MIDI_MSG_TR_COUNT]);
+      activeRow = (midiMsgPkg.transportCmd != MIDI_MSG_TR_NONE);
+    } else if (idx == 2) {
+      snprintf(col0, sizeof(col0), "%s", MIDI_MSG_PORT_LABELS[midiMsgPkg.sppPort % MIDI_MSG_PORT_COUNT]);
+      snprintf(col1, sizeof(col1), "%s", (midiMsgPkg.sppOn != 0u) ? "YES" : "---");
+      activeRow = (midiMsgPkg.sppOn != 0u);
+    } else if (idx == 3) {
+      colCount = 4;
+      sepStr = "/";
+      formatMidiMsgDestLabel(midiMsgPkg.bankPcDest, col0, sizeof(col0));
+      if (midiMsgPkg.bankVal <= 127u) snprintf(col1, sizeof(col1), "%u", (unsigned)midiMsgPkg.bankVal);
+      else snprintf(col1, sizeof(col1), "---");
+      if (midiMsgPkg.pcVal <= 127u) snprintf(col2, sizeof(col2), "%u", (unsigned)midiMsgPkg.pcVal);
+      else snprintf(col2, sizeof(col2), "---");
+      activeRow = (midiMsgPkg.bankVal <= 127u || midiMsgPkg.pcVal <= 127u);
+    } else if (idx == 4) {
+      formatMidiMsgDestLabel(midiMsgPkg.allNotesDest, col0, sizeof(col0));
+      snprintf(col1, sizeof(col1), "%s", (midiMsgPkg.allNotesOn != 0u) ? "YES" : "---");
+      activeRow = (midiMsgPkg.allNotesOn != 0u);
+    } else if (idx == 5) {
+      formatMidiMsgDestLabel(midiMsgPkg.allSoundsDest, col0, sizeof(col0));
+      snprintf(col1, sizeof(col1), "%s", (midiMsgPkg.allSoundsOn != 0u) ? "YES" : "---");
+      activeRow = (midiMsgPkg.allSoundsOn != 0u);
+    } else {
+      colCount = 4;
+      sepStr = ":";
+      const MidiMsgCcEntry &ce = midiMsgPkg.ccs[idx - 6];
+      formatMidiMsgDestLabel(ce.dest, col0, sizeof(col0));
+      if (ce.cc <= 127u) snprintf(col1, sizeof(col1), "%u", (unsigned)ce.cc);
+      else snprintf(col1, sizeof(col1), "---");
+      if (ce.val <= 127u) snprintf(col2, sizeof(col2), "%u", (unsigned)ce.val);
+      else snprintf(col2, sizeof(col2), "---");
+      activeRow = (ce.cc <= 127u && ce.val <= 127u);
+    }
+
+    uint64_t rk = hashStr(hashInit(), rowLbl);
+    rk = hashStr(rk, col0);
+    rk = hashStr(rk, col1);
+    rk = hashStr(rk, col2);
+    rk = hashMix(rk, (uint64_t)idx |
+                     ((uint64_t)rowSel << 8) |
+                     ((uint64_t)(rowSel ? (int)midiMsgCol : 0) << 12) |
+                     ((uint64_t)activeRow << 16) |
+                     ((uint64_t)(rowSel && editHeld) << 20));
+
+    if (full || rk != prevPianoStripKey[1 + vis]) {
+      prevPianoStripKey[1 + vis] = rk;
+      Surface s(rw, rh);
+      const uint16_t bg = rowSel ? DARK : PANEL;
+      const uint16_t border = rowSel ? ACCENT : MID;
+      const uint16_t barCol = rowSel ? ACCENT : (activeRow ? COLOR_PLAY : DIM);
+      s.drawBox(bg, border);
+      s.fillRect(PX, PX, SX(3), rh - 2 * PX, barCol);
+
+      uint16_t nameFg = rowSel ? INK : (activeRow ? LIGHT : DIM);
+      s.drawText(SX(8), TY(rh), rowLbl, nameFg);
+
+      auto drawCellPill = [&](int cIdx, int px, int pw, const char *txt, bool isClr, bool hasVal) FLASHMEM {
+        bool cSel = (rowSel && (int)midiMsgCol == cIdx);
+        uint16_t pBg = PANEL;
+        uint16_t pFg = isClr ? (rowSel ? LIGHT : DIM) : (hasVal ? INK : (activeRow ? LIGHT : DIM));
+        uint16_t pBd = MID;
+        if (cSel) {
+          pBg = isClr ? COLOR_WARN : (editHeld ? COLOR_PLAY : ACCENT);
+          pFg = BG;
+          pBd = INK;
+        }
+        s.drawPill(px, py, pw, ph, txt, pFg, pBg, pBd);
+      };
+
+      drawCellPill(0, SX(154), SX(36), col0, false, activeRow);
+      if (colCount == 3) {
+        drawCellPill(1, SX(194), SX(75), col1, false, activeRow);
+        drawCellPill(2, SX(273), SX(30), "CLR", true, false);
+      } else {
+        drawCellPill(1, SX(193), SX(34), col1, false, strcmp(col1, "---") != 0);
+        if (sepStr) {
+          int sw = textWidth(sepStr);
+          int sepX = SX(227) + max(0, (SX(8) - sw) / 2);
+          s.drawText(sepX, TY(rh), sepStr, rowSel ? INK : LIGHT);
+        }
+        drawCellPill(2, SX(235), SX(34), col2, false, strcmp(col2, "---") != 0);
+        drawCellPill(3, SX(273), SX(30), "CLR", true, false);
+      }
+      s.blit(SX(6), y);
+    }
+    keepStreaming();
   }
 }

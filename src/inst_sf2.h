@@ -50,6 +50,7 @@ bool sf2AssignFile(int instIdx, const char *fullOrRelPath, int initialBank = -1,
 bool sf2StepPreset(int instIdx, int delta);
 bool sf2SelectPresetByIndex(int instIdx, int presetListIdx);
 void sf2RequestCcPreset(int instIdx, uint8_t ccVal127);
+void sf2RequestBankPreset(int instIdx, int16_t bank, int16_t preset);
 void sf2UnloadFile(int instIdx);
 
 // SoundFont 2.01 Custom Modulators (pmod / imod) UI & Real-Time MIDI Hooks

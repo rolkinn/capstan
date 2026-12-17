@@ -97,6 +97,7 @@ static void poll() {
     midiOutTakeUsbTicks(nowUs, 16);
     MidiPacket dropPkts[16];
     midiOutTakeUsbPackets(dropPkts, 16, nowUs, true);
+    midiOutTakeUsbLowPrioPackets(dropPkts, 16, true);
   } else if (!midiOutHasUsbPending(nowUs)) {
     usbTxBusySinceUs = 0;
   } else if (((USB1_ENDPTPRIME | USB1_ENDPTSTATUS) & USB_MIDI_TX_EP_MASK) != 0) {
@@ -107,6 +108,7 @@ static void poll() {
       midiOutTakeUsbTicks(nowUs, 16);
       MidiPacket dropPkts[16];
       midiOutTakeUsbPackets(dropPkts, 16, nowUs, true);
+      midiOutTakeUsbLowPrioPackets(dropPkts, 16, true);
     }
   } else {
     uint32_t localWords[USB_MIDI_TX_WORDS];
@@ -123,6 +125,18 @@ static void poll() {
       uint32_t w = packUsbMidiPacket(pkts[i]);
       if (w != 0 && wordCount < USB_MIDI_TX_WORDS) {
         localWords[wordCount++] = w;
+      }
+    }
+    if (n < 8 && wordCount < USB_MIDI_TX_WORDS) {
+      int maxLow = 8 - n;
+      int remWords = (int)(USB_MIDI_TX_WORDS - wordCount);
+      if (maxLow > remWords) maxLow = remWords;
+      int nLow = midiOutTakeUsbLowPrioPackets(pkts, maxLow, false);
+      for (int i = 0; i < nLow; i++) {
+        uint32_t w = packUsbMidiPacket(pkts[i]);
+        if (w != 0 && wordCount < USB_MIDI_TX_WORDS) {
+          localWords[wordCount++] = w;
+        }
       }
     }
 

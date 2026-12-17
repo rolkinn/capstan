@@ -1775,6 +1775,7 @@ FLASHMEM void uiRefresh() {
   static bool lastOverwriteConfirmOpen = false;
   static bool lastTeModalOpen = false;
   static bool lastClearModalOpen = false;
+  static bool lastMidiMsgOpen = false;
   static bool lastNoteEdOpen = false;
   static bool lastSmpBrowserOpen = false;
   static uint8_t lastSf2BrowserState = 0;
@@ -1799,6 +1800,7 @@ FLASHMEM void uiRefresh() {
   bool overwriteConfirmOpen = isOverwriteConfirmModalOpen();
   bool teModalOpen = trackEditIsModalOpen() && (pg == Page::Audio || pg == Page::Midi);
   bool clearModalOpen = isClearTrackModalOpen() && (pg == Page::Audio || pg == Page::Midi);
+  bool midiMsgOpen = isMidiMsgModalOpen() && (pg == Page::Midi);
   bool noteEdOpen = isMidiNoteEditorOpen() && (pg == Page::Midi);
   bool smpBrowserOpen = isSamplerBrowserOpen() && (pg == Page::InstrumentEdit);
   uint8_t sf2BrowserSt = (pg == Page::InstrumentEdit) ? (uint8_t)sf2BrowserMode() : 0;
@@ -1832,6 +1834,7 @@ FLASHMEM void uiRefresh() {
                        (overwriteConfirmOpen != lastOverwriteConfirmOpen) ||
                        (teModalOpen != lastTeModalOpen) ||
                        (clearModalOpen != lastClearModalOpen) ||
+                       (midiMsgOpen != lastMidiMsgOpen) ||
                        (noteEdOpen != lastNoteEdOpen) || (smpBrowserOpen != lastSmpBrowserOpen) ||
                        (sf2BrowserSt != lastSf2BrowserState) ||
                        (smpKeyModalSt != lastSmpKeyModalState) ||
@@ -1867,6 +1870,7 @@ FLASHMEM void uiRefresh() {
     lastOverwriteConfirmOpen = overwriteConfirmOpen;
     lastTeModalOpen = teModalOpen;
     lastClearModalOpen = clearModalOpen;
+    lastMidiMsgOpen = midiMsgOpen;
     lastNoteEdOpen = noteEdOpen;
     lastSmpBrowserOpen = smpBrowserOpen;
     lastSf2BrowserState = sf2BrowserSt;
@@ -1890,7 +1894,7 @@ FLASHMEM void uiRefresh() {
       drawHeaderBar(true);
       headerDrawnFull = true;
       const bool hasModalOrSubview =
-          helpOpen || overwriteConfirmOpen || kbOpen || teModalOpen || clearModalOpen || noteEdOpen || smpBrowserOpen ||
+          helpOpen || overwriteConfirmOpen || kbOpen || teModalOpen || clearModalOpen || midiMsgOpen || noteEdOpen || smpBrowserOpen ||
           (sf2BrowserSt != 0) || (smpKeyModalSt != 0) || instBrowserOpen || instSaveToOpen ||
           instMidiMapOpen || (sysPresetsState != 0) || usbSavePromptOpen ||
           (sysPlaylistState != 0) || sysPlaylistConfirmOpen || (sysMidiMapState != 0) || typePresetOpen ||
@@ -1909,6 +1913,7 @@ FLASHMEM void uiRefresh() {
     lastOverwriteConfirmOpen = overwriteConfirmOpen;
     lastTeModalOpen = teModalOpen;
     lastClearModalOpen = clearModalOpen;
+    lastMidiMsgOpen = midiMsgOpen;
     lastNoteEdOpen = noteEdOpen;
     lastSmpBrowserOpen = smpBrowserOpen;
     lastSf2BrowserState = sf2BrowserSt;
@@ -2003,6 +2008,8 @@ FLASHMEM void uiRefresh() {
       ops.drawPage(true);
     }
     drawTrackEditOverlay(pageOrScreenChanged || modalChanged);
+  } else if (midiMsgOpen) {
+    drawMidiMsgModal(pageOrScreenChanged || modalChanged);
   } else if (noteEdOpen) {
     drawMidiNoteEditorOverlay(pageOrScreenChanged || modalChanged);
   } else if (perfOverlayOpen) {

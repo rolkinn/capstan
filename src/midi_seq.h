@@ -8,14 +8,78 @@
 namespace looper {
 
 // 8-byte compact MIDI event stored in DMAMEM (RAM2) and persisted in MIDI.DAT
+// Standard channel events use status high nibble 0x80/0x90/0xB0/0xE0.
+// Piano Roll MIDI MSG transmitter events use status < 0x80 (MIDI_MSG_ST_*).
 struct MidiEvent {
   uint32_t tick;       // musical tick (480 PPQN from tape start 0:00.0)
-  uint8_t status;      // high nibble: 0x80 (NoteOff), 0x90 (NoteOn), 0xB0 (CC), 0xE0 (PitchBend)
-  uint8_t data1;       // note (0..127), CC number (0..127), or PitchBend LSB (0..127)
-  uint8_t data2;       // velocity (0..127), CC value (0..127), or PitchBend MSB (0..127)
+  uint8_t status;      // 0x80/0x90/0xB0/0xE0 or MIDI_MSG_ST_* (< 0x80)
+  uint8_t data1;       // note / CC# / PB LSB / MIDI MSG port, dest, bank, or CC#
+  uint8_t data2;       // vel / CC val / PB MSB / MIDI MSG song, cmd, PC, or CC val
   uint8_t reserved;
 };
 static_assert(sizeof(MidiEvent) == 8, "MidiEvent must be 8 bytes");
+
+// Piano Roll MIDI MSG Transmitter event tags (numerical order = MIDI 1.0 safe wire order)
+static constexpr uint8_t MIDI_MSG_PORT_BOTH = 0u;
+static constexpr uint8_t MIDI_MSG_PORT_TRS  = 1u;
+static constexpr uint8_t MIDI_MSG_PORT_USB  = 2u;
+static constexpr uint8_t MIDI_MSG_PORT_COUNT = 3u;
+
+static constexpr uint8_t MIDI_MSG_DEST_TRK  = 0u; // Follow track's OUT setting
+static constexpr uint8_t MIDI_MSG_DEST_MAX  = 24u; // 0=TRK, 1..16=C01..C16, 17..24=I01..I08
+
+static constexpr uint8_t MIDI_MSG_TR_NONE   = 0u;
+static constexpr uint8_t MIDI_MSG_TR_START  = 1u; // 0xFA
+static constexpr uint8_t MIDI_MSG_TR_CONT   = 2u; // 0xFB
+static constexpr uint8_t MIDI_MSG_TR_STOP   = 3u; // 0xFC
+static constexpr uint8_t MIDI_MSG_TR_COUNT  = 4u;
+
+static constexpr uint8_t MIDI_MSG_VAL_NONE  = 0xFFu;
+
+static constexpr uint8_t MIDI_MSG_ST_SONG_SEL       = 0x11u; // d1=port(0..2), d2=song(0..127)
+static constexpr uint8_t MIDI_MSG_ST_SET_SPP        = 0x12u; // d1=port(0..2), d2=1 (tick/120)
+static constexpr uint8_t MIDI_MSG_ST_ALL_SOUNDS_OFF = 0x13u; // d1=dest(0..24), d2=1
+static constexpr uint8_t MIDI_MSG_ST_ALL_NOTES_OFF  = 0x14u; // d1=dest(0..24), d2=1
+static constexpr uint8_t MIDI_MSG_ST_BANK_PC_BASE   = 0x20u; // 0x20+dest (0x20..0x38), d1=bank/0xFF, d2=pc/0xFF
+static constexpr uint8_t MIDI_MSG_ST_CC_BASE        = 0x40u; // 0x40+dest (0x40..0x58), d1=cc(0..127), d2=val(0..127)
+static constexpr uint8_t MIDI_MSG_ST_TRANSPORT      = 0x5Fu; // d1=port(0..2), d2=cmd(1..3)
+
+static constexpr int MAX_MIDI_MSG_CC_ROWS = 16;
+
+constexpr bool isMidiMsgStatus(uint8_t st) {
+  return (st >= MIDI_MSG_ST_SONG_SEL && st <= MIDI_MSG_ST_ALL_NOTES_OFF) ||
+         (st >= MIDI_MSG_ST_BANK_PC_BASE && st <= (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + MIDI_MSG_DEST_MAX)) ||
+         (st >= MIDI_MSG_ST_CC_BASE && st <= (uint8_t)(MIDI_MSG_ST_CC_BASE + MIDI_MSG_DEST_MAX)) ||
+         (st == MIDI_MSG_ST_TRANSPORT);
+}
+
+constexpr bool isMidiMsgEvent(const MidiEvent &e) {
+  return isMidiMsgStatus(e.status);
+}
+
+struct MidiMsgCcEntry {
+  uint8_t dest; // 0=TRK, 1..16=C01..C16, 17..24=I01..I08
+  uint8_t cc;   // 0..127, or MIDI_MSG_VAL_NONE ("---")
+  uint8_t val;  // 0..127, or MIDI_MSG_VAL_NONE ("---")
+};
+
+struct MidiMsgPackage {
+  uint8_t songSelPort;   // 0..2
+  uint8_t songSelVal;    // 0..127 or MIDI_MSG_VAL_NONE
+  uint8_t transportPort; // 0..2
+  uint8_t transportCmd;  // 0..3
+  uint8_t sppPort;       // 0..2
+  uint8_t sppOn;         // 0 or 1
+  uint8_t bankPcDest;    // 0..24
+  uint8_t bankVal;       // 0..127 or MIDI_MSG_VAL_NONE
+  uint8_t pcVal;         // 0..127 or MIDI_MSG_VAL_NONE
+  uint8_t allNotesDest;  // 0..24
+  uint8_t allNotesOn;    // 0 or 1
+  uint8_t allSoundsDest; // 0..24
+  uint8_t allSoundsOn;   // 0 or 1
+  uint8_t ccCount;       // 1..MAX_MIDI_MSG_CC_ROWS
+  MidiMsgCcEntry ccs[MAX_MIDI_MSG_CC_ROWS];
+};
 
 struct MidiTrack {
   ArmMode armMode = ArmMode::Off;
@@ -126,6 +190,14 @@ void midiSeqFinalizeBatchEdit(int track, float bpm);
 bool midiSeqInsertNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, uint8_t velocity, float bpm);
 bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float bpm);
 bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, float bpm);
+
+// Piano Roll MIDI MSG Transmitter package load/save/clear (anchored to 1/32nd cell ticks)
+void midiMsgPackageInitDefault(MidiMsgPackage &pkg);
+int midiSeqCountMidiMsgAtCell(int track, uint32_t cellTick);
+void midiSeqLoadMidiMsgCell(int track, uint32_t cellTick, MidiMsgPackage &outPkg);
+bool midiSeqSaveMidiMsgCell(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
+                            float bpm, bool *outPoolFull = nullptr);
+bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm);
 
 // Standard MIDI File (.mid) export & import (/Capstan/SONGS/<SongName>/MIDI/)
 bool midiSeqExportAllTracksMid(float bpm);
