@@ -2145,6 +2145,19 @@ FLASHMEM void pollKeys() {
       return;
     }
 
+    // SHIFT + EDIT (either press order): Send the active row under the cursor
+    if ((((pressed & BTN_EDIT) && (now & BTN_SHIFT)) ||
+         ((pressed & BTN_SHIFT) && ((now & BTN_EDIT) || midiEditHeld))) &&
+        !(now & BTN_OPT)) {
+      shiftUsedAsModifier = true;
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      lastShiftTapMs = 0;
+      midiMsgModalSendCurrentRow();
+      prevKeys = now;
+      return;
+    }
+
     // Single unmodified OPT tap release: Close MIDI MSG overlay (return to Piano Roll)
     if ((released & BTN_OPT) && !optUsedAsModifier &&
         !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK))) {
@@ -2159,7 +2172,7 @@ FLASHMEM void pollKeys() {
 
     uint8_t activeDir = pollDirectionalRepeat(pressed, now, ms, 65);
     if (activeDir) {
-      if ((now & BTN_EDIT) || midiEditHeld) {
+      if (((now & BTN_EDIT) || midiEditHeld) && !(now & (BTN_SHIFT | BTN_OPT))) {
         editUsedAsModifier = true;
         midiEditUsedAsModifier = true;
         int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
@@ -2173,7 +2186,7 @@ FLASHMEM void pollKeys() {
       }
     }
 
-    if ((pressed & BTN_EDIT) || (released & BTN_EDIT)) {
+    if ((pressed & (BTN_EDIT | BTN_SHIFT)) || (released & (BTN_EDIT | BTN_SHIFT))) {
       uiForceRedraw();
     }
     if ((released & BTN_EDIT) && !editUsedAsModifier && !(now & (BTN_OPT | BTN_SHIFT))) {
@@ -3202,7 +3215,7 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
       closeMidiMsgModal(true);
       return;
     }
-    if ((now & BTN_EDIT) || midiEditHeld) {
+    if (((now & BTN_EDIT) || midiEditHeld) && !effShift && !(now & BTN_OPT)) {
       editUsedAsModifier = true;
       midiEditUsedAsModifier = true;
       int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
@@ -3630,7 +3643,9 @@ FLASHMEM void inputTriggerMidiEditTap() {
   }
 
   if (isMidiMsgModalOpen()) {
-    if (!shiftHeld) {
+    if (shiftHeld) {
+      midiMsgModalSendCurrentRow();
+    } else {
       midiMsgModalEditPress();
     }
     return;

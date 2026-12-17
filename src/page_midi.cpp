@@ -3028,7 +3028,7 @@ PROGMEM static const char *const MIDI_MSG_TR_LABELS[MIDI_MSG_TR_COUNT] = {
 };
 PROGMEM static const char *const MIDI_MSG_FIXED_ROW_LABELS[6] = {
   "Song Select",
-  "Start/Cont/Stop",
+  "Playback",
   "Set SPP",
   "Bank / PC",
   "All Notes Off",
@@ -3037,14 +3037,14 @@ PROGMEM static const char *const MIDI_MSG_FIXED_ROW_LABELS[6] = {
 
 FLASHMEM static int midiMsgTotalRows() {
   int ccCnt = constrain((int)midiMsgPkg.ccCount, 1, MAX_MIDI_MSG_CC_ROWS);
-  return 6 + ccCnt + 1; // 6 fixed rows + 1..16 CC#: VALUE rows + 1 bottom NEW button row
+  return 6 + ccCnt + 1; // 6 fixed rows + 1..16 CC#: VALUE rows + 1 bottom ADD CC#: VALUE button row
 }
 
 FLASHMEM static int midiMsgRowColCount(int row) {
   int total = midiMsgTotalRows();
-  if (row == total - 1) return 1; // NEW button row
-  if (row == 3 || (row >= 6 && row < total - 1)) return 4; // Bank / PC & CC#: VALUE
-  return 3; // Song Select, Start/Cont/Stop, Set SPP, All Notes Off, All Sounds Off
+  if (row == total - 1) return 1; // ADD CC#: VALUE button row
+  if (row == 3 || (row >= 6 && row < total - 1)) return 5; // Dest, Val1, Val2, SEND, CLR
+  return 4; // Port/Dest, Val, SEND, CLR
 }
 
 FLASHMEM static bool activeMidiMsgClrConfirm() {
@@ -3170,11 +3170,14 @@ FLASHMEM void midiMsgModalDir(uint8_t dir) {
       midiMsgZone = MIDI_MSG_ZONE_CLR;
     } else {
       int prevCols = midiMsgRowColCount((int)midiMsgRow);
-      bool wasOnClr = (prevCols >= 3 && (int)midiMsgCol == prevCols - 1);
+      bool wasOnClr  = (prevCols >= 4 && (int)midiMsgCol == prevCols - 1);
+      bool wasOnSend = (prevCols >= 4 && (int)midiMsgCol == prevCols - 2);
       midiMsgRow = (int8_t)constrain((int)midiMsgRow + dy, 0, max(0, total - 1));
       int nextCols = midiMsgRowColCount((int)midiMsgRow);
-      if (wasOnClr && nextCols >= 3) {
+      if (wasOnClr && nextCols >= 4) {
         midiMsgCol = (int8_t)(nextCols - 1);
+      } else if (wasOnSend && nextCols >= 4) {
+        midiMsgCol = (int8_t)(nextCols - 2);
       } else {
         midiMsgCol = (int8_t)constrain((int)midiMsgCol, 0, nextCols - 1);
       }
@@ -3340,6 +3343,28 @@ FLASHMEM static void clearOrRemoveMidiMsgRow(int row) {
   commitMidiMsgModalNow();
 }
 
+FLASHMEM void midiMsgModalSendCurrentRow() {
+  if (!isMidiMsgModalOpen()) return;
+  midiMsgClrConfirm = false;
+  syncMidiMsgScroll();
+  if (midiMsgZone != MIDI_MSG_ZONE_LIST) {
+    uiForceRedraw();
+    return;
+  }
+  const int row = (int)midiMsgRow;
+  const int total = midiMsgTotalRows();
+  if (row < 0 || row >= total - 1) {
+    uiForceRedraw();
+    return;
+  }
+  bool trackOutOff = false;
+  midiSeqTriggerMidiMsgRow((int)midiMsgTrack, midiMsgCellTick, midiMsgPkg, row, &trackOutOff);
+  if (trackOutOff) {
+    uiShowToast("TRACK OUT IS OFF");
+  }
+  uiForceRedraw();
+}
+
 FLASHMEM void midiMsgModalEditPress() {
   if (!isMidiMsgModalOpen()) return;
   syncMidiMsgScroll();
@@ -3385,6 +3410,10 @@ FLASHMEM void midiMsgModalEditPress() {
   }
 
   const int cols = midiMsgRowColCount(row);
+  if (col == cols - 2) {
+    midiMsgModalSendCurrentRow();
+    return;
+  }
   if (col == cols - 1) {
     clearOrRemoveMidiMsgRow(row);
     uiForceRedraw();
@@ -3443,6 +3472,9 @@ FLASHMEM void midiMsgModalResetPress() {
     uiForceRedraw();
     return;
   }
+  if (col == cols - 2) {
+    return;
+  }
 
   if (row == 0) {
     if (col == 0) midiMsgPkg.songSelPort = MIDI_MSG_PORT_BOTH;
@@ -3482,6 +3514,9 @@ FLASHMEM void drawMidiMsgModal(bool full) {
   const int totalRows = midiMsgTotalRows();
   const bool confirmClr = activeMidiMsgClrConfirm();
   const bool editHeld = inputEditHeld();
+  const bool shiftHeld = inputShiftHeld();
+  const bool plainEditHeld = editHeld && !shiftHeld;
+  const bool shiftEditHeld = editHeld && shiftHeld;
 
   // 1. Top Control Banner: [M1 MIDI MSG at 001.1.1.1.1]  [CLR ALL]
   {
@@ -3575,7 +3610,7 @@ FLASHMEM void drawMidiMsgModal(bool full) {
     char col2[10] = "";
     const char *sepStr = nullptr;
     bool activeRow = false;
-    int colCount = 3;
+    int colCount = 4;
 
     if (idx == 0) {
       snprintf(col0, sizeof(col0), "%s", MIDI_MSG_PORT_LABELS[midiMsgPkg.songSelPort % MIDI_MSG_PORT_COUNT]);
@@ -3594,7 +3629,7 @@ FLASHMEM void drawMidiMsgModal(bool full) {
       snprintf(col1, sizeof(col1), "%s", (midiMsgPkg.sppOn != 0u) ? "YES" : "---");
       activeRow = (midiMsgPkg.sppOn != 0u);
     } else if (idx == 3) {
-      colCount = 4;
+      colCount = 5;
       sepStr = "/";
       formatMidiMsgDestLabel(midiMsgPkg.bankPcDest, col0, sizeof(col0));
       if (midiMsgPkg.bankVal <= 127u) snprintf(col1, sizeof(col1), "%u", (unsigned)midiMsgPkg.bankVal);
@@ -3611,7 +3646,7 @@ FLASHMEM void drawMidiMsgModal(bool full) {
       snprintf(col1, sizeof(col1), "%s", (midiMsgPkg.allSoundsOn != 0u) ? "YES" : "---");
       activeRow = (midiMsgPkg.allSoundsOn != 0u);
     } else {
-      colCount = 4;
+      colCount = 5;
       sepStr = ":";
       const MidiMsgCcEntry &ce = midiMsgPkg.ccs[idx - 6];
       formatMidiMsgDestLabel(ce.dest, col0, sizeof(col0));
@@ -3630,7 +3665,8 @@ FLASHMEM void drawMidiMsgModal(bool full) {
                      ((uint64_t)rowSel << 8) |
                      ((uint64_t)(rowSel ? (int)midiMsgCol : 0) << 12) |
                      ((uint64_t)activeRow << 16) |
-                     ((uint64_t)(rowSel && editHeld) << 20));
+                     ((uint64_t)(rowSel && plainEditHeld) << 20) |
+                     ((uint64_t)(rowSel && shiftEditHeld) << 21));
 
     if (full || rk != prevPianoStripKey[1 + vis]) {
       prevPianoStripKey[1 + vis] = rk;
@@ -3642,34 +3678,51 @@ FLASHMEM void drawMidiMsgModal(bool full) {
       s.fillRect(PX, PX, SX(3), rh - 2 * PX, barCol);
 
       uint16_t nameFg = rowSel ? INK : (activeRow ? LIGHT : DIM);
-      s.drawText(SX(8), TY(rh), rowLbl, nameFg);
+      s.drawText(SX(7), TY(rh), rowLbl, nameFg);
 
-      auto drawCellPill = [&](int cIdx, int px, int pw, const char *txt, bool isClr, bool hasVal) FLASHMEM {
+      auto drawCellPill = [&](int cIdx, int px, int pw, const char *txt, uint8_t kind, bool hasVal) FLASHMEM {
+        // kind: 0 = value/dest, 1 = SEND, 2 = CLR
         bool cSel = (rowSel && (int)midiMsgCol == cIdx);
         uint16_t pBg = PANEL;
-        uint16_t pFg = isClr ? (rowSel ? LIGHT : DIM) : (hasVal ? INK : (activeRow ? LIGHT : DIM));
+        uint16_t pFg = (kind == 2) ? (rowSel ? LIGHT : DIM)
+                     : (kind == 1) ? (hasVal ? COLOR_PLAY : DIM)
+                                   : (hasVal ? INK : (activeRow ? LIGHT : DIM));
         uint16_t pBd = MID;
-        if (cSel) {
-          pBg = isClr ? COLOR_WARN : (editHeld ? COLOR_PLAY : ACCENT);
+        if (kind == 1 && rowSel && shiftEditHeld && hasVal) {
+          pBg = ACCENT;
           pFg = BG;
+          pBd = INK;
+        } else if (cSel) {
+          if (kind == 2) {
+            pBg = COLOR_WARN;
+            pFg = BG;
+          } else if (kind == 1) {
+            pBg = hasVal ? ((plainEditHeld || shiftEditHeld) ? ACCENT : COLOR_PLAY) : DARK;
+            pFg = hasVal ? BG : DIM;
+          } else {
+            pBg = plainEditHeld ? COLOR_PLAY : ACCENT;
+            pFg = BG;
+          }
           pBd = INK;
         }
         s.drawPill(px, py, pw, ph, txt, pFg, pBg, pBd);
       };
 
-      drawCellPill(0, SX(154), SX(36), col0, false, activeRow);
-      if (colCount == 3) {
-        drawCellPill(1, SX(194), SX(75), col1, false, activeRow);
-        drawCellPill(2, SX(273), SX(30), "CLR", true, false);
+      drawCellPill(0, SX(114), SX(35), col0, 0, activeRow);
+      if (colCount == 4) {
+        drawCellPill(1, SX(152), SX(78), col1, 0, activeRow);
+        drawCellPill(2, SX(233), SX(38), "SEND", 1, activeRow);
+        drawCellPill(3, SX(274), SX(29), "CLR", 2, false);
       } else {
-        drawCellPill(1, SX(193), SX(34), col1, false, strcmp(col1, "---") != 0);
+        drawCellPill(1, SX(152), SX(35), col1, 0, strcmp(col1, "---") != 0);
         if (sepStr) {
           int sw = textWidth(sepStr);
-          int sepX = SX(227) + max(0, (SX(8) - sw) / 2);
+          int sepX = SX(187) + max(0, (SX(8) - sw) / 2);
           s.drawText(sepX, TY(rh), sepStr, rowSel ? INK : LIGHT);
         }
-        drawCellPill(2, SX(235), SX(34), col2, false, strcmp(col2, "---") != 0);
-        drawCellPill(3, SX(273), SX(30), "CLR", true, false);
+        drawCellPill(2, SX(195), SX(35), col2, 0, strcmp(col2, "---") != 0);
+        drawCellPill(3, SX(233), SX(38), "SEND", 1, activeRow);
+        drawCellPill(4, SX(274), SX(29), "CLR", 2, false);
       }
       s.blit(SX(6), y);
     }

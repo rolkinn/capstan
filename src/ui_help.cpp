@@ -154,7 +154,7 @@ PROGMEM static const char HELP_BODY_PIANO_ROLL[] =
     "1|STP supports OFF, straight, and triplet grids (1/16T, 1/8T, 1/4T) plus external MIDI step input\n"
     "0|on empty space (no selection): OPT+EDIT resets chord/voicing to single-note entry\n"
     "0|top MSG row (above G9):\n"
-    "1|EDIT - open MIDI message transmitter overlay, OPT+EDIT - clear cell\n";
+    "1|EDIT - open MIDI message overlay (SHIFT+EDIT sends row), OPT+EDIT - clear cell\n";
 
 PROGMEM static const char HELP_TITLE_MASTER[] = "MASTER";
 PROGMEM static const char HELP_BODY_MASTER[] =

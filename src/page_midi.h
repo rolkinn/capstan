@@ -41,4 +41,5 @@ void drawMidiMsgModal(bool full);
 void midiMsgModalDir(uint8_t dir);
 void midiMsgModalAdjust(int dx, int dy, int delta);
 void midiMsgModalEditPress();
+void midiMsgModalSendCurrentRow();
 void midiMsgModalResetPress();

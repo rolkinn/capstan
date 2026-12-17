@@ -1348,13 +1348,17 @@ def verify_dma_and_storage_source_invariants():
         and "MIDI_MSG_ST_SONG_SEL" in midi_seq_h
         and "isMidiMsgModalOpen()" in ui_cpp
         and "isMidiMsgModalOpen()" in input_cpp
+        and "midiMsgModalSendCurrentRow()" in input_cpp
+        and "midiSeqTriggerMidiMsgRow(" in midi_seq_cpp
+        and "midiSeqTriggerMidiMsgRow(" in page_midi_cpp
         and '"M%d MIDI MSG at %03ld.%ld.%ld.%ld.%ld"' in page_midi_cpp
         and '"ADD CC#: VALUE"' in page_midi_cpp
+        and '"SEND"' in page_midi_cpp
         and all(
             lbl in page_midi_cpp
             for lbl in (
                 '"Song Select"',
-                '"Start/Cont/Stop"',
+                '"Playback"',
                 '"Set SPP"',
                 '"Bank / PC"',
                 '"All Notes Off"',

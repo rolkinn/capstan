@@ -198,6 +198,8 @@ void midiSeqLoadMidiMsgCell(int track, uint32_t cellTick, MidiMsgPackage &outPkg
 bool midiSeqSaveMidiMsgCell(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
                             float bpm, bool *outPoolFull = nullptr);
 bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm);
+bool midiSeqTriggerMidiMsgRow(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
+                              int row, bool *outTrackOutOff = nullptr);
 
 // Standard MIDI File (.mid) export & import (/Capstan/SONGS/<SongName>/MIDI/)
 bool midiSeqExportAllTracksMid(float bpm);

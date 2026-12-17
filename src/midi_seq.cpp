@@ -3652,6 +3652,81 @@ FLASHMEM bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm) {
   return true;
 }
 
+FLASHMEM bool midiSeqTriggerMidiMsgRow(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
+                                       int row, bool *outTrackOutOff) {
+  if (outTrackOutOff) *outTrackOutOff = false;
+  if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
+
+  const uint8_t trackOutCh = min(midiTracks[track].outChannel, (uint8_t)MAX_MIDI_OUT_CHAN);
+  MidiEvent ev{};
+  ev.tick = cellTick;
+
+  if (row == 0) {
+    if (pkg.songSelVal > 127u) return false;
+    ev.status = MIDI_MSG_ST_SONG_SEL;
+    ev.data1 = (uint8_t)(pkg.songSelPort % MIDI_MSG_PORT_COUNT);
+    ev.data2 = pkg.songSelVal;
+  } else if (row == 1) {
+    if (pkg.transportCmd == MIDI_MSG_TR_NONE || pkg.transportCmd >= MIDI_MSG_TR_COUNT) return false;
+    ev.status = MIDI_MSG_ST_TRANSPORT;
+    ev.data1 = (uint8_t)(pkg.transportPort % MIDI_MSG_PORT_COUNT);
+    ev.data2 = pkg.transportCmd;
+  } else if (row == 2) {
+    if (pkg.sppOn == 0u) return false;
+    ev.status = MIDI_MSG_ST_SET_SPP;
+    ev.data1 = (uint8_t)(pkg.sppPort % MIDI_MSG_PORT_COUNT);
+    ev.data2 = 1u;
+  } else if (row == 3) {
+    if (pkg.bankVal > 127u && pkg.pcVal > 127u) return false;
+    uint8_t dest = min(pkg.bankPcDest, MIDI_MSG_DEST_MAX);
+    if (dest == MIDI_MSG_DEST_TRK && trackOutCh == 0u) {
+      if (outTrackOutOff) *outTrackOutOff = true;
+      return false;
+    }
+    ev.status = (uint8_t)(MIDI_MSG_ST_BANK_PC_BASE + dest);
+    ev.data1 = pkg.bankVal;
+    ev.data2 = pkg.pcVal;
+  } else if (row == 4) {
+    if (pkg.allNotesOn == 0u) return false;
+    uint8_t dest = min(pkg.allNotesDest, MIDI_MSG_DEST_MAX);
+    if (dest == MIDI_MSG_DEST_TRK && trackOutCh == 0u) {
+      if (outTrackOutOff) *outTrackOutOff = true;
+      return false;
+    }
+    ev.status = MIDI_MSG_ST_ALL_NOTES_OFF;
+    ev.data1 = dest;
+    ev.data2 = 0u;
+  } else if (row == 5) {
+    if (pkg.allSoundsOn == 0u) return false;
+    uint8_t dest = min(pkg.allSoundsDest, MIDI_MSG_DEST_MAX);
+    if (dest == MIDI_MSG_DEST_TRK && trackOutCh == 0u) {
+      if (outTrackOutOff) *outTrackOutOff = true;
+      return false;
+    }
+    ev.status = MIDI_MSG_ST_ALL_SOUNDS_OFF;
+    ev.data1 = dest;
+    ev.data2 = 0u;
+  } else if (row >= 6) {
+    int ccIdx = row - 6;
+    if (ccIdx < 0 || ccIdx >= (int)pkg.ccCount) return false;
+    const MidiMsgCcEntry &ce = pkg.ccs[ccIdx];
+    if (ce.cc > 127u || ce.val > 127u) return false;
+    uint8_t dest = min(ce.dest, MIDI_MSG_DEST_MAX);
+    if (dest == MIDI_MSG_DEST_TRK && trackOutCh == 0u) {
+      if (outTrackOutOff) *outTrackOutOff = true;
+      return false;
+    }
+    ev.status = (uint8_t)(MIDI_MSG_ST_CC_BASE + dest);
+    ev.data1 = ce.cc;
+    ev.data2 = ce.val;
+  } else {
+    return false;
+  }
+
+  dispatchMidiMsgEventSlow(track, trackOutCh, ev);
+  return true;
+}
+
 // ============================================================================
 // Standard MIDI File (.mid, SMF Format 0) Export to /Capstan/SONGS/<Song>/MIDI/
 // ============================================================================
