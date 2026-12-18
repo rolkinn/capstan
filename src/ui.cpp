@@ -80,6 +80,15 @@ FLASHMEM uint8_t uiTimelineRrSlot() {
 #endif
 }
 
+FLASHMEM static uint32_t timelineRoundedMs(uint32_t frames) {
+  return (uint32_t)(((uint64_t)frames * 1000ULL + (looper::SAMPLE_RATE_HZ / 2u)) / looper::SAMPLE_RATE_HZ);
+}
+
+FLASHMEM static bool timelineFramesMatchTime(uint32_t a, uint32_t b) {
+  if ((a <= b + 1u) && (b <= a + 1u)) return true;
+  return timelineRoundedMs(a) == timelineRoundedMs(b);
+}
+
 FLASHMEM void computeTimelineFrameCtx(TimelineFrameCtx &ctx, int innerW, int playCol) {
   ctx.curFrame = (int64_t)transport.tapeFrame;
   ctx.zoom = timelineZoom;
@@ -100,9 +109,15 @@ FLASHMEM void computeTimelineFrameCtx(TimelineFrameCtx &ctx, int innerW, int pla
   int64_t winEndF = max((int64_t)0, ctx.curFrame + (int64_t)ctx.halfWinFrames);
   ctx.startTick = framesToMidiTicks((uint32_t)winStartF, bpm);
   ctx.endTick = framesToMidiTicks((uint32_t)winEndF, bpm);
+  const uint32_t curF  = (uint32_t)max((int64_t)0, ctx.curFrame);
+  const uint32_t pInF  = transport.punchInFrame;
+  const uint32_t pOutF = transport.punchOutFrame;
   ctx.punchOn = isPunchOrLoopWindowActive();
-  ctx.punchX0 = timelineFrameToCol((int64_t)transport.punchInFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
-  ctx.punchX1 = timelineFrameToCol((int64_t)transport.punchOutFrame, ctx.curFrame, playCol, innerW, ctx.winFrames);
+  ctx.playheadAtPunch = (pOutF >= pInF && curF >= pInF && curF <= pOutF) ||
+                        timelineFramesMatchTime(curF, pInF) ||
+                        timelineFramesMatchTime(curF, pOutF);
+  ctx.punchX0 = timelineFrameToCol((int64_t)pInF, ctx.curFrame, playCol, innerW, ctx.winFrames);
+  ctx.punchX1 = timelineFrameToCol((int64_t)pOutF, ctx.curFrame, playCol, innerW, ctx.winFrames);
 }
 
 FLASHMEM const PageOps &pageOpsFor(Page p) {
@@ -2031,6 +2046,20 @@ FLASHMEM void Surface::drawDottedVLine(int x, int y, int rh, uint16_t c) {
   const int step = dotH * 2;
   for (int dy = 0; dy < rh; dy += step) {
     fillRect(x, y + dy, 1, min(dotH, rh - dy), c);
+  }
+}
+
+FLASHMEM void Surface::drawDashedVLine(int x, int y, int rh, uint16_t fg, uint16_t gapBg) {
+  const int dashH = max(2, SY(4));
+  const int gapH  = max(2, SY(3));
+  const int step  = dashH + gapH;
+  for (int dy = 0; dy < rh; dy += step) {
+    const int onH = min(dashH, rh - dy);
+    fillRect(x, y + dy, 1, onH, fg);
+    const int rem = rh - (dy + onH);
+    if (rem > 0) {
+      fillRect(x, y + dy + onH, 1, min(gapH, rem), gapBg);
+    }
   }
 }
 

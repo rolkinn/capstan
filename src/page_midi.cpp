@@ -268,7 +268,8 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
     k = hashMix(k, zoom);
     k = hashMix(k, ctx.bpmKey);
     k = hashMix(k, (uint64_t)(uint32_t)(cp0 + 2) | ((uint64_t)(uint32_t)(cp1 + 2) << 16) |
-                   ((uint64_t)(punchOn ? 1u : 0u) << 32));
+                   ((uint64_t)(punchOn ? 1u : 0u) << 32) |
+                   ((uint64_t)(ctx.playheadAtPunch ? 1u : 0u) << 33));
     k = hashMix(k, (uint32_t)evColor | ((uint32_t)mt.recWindowActive << 16) | ((uint32_t)transport.mode << 24));
     k = hashMix(k, mt.overviewVersion);
     k = hashMix(k, mt.eventCount);
@@ -559,7 +560,12 @@ FLASHMEM static void drawMidiTrackRow(int visSlot, int t, const TimelineFrameCtx
           s.fillRect(offX + hlX1, offY, 1, innerH, isActiveEdge ? COLOR_WARN : COLOR_MIDI);
         }
       }
-      s.fillRect(offX + playCol, offY, 1, innerH, mt.recWindowActive ? COLOR_REC : INK);
+      const uint16_t phColor = mt.recWindowActive ? COLOR_REC : INK;
+      if (ctx.playheadAtPunch) {
+        s.drawDashedVLine(offX + playCol, offY, innerH, phColor, punchOn ? GREY_12 : BG);
+      } else {
+        s.fillRect(offX + playCol, offY, 1, innerH, phColor);
+      }
 
       const bool hasLeftStatus = mt.muted || mt.solo || (mt.eventCount == 0);
       if (mt.muted) {

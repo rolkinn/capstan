@@ -99,7 +99,7 @@ PROGMEM static const char HELP_BODY_MIDI[] =
     "1|SHIFT+OPT - start track editor selection, then:\n"
     "2|OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)\n"
     "2|SHIFT+OPT - confirm region and open edit menu (OPT cancels)\n"
-    "2|QUANTIZE - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)\n"
+    "2|QUANT - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)\n"
     "2|GENERATE / MUTATE / HUMANIZE - live loop audition (PLAY), SEED/REROLL/APPLY (OPT restores)\n"
     "2|CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXPORT / LOAD MIDI CLIP (.mid)\n"
     "2|BOUNCE TO SAMPLER - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler\n"

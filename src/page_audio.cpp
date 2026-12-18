@@ -166,7 +166,8 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
       k = hashMix(k, ctx.bpmKey);
       k = hashMix(k, (transport.mode == TransportMode::Running) ? recTenths : tr.recordedFrames);
       k = hashMix(k, (uint64_t)(uint32_t)(cp0 + 2) | ((uint64_t)(uint32_t)(cp1 + 2) << 16) |
-                     ((uint64_t)(punchOn ? 1u : 0u) << 32));
+                     ((uint64_t)(punchOn ? 1u : 0u) << 32) |
+                     ((uint64_t)(ctx.playheadAtPunch ? 1u : 0u) << 33));
       k = hashMix(k, (uint32_t)waveColor | ((uint32_t)phColor << 16));
       k = hashMix(k, tr.overviewVersion);
       k = hashMix(k, (uint32_t)tr.state | ((uint32_t)(tr.solo ? 1u : 0u) << 8) |
@@ -263,7 +264,11 @@ FLASHMEM static void drawAudioTrackRow(int visSlot, int t, const TimelineFrameCt
             s.fillRect(offX + hlX1, offY, 1, innerH, isActiveEdge ? COLOR_WARN : ACCENT);
           }
         }
-        s.fillRect(offX + playCol, offY, 1, innerH, phColor);
+        if (ctx.playheadAtPunch) {
+          s.drawDashedVLine(offX + playCol, offY, innerH, phColor, punchOn ? GREY_12 : BG);
+        } else {
+          s.fillRect(offX + playCol, offY, 1, innerH, phColor);
+        }
 
         if (tr.state == TrackState::Muted) {
           s.drawText(SX(6) - (innerX - offX), SY(8) - (innerY - offY), "MUTED", DIM, BG);

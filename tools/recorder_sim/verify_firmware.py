@@ -587,7 +587,10 @@ def verify_dma_and_storage_source_invariants():
         and "TE_OP_QUANTIZE" in track_edit_h
         and all(op in track_edit_cpp for op in (
             '"SET PUNCH/LOOP REGION"',
-            '"QUANTIZE"',
+            '"QUANT"',
+            '"GENERATE"',
+            '"MUTATE"',
+            '"HUMANIZE"',
             '"COPY"',
             '"CUT"',
             '"PASTE"',

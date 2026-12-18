@@ -79,7 +79,7 @@ MIDI
   - SHIFT+OPT - start track editor selection, then:
     - OPT - toggle start/end point (use top bar, OPT+U/D/L/R, or SHIFT+EDIT to match punch/loop)
     - SHIFT+OPT - confirm region and open edit menu (OPT cancels)
-    - QUANTIZE - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)
+    - QUANT - live-audition modal (GRID w/ 1/8T & 1/16T, STRENGTH, SWING)
     - GENERATE / MUTATE / HUMANIZE - live loop audition (PLAY), SEED/REROLL/APPLY (OPT restores)
     - CROP / TRIM, CLR (NOTES, CC/PB, ALL), EXPORT / LOAD MIDI CLIP (.mid)
     - BOUNCE TO SAMPLER - renders/chops MIDI region (1, 4, 8, 16 keys) directly to Sampler

@@ -51,6 +51,7 @@ struct Surface {
   }
 
   void drawDottedVLine(int x, int y, int rh, uint16_t c);
+  void drawDashedVLine(int x, int y, int rh, uint16_t fg, uint16_t gapBg);
   void drawCircle(int cx, int cy, int r, uint16_t c);
   void drawBox(uint16_t fill, uint16_t border);
   void drawText(int x, int y, const char *text, uint16_t ink, int bgColor = -1);
@@ -103,6 +104,7 @@ struct TimelineFrameCtx {
   uint32_t startTick;
   uint32_t endTick;
   bool punchOn;
+  bool playheadAtPunch;
   int punchX0;
   int punchX1;
 };
