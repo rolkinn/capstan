@@ -43,3 +43,16 @@ void midiMsgModalAdjust(int dx, int dy, int delta);
 void midiMsgModalEditPress();
 void midiMsgModalSendCurrentRow();
 void midiMsgModalResetPress();
+
+// Song Settings MIDI MSG SENDER Preset Manager & Standalone Preset Editor
+bool isMidiMsgPresetMode();
+bool isSongMidiMsgSenderListOpen();
+void openSongMidiMsgSenderModal(const char *focusName = nullptr);
+void closeSongMidiMsgSender();
+void drawSongMidiMsgSenderModal(bool full);
+void songMidiMsgSenderMove(int dx, int dy);
+void songMidiMsgSenderEditPress();
+void songMidiMsgSenderOptEditPress();
+bool songMidiMsgSenderCancelConfirm();
+void commitMidiMsgPresetNameKeyboard(const char *enteredName);
+void midiMsgPresetExecuteSave();

@@ -101,24 +101,25 @@ enum TransportCell : int {
 };
 
 enum SongSettingItem : int {
-  PSET_LINE_IN_GAIN   = 0,
-  PSET_AUDIO_INPUT_FX = 1,
-  PSET_DEF_THRESH     = 2,
-  PSET_REC_SRC        = 3,
-  PSET_MONITOR        = 4,
-  PSET_TUNER          = 5,
-  PSET_TIME_SIG       = 6,
-  PSET_VARISPEED_LINK = 7,
-  PSET_TAPE_MOTOR     = 8,
-  PSET_CLOCK_OUT      = 9,
-  PSET_CLOCK          = 10,
-  PSET_TRANSPORT_IN   = 11,
-  PSET_MIDI_THRU      = 12,
-  PSET_SAVED_INST     = 13,
-  PSET_EXPORT_MIDI    = 14,
-  PSET_EXPORT_STEMS   = 15,
-  PSET_EXPORT_AUDIO   = 16,
-  PSET_COUNT          = 17
+  PSET_MIDI_MSG_SENDER = 0,
+  PSET_LINE_IN_GAIN    = 1,
+  PSET_AUDIO_INPUT_FX  = 2,
+  PSET_DEF_THRESH      = 3,
+  PSET_REC_SRC         = 4,
+  PSET_MONITOR         = 5,
+  PSET_TUNER           = 6,
+  PSET_TIME_SIG        = 7,
+  PSET_VARISPEED_LINK  = 8,
+  PSET_TAPE_MOTOR      = 9,
+  PSET_CLOCK_OUT       = 10,
+  PSET_CLOCK           = 11,
+  PSET_TRANSPORT_IN    = 12,
+  PSET_MIDI_THRU       = 13,
+  PSET_SAVED_INST      = 14,
+  PSET_EXPORT_MIDI     = 15,
+  PSET_EXPORT_STEMS    = 16,
+  PSET_EXPORT_AUDIO    = 17,
+  PSET_COUNT           = 18
 };
 
 enum SysSettingItem : int {
@@ -245,7 +246,8 @@ enum class KeyboardTarget : uint8_t {
   PlaylistNew = 2,
   PlaylistRename = 3,
   SamplerRecord = 4,
-  MidiMapPreset = 5
+  MidiMapPreset = 5,
+  MidiMsgPreset = 6
 };
 
 // On-screen keyboard constants for naming a song or instrument on Save
@@ -317,6 +319,7 @@ void openInstrumentKeyboard(int instIdx, bool startInGrid = false);
 void openPlaylistKeyboard(bool isRename, const char *initialText, bool startInGrid = true);
 void openSamplerRecKeyboard(const char *initialText, bool startInGrid = false);
 void openMidiMapPresetKeyboard(const char *initialText, bool startInGrid = true);
+void openMidiMsgPresetKeyboard(const char *initialText, bool startInGrid = true);
 void closeSaveKeyboard();
 
 // Clear Track Recording confirmation & quick transport/punch/loop modal state
@@ -348,8 +351,9 @@ bool instSaveToModalExecuteSave();
 
 // Shared File Overwrite Confirmation Modal ("EXISTS: <NAME>" / "Overwrite?  [YES]  [NO]")
 enum class OverwriteSource : uint8_t {
-  SaveKeyboard = 0,
-  InstSaveTo   = 1
+  SaveKeyboard  = 0,
+  InstSaveTo    = 1,
+  MidiMsgPreset = 2
 };
 
 bool isOverwriteConfirmModalOpen();

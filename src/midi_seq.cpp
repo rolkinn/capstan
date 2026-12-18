@@ -1371,7 +1371,7 @@ FLASHMEM __attribute__((noinline)) static void dispatchMidiMsgEventSlow(
     if (effDest >= 1u && effDest <= 16u) {
       midiSendMsgLowPrio((uint8_t)(0xB0u | (effDest - 1u)), ccNum, 0u, 3, MIDI_PORT_BOTH);
     } else if (effDest >= 17u && effDest <= MAX_MIDI_OUT_CHAN) {
-      fmSynthCC((int)effDest - 17, ccNum, 0u, (uint8_t)t);
+      fmSynthCC((int)effDest - 17, ccNum, 0u, (uint8_t)(t >= 0 ? t : 0xFFu));
     }
     return;
   }
@@ -1400,7 +1400,7 @@ FLASHMEM __attribute__((noinline)) static void dispatchMidiMsgEventSlow(
     if (effDest >= 1u && effDest <= 16u) {
       midiSendMsgLowPrio((uint8_t)(0xB0u | (effDest - 1u)), e.data1, e.data2, 3, MIDI_PORT_BOTH);
     } else if (effDest >= 17u && effDest <= MAX_MIDI_OUT_CHAN) {
-      fmSynthCC((int)effDest - 17, e.data1, e.data2, (uint8_t)t);
+      fmSynthCC((int)effDest - 17, e.data1, e.data2, (uint8_t)(t >= 0 ? t : 0xFFu));
     }
   }
 }
@@ -3437,24 +3437,25 @@ FLASHMEM bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick
 // ============================================================================
 // Piano Roll MIDI MSG Transmitter Cell Load / Save / Clear (1/32nd Grid Cells)
 // ============================================================================
-FLASHMEM void midiMsgPackageInitDefault(MidiMsgPackage &pkg) {
+FLASHMEM void midiMsgPackageInitDefault(MidiMsgPackage &pkg, bool allowTrk) {
   memset(&pkg, 0, sizeof(pkg));
+  const uint8_t defDest = allowTrk ? MIDI_MSG_DEST_TRK : 1u;
   pkg.songSelPort   = MIDI_MSG_PORT_BOTH;
   pkg.songSelVal    = MIDI_MSG_VAL_NONE;
   pkg.transportPort = MIDI_MSG_PORT_BOTH;
   pkg.transportCmd  = MIDI_MSG_TR_NONE;
   pkg.sppPort       = MIDI_MSG_PORT_BOTH;
   pkg.sppOn         = 0u;
-  pkg.bankPcDest    = MIDI_MSG_DEST_TRK;
+  pkg.bankPcDest    = defDest;
   pkg.bankVal       = MIDI_MSG_VAL_NONE;
   pkg.pcVal         = MIDI_MSG_VAL_NONE;
-  pkg.allNotesDest  = MIDI_MSG_DEST_TRK;
+  pkg.allNotesDest  = defDest;
   pkg.allNotesOn    = 0u;
-  pkg.allSoundsDest = MIDI_MSG_DEST_TRK;
+  pkg.allSoundsDest = defDest;
   pkg.allSoundsOn   = 0u;
   pkg.ccCount       = 1u;
   for (int i = 0; i < MAX_MIDI_MSG_CC_ROWS; i++) {
-    pkg.ccs[i] = {MIDI_MSG_DEST_TRK, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
+    pkg.ccs[i] = {defDest, MIDI_MSG_VAL_NONE, MIDI_MSG_VAL_NONE};
   }
 }
 
@@ -3655,9 +3656,9 @@ FLASHMEM bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm) {
 FLASHMEM bool midiSeqTriggerMidiMsgRow(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
                                        int row, bool *outTrackOutOff) {
   if (outTrackOutOff) *outTrackOutOff = false;
-  if (track < 0 || track >= NUM_MIDI_TRACKS) return false;
+  if (track < -1 || track >= NUM_MIDI_TRACKS) return false;
 
-  const uint8_t trackOutCh = min(midiTracks[track].outChannel, (uint8_t)MAX_MIDI_OUT_CHAN);
+  const uint8_t trackOutCh = (track >= 0) ? min(midiTracks[track].outChannel, (uint8_t)MAX_MIDI_OUT_CHAN) : 0u;
   MidiEvent ev{};
   ev.tick = cellTick;
 
@@ -3725,6 +3726,23 @@ FLASHMEM bool midiSeqTriggerMidiMsgRow(int track, uint32_t cellTick, const MidiM
 
   dispatchMidiMsgEventSlow(track, trackOutCh, ev);
   return true;
+}
+
+FLASHMEM int midiSeqTriggerMidiMsgPackage(int track, uint32_t cellTick, const MidiMsgPackage &pkg) {
+  int sent = 0;
+  // Deterministic MIDI 1.0 safe wire order:
+  // Song Select -> Set SPP -> All Sounds Off -> All Notes Off -> Bank / PC -> CC#: VALUE -> Playback
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 0)) sent++;
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 2)) sent++;
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 5)) sent++;
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 4)) sent++;
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 3)) sent++;
+  const int ccCnt = constrain((int)pkg.ccCount, 1, MAX_MIDI_MSG_CC_ROWS);
+  for (int c = 0; c < ccCnt; c++) {
+    if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 6 + c)) sent++;
+  }
+  if (midiSeqTriggerMidiMsgRow(track, cellTick, pkg, 1)) sent++;
+  return sent;
 }
 
 // ============================================================================

@@ -1,6 +1,7 @@
 // page_song_settings.cpp — Song Settings Page & Chromatic Tuner Subview UI & Input
 #include "page_song_settings.h"
 #include "page_system_settings.h"
+#include "page_midi.h"
 #include "midi_in.h"
 #include "tuner.h"
 #include <Arduino.h>
@@ -59,6 +60,7 @@ PROGMEM static const char *const INPUT_FX_BOX_LABELS[INPUT_FX_BOX_COUNT] = {
 };
 
 PROGMEM static const char *const SONG_SET_LABELS[PSET_COUNT] = {
+  "MIDI MSG SENDER",
   "LINE IN GAIN",
   "AUDIO INPUT FX",
   "REC TRIG THRESH",
@@ -813,6 +815,7 @@ FLASHMEM static void drawSongInputFxView(bool full) {
 }
 
 FLASHMEM static const char *songSettingsHeaderTitle() {
+  if (isMidiMsgModalOpen() || isSongMidiMsgSenderListOpen()) return "MSG";
   return songInputFxActive ? "IN FX" : (songTunerActive ? "TUNER" : "SONG");
 }
 
@@ -821,10 +824,23 @@ FLASHMEM static void songSettingsInvalidateCache() {
   invalidateTunerCache();
   invalidateInputFxCache();
   invalidateSysPresetsModalCache();
+  invalidateMidiNoteEditorCache();
   prevExportSpeedKey = 0;
 }
 
 FLASHMEM static void songSettingsDrawPage(bool full) {
+  if (isSaveKeyboardOpen()) {
+    drawSaveKeyboardModal(full);
+    return;
+  }
+  if (isMidiMsgModalOpen()) {
+    drawMidiMsgModal(full);
+    return;
+  }
+  if (isSongMidiMsgSenderListOpen()) {
+    drawSongMidiMsgSenderModal(full);
+    return;
+  }
   if (isSysPresetsModalOpen()) {
     drawSysPresetsModal(full);
     return;
@@ -900,6 +916,7 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
       case PSET_DEF_THRESH:
         snprintf(val, sizeof(val), "%d DB", (int)ps.defaultThreshDb);
         break;
+      case PSET_MIDI_MSG_SENDER:
       case PSET_TUNER:
       case PSET_AUDIO_INPUT_FX:
         isPill = true;
@@ -996,6 +1013,19 @@ FLASHMEM static void songSettingsDrawPage(bool full) {
 }
 
 FLASHMEM static void songSettingsOnShiftNavigate(uint8_t dir) {
+  if (isSongMidiMsgSenderListOpen()) {
+    if (dir & BTN_LEFT) {
+      closeSongMidiMsgSender();
+      inputClearRepeat();
+    } else if (dir & BTN_RIGHT) {
+      closeSongMidiMsgSender();
+      setPage(Page::Main);
+    } else if (dir & BTN_DOWN) {
+      closeSongMidiMsgSender();
+      setPage(lastRow2Page());
+    }
+    return;
+  }
   if (songExportSpeedOpen) {
     if (dir & BTN_LEFT) {
       closeSongExportSpeedModal();
@@ -1203,6 +1233,7 @@ FLASHMEM static void songSettingsOnOptAdjust(int dx, int dy, int delta) {
       ps.midiThru = !ps.midiThru;
       saveSessionWhenIdle();
       break;
+    case PSET_MIDI_MSG_SENDER:
     case PSET_TUNER:
     case PSET_AUDIO_INPUT_FX:
     case PSET_SAVED_INST:
@@ -1335,7 +1366,14 @@ FLASHMEM static void songSettingsOnEditPress(bool shiftHeld) {
 
   if (shiftHeld) return;
 
-  if (songSetRow == PSET_TUNER) {
+  if (songSetRow == PSET_MIDI_MSG_SENDER) {
+    closeSongTuner();
+    closeSongInputFx();
+    closeSongExportSpeedModal();
+    openSongMidiMsgSenderModal();
+    inputSwallowModalKeys();
+    uiForceRedraw();
+  } else if (songSetRow == PSET_TUNER) {
     openSongTuner();
     inputSwallowModalKeys();
   } else if (songSetRow == PSET_AUDIO_INPUT_FX) {
@@ -1431,7 +1469,8 @@ FLASHMEM static void songSettingsOnResetParam() {
     closeSongExportSpeedModal();
     return;
   }
-  if (songSetRow == PSET_TUNER || songSetRow == PSET_AUDIO_INPUT_FX ||
+  if (songSetRow == PSET_MIDI_MSG_SENDER ||
+      songSetRow == PSET_TUNER || songSetRow == PSET_AUDIO_INPUT_FX ||
       songSetRow == PSET_SAVED_INST ||
       songSetRow == PSET_EXPORT_MIDI || songSetRow == PSET_EXPORT_AUDIO ||
       songSetRow == PSET_EXPORT_STEMS) {

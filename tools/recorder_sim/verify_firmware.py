@@ -1051,8 +1051,8 @@ def verify_dma_and_storage_source_invariants():
     inst_tuner_idx = instruments_cpp.find("tunerPushStereo32(")
     inst_drive_idx = instruments_cpp.find("applyInstDriveBlock(inst,", inst_tuner_idx if inst_tuner_idx != -1 else 0)
     check(
-        re.search(r"PSET_DEF_THRESH\s*=\s*2\b", app_h) is not None
-        and re.search(r"PSET_TUNER\s*=\s*5\b", app_h) is not None
+        re.search(r"PSET_DEF_THRESH\s*=\s*3\b", app_h) is not None
+        and re.search(r"PSET_TUNER\s*=\s*6\b", app_h) is not None
         and '"CHROMATIC TUNER"' in page_song_cpp
         and 'songTunerActive ? "TUNER" : "SONG"' in page_song_cpp
         and '"SOURCE: %s"' in page_song_cpp
@@ -1187,9 +1187,10 @@ def verify_dma_and_storage_source_invariants():
     eng_infx_idx = engine_cpp.find("processAudioInputFxBlock(inFxCtx,")
     eng_rec_idx = engine_cpp.find("int16_t recSampleL[AUDIO_BLOCK_SAMPLES];", eng_infx_idx if eng_infx_idx != -1 else 0)
     check(
-        re.search(r"PSET_LINE_IN_GAIN\s*=\s*0\b", app_h) is not None
-        and re.search(r"PSET_AUDIO_INPUT_FX\s*=\s*1\b", app_h) is not None
-        and re.search(r"PSET_DEF_THRESH\s*=\s*2\b", app_h) is not None
+        re.search(r"PSET_MIDI_MSG_SENDER\s*=\s*0\b", app_h) is not None
+        and re.search(r"PSET_LINE_IN_GAIN\s*=\s*1\b", app_h) is not None
+        and re.search(r"PSET_AUDIO_INPUT_FX\s*=\s*2\b", app_h) is not None
+        and re.search(r"PSET_DEF_THRESH\s*=\s*3\b", app_h) is not None
         and '"AUDIO INPUT FX"' in page_song_cpp
         and '"OUT VOL"' in page_song_cpp
         and "drawSongInputFxView(" in page_song_cpp
@@ -1354,6 +1355,11 @@ def verify_dma_and_storage_source_invariants():
         and "midiMsgModalSendCurrentRow()" in input_cpp
         and "midiSeqTriggerMidiMsgRow(" in midi_seq_cpp
         and "midiSeqTriggerMidiMsgRow(" in page_midi_cpp
+        and "midiSeqTriggerMidiMsgPackage(" in midi_seq_cpp
+        and '"MIDI MSG SENDER"' in page_song_cpp
+        and "DiskMidiMsgPreset" in storage_cpp
+        and '"MIDI_MSGS"' in storage_cpp
+        and "drawSongMidiMsgSenderModal(" in page_midi_cpp
         and '"M%d MIDI MSG at %03ld.%ld.%ld.%ld.%ld"' in page_midi_cpp
         and '"ADD CC#: VALUE"' in page_midi_cpp
         and '"SEND"' in page_midi_cpp

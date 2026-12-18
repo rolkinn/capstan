@@ -469,6 +469,7 @@ FLASHMEM void setPage(Page p) {
   closeSongTuner();
   closeSongInputFx();
   closeSongExportSpeedModal();
+  closeSongMidiMsgSender();
   trackEditReset();
   wavPreviewStop();
   instPreviewCancelAndRestore();
@@ -588,6 +589,10 @@ FLASHMEM void openMidiMapPresetKeyboard(const char *initialText, bool startInGri
   saveKeyboardCol = 0;
   saveKeyboardActive = true;
   uiForceRedraw();
+}
+
+FLASHMEM void openMidiMsgPresetKeyboard(const char *initialText, bool startInGrid) {
+  openKeyboardModal(KeyboardTarget::MidiMsgPreset, initialText, startInGrid);
 }
 
 FLASHMEM void closeSaveKeyboard() {

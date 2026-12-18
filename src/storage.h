@@ -116,6 +116,19 @@ bool storageMidiMapPresetTargetExists(const char *name, char *outLabel = nullptr
 bool loadMidiMapPresetFile(const char *name);
 bool deleteMidiMapPresetFile(const char *name);
 
+// Per-song MIDI MSG Sender preset files (/Capstan/SONGS/<Song>/MIDI_MSGS/<NAME>.mmsg)
+struct MidiMsgPackage;
+int songMidiMsgPresetCount();
+const char *songMidiMsgPresetNameAt(int index);
+int findSongMidiMsgPresetIndex(const char *name);
+void scanSongMidiMsgPresets();
+void assignNextDefaultMidiMsgPresetName(char *out, size_t sz);
+bool songMidiMsgPresetExists(const char *name, char *outLabel = nullptr, size_t labelSz = 0);
+bool loadSongMidiMsgPreset(const char *name, MidiMsgPackage &outPkg);
+bool saveSongMidiMsgPreset(const char *name, const char *origDiskNameToReplace,
+                           const MidiMsgPackage &pkg, char *outCleanName = nullptr, size_t outSz = 0);
+bool deleteSongMidiMsgPreset(const char *name);
+
 // Tape transport & recording control from app / UI
 void prefillTrackStreams(uint32_t fromTapeFrame);
 void storageStartTransport(bool countIn, bool waitAudio, bool waitMidi);

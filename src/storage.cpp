@@ -10,6 +10,7 @@
 #include "ui.h"
 #include "pages.h"
 #include "page_song_settings.h"
+#include "page_midi.h"
 #include "page_instrument_edit.h"
 #include "input.h"
 #include "usb_drive.h"
@@ -831,6 +832,7 @@ FLASHMEM static void removeSongFolderFiles(const char *folderName) {
   removeSongSubfolder(dPath, "AUDIO");
   removeSongSubfolder(dPath, "INSTRUMENTS");
   removeSongSubfolder(dPath, "MIDI");
+  removeSongSubfolder(dPath, "MIDI_MSGS");
   removeSongSubfolder(dPath, "SAMPLES");
   if (SD.sdfs.exists(dPath)) SD.sdfs.rmdir(dPath);
 }
@@ -886,7 +888,8 @@ FLASHMEM void scanSongFolders() {
     char clean[MAX_SONG_NAME_LEN + 1];
     sanitizeSongName(nameBuf, clean, sizeof(clean));
     if (clean[0] == '\0' || strcasecmp(clean, nameBuf) != 0) continue;
-    if (strcasecmp(clean, "SAMPLES") == 0 || strcasecmp(clean, "INSTRUMENTS") == 0) continue;
+    if (strcasecmp(clean, "SAMPLES") == 0 || strcasecmp(clean, "INSTRUMENTS") == 0 ||
+        strcasecmp(clean, "MIDI_MSGS") == 0) continue;
 
     // Do not delete the currently active unsaved session folder while scanning in-session
     bool isActiveUnsaved = (!songSaved && strcasecmp(clean, activeSongName) == 0);
@@ -1389,6 +1392,237 @@ FLASHMEM bool deleteMidiMapPresetFile(const char *name) {
   return ok;
 }
 
+// ============================================================================
+// Per-Song MIDI MSG Sender Presets (/Capstan/SONGS/<Song>/MIDI_MSGS/<NAME>.mmsg)
+// ============================================================================
+static constexpr int MAX_MIDI_MSG_PRESETS = 64;
+static char (*const midiMsgPresetList)[MAX_SONG_NAME_LEN + 1] =
+    reinterpret_cast<char (*)[MAX_SONG_NAME_LEN + 1]>(sharedBrowserPool);
+static_assert(MAX_MIDI_MSG_PRESETS * (MAX_SONG_NAME_LEN + 1) <= 2048,
+              "midiMsgPresetList must fit in sharedBrowserPool");
+static uint8_t numSavedMidiMsgPresets = 0;
+
+static constexpr uint16_t DISK_MIDI_MSG_PRESET_VERSION = 1;
+struct DiskMidiMsgPreset {
+  char magic[4];       // "M8MS"
+  uint16_t version;    // 1
+  uint16_t reserved;   // 0
+  MidiMsgPackage pkg;
+  uint8_t pad;
+};
+static_assert(sizeof(DiskMidiMsgPreset) <= 512, "DiskMidiMsgPreset must fit in one 512-byte sector");
+
+FLASHMEM static void getSongMidiMsgsDir(char *outDir, size_t outCap) {
+  const char *song = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
+  snprintf(outDir, outCap, "%s/%s/MIDI_MSGS", SONGS_DIR, song);
+}
+
+FLASHMEM static void songMidiMsgFileByName(const char *cleanName, char *outPath, size_t outCap) {
+  char dirPath[80];
+  getSongMidiMsgsDir(dirPath, sizeof(dirPath));
+  snprintf(outPath, outCap, "%s/%s.mmsg", dirPath, cleanName);
+}
+
+FLASHMEM int songMidiMsgPresetCount() {
+  return (int)numSavedMidiMsgPresets;
+}
+
+FLASHMEM const char *songMidiMsgPresetNameAt(int index) {
+  if (index < 0 || index >= (int)numSavedMidiMsgPresets) return "";
+  return midiMsgPresetList[index];
+}
+
+FLASHMEM int findSongMidiMsgPresetIndex(const char *name) {
+  if (!name || !name[0]) return -1;
+  for (int i = 0; i < (int)numSavedMidiMsgPresets; i++) {
+    if (strcasecmp(midiMsgPresetList[i], name) == 0) return i;
+  }
+  return -1;
+}
+
+FLASHMEM void scanSongMidiMsgPresets() {
+  numSavedMidiMsgPresets = 0;
+  char dirPath[80];
+  getSongMidiMsgsDir(dirPath, sizeof(dirPath));
+
+  FsFile dir = SD.sdfs.open(dirPath, O_RDONLY);
+  if (!dir.isOpen()) return;
+
+  FsFile entry;
+  while (entry.openNext(&dir, O_RDONLY)) {
+    bool isSubDir = entry.isDir();
+    char nameBuf[64] = {};
+    entry.getName(nameBuf, sizeof(nameBuf));
+    entry.close();
+
+    if (isSubDir || nameBuf[0] == '\0' || nameBuf[0] == '.') continue;
+    size_t len = strlen(nameBuf);
+    if (len < 6 || strcasecmp(nameBuf + len - 5, ".mmsg") != 0) continue;
+
+    size_t baseLen = len - 5;
+    if (baseLen > MAX_SONG_NAME_LEN) continue;
+    char base[MAX_SONG_NAME_LEN + 1] = {};
+    memcpy(base, nameBuf, baseLen);
+    base[baseLen] = '\0';
+
+    char clean[MAX_SONG_NAME_LEN + 1] = {};
+    sanitizeSongName(base, clean, sizeof(clean));
+    if (clean[0] == '\0' || strcasecmp(clean, base) != 0) continue;
+
+    if ((int)numSavedMidiMsgPresets < MAX_MIDI_MSG_PRESETS) {
+      snprintf(midiMsgPresetList[numSavedMidiMsgPresets], MAX_SONG_NAME_LEN + 1, "%s", clean);
+      numSavedMidiMsgPresets++;
+    }
+  }
+  dir.close();
+
+  for (int i = 1; i < (int)numSavedMidiMsgPresets; i++) {
+    char key[MAX_SONG_NAME_LEN + 1];
+    memcpy(key, midiMsgPresetList[i], sizeof(key));
+    int j = i - 1;
+    while (j >= 0 && strcasecmp(midiMsgPresetList[j], key) > 0) {
+      memcpy(midiMsgPresetList[j + 1], midiMsgPresetList[j], sizeof(key));
+      j--;
+    }
+    memcpy(midiMsgPresetList[j + 1], key, sizeof(key));
+  }
+}
+
+FLASHMEM void assignNextDefaultMidiMsgPresetName(char *out, size_t sz) {
+  if (!out || sz == 0) return;
+  for (int n = 1; n <= 99; n++) {
+    char cand[MAX_SONG_NAME_LEN + 1];
+    snprintf(cand, sizeof(cand), "MSG_%02u", (unsigned)n);
+    char path[112];
+    songMidiMsgFileByName(cand, path, sizeof(path));
+    if (!SD.sdfs.exists(path)) {
+      snprintf(out, sz, "%s", cand);
+      return;
+    }
+  }
+  snprintf(out, sz, "MSG_01");
+}
+
+FLASHMEM bool songMidiMsgPresetExists(const char *name, char *outLabel, size_t labelSz) {
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') return false;
+  char path[112];
+  songMidiMsgFileByName(clean, path, sizeof(path));
+  if (!SD.sdfs.exists(path)) return false;
+  if (outLabel && labelSz > 0) {
+    snprintf(outLabel, labelSz, "%s.MMSG", clean);
+  }
+  return true;
+}
+
+FLASHMEM bool loadSongMidiMsgPreset(const char *name, MidiMsgPackage &outPkg) {
+  midiMsgPackageInitDefault(outPkg, false);
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') return false;
+
+  char path[112];
+  songMidiMsgFileByName(clean, path, sizeof(path));
+  FsFile f = SD.sdfs.open(path, O_RDONLY);
+  if (!f.isOpen()) return false;
+
+  DiskMidiMsgPreset rec{};
+  int rd = f.read(&rec, sizeof(rec));
+  f.close();
+  if (rd < (int)sizeof(DiskMidiMsgPreset) - 1 ||
+      memcmp(rec.magic, "M8MS", 4) != 0 ||
+      rec.version != DISK_MIDI_MSG_PRESET_VERSION) {
+    return false;
+  }
+
+  outPkg = rec.pkg;
+  outPkg.songSelPort   = min(outPkg.songSelPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+  outPkg.transportPort = min(outPkg.transportPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+  outPkg.transportCmd  = min(outPkg.transportCmd, (uint8_t)(MIDI_MSG_TR_COUNT - 1u));
+  outPkg.sppPort       = min(outPkg.sppPort, (uint8_t)(MIDI_MSG_PORT_COUNT - 1u));
+  outPkg.sppOn         = outPkg.sppOn ? 1u : 0u;
+  outPkg.bankPcDest    = (uint8_t)constrain((int)outPkg.bankPcDest, 1, (int)MIDI_MSG_DEST_MAX);
+  outPkg.allNotesDest  = (uint8_t)constrain((int)outPkg.allNotesDest, 1, (int)MIDI_MSG_DEST_MAX);
+  outPkg.allNotesOn    = outPkg.allNotesOn ? 1u : 0u;
+  outPkg.allSoundsDest = (uint8_t)constrain((int)outPkg.allSoundsDest, 1, (int)MIDI_MSG_DEST_MAX);
+  outPkg.allSoundsOn   = outPkg.allSoundsOn ? 1u : 0u;
+  outPkg.ccCount       = (uint8_t)constrain((int)outPkg.ccCount, 1, MAX_MIDI_MSG_CC_ROWS);
+  for (int i = 0; i < MAX_MIDI_MSG_CC_ROWS; i++) {
+    outPkg.ccs[i].dest = (uint8_t)constrain((int)outPkg.ccs[i].dest, 1, (int)MIDI_MSG_DEST_MAX);
+  }
+  return true;
+}
+
+FLASHMEM bool saveSongMidiMsgPreset(const char *name, const char *origDiskNameToReplace,
+                                    const MidiMsgPackage &pkg, char *outCleanName, size_t outSz) {
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') {
+    assignNextDefaultMidiMsgPresetName(clean, sizeof(clean));
+  }
+
+  ensureSongsRootDir();
+  const char *song = (activeSongName[0] != '\0') ? activeSongName : "SONG_001";
+  char songDir[64];
+  snprintf(songDir, sizeof(songDir), "%s/%s", SONGS_DIR, song);
+  if (!SD.sdfs.exists(songDir)) SD.sdfs.mkdir(songDir);
+  char dirPath[80];
+  snprintf(dirPath, sizeof(dirPath), "%s/MIDI_MSGS", songDir);
+  if (!SD.sdfs.exists(dirPath)) SD.sdfs.mkdir(dirPath);
+
+  char path[112];
+  snprintf(path, sizeof(path), "%s/%s.mmsg", dirPath, clean);
+
+  DiskMidiMsgPreset rec{};
+  memcpy(rec.magic, "M8MS", 4);
+  rec.version = DISK_MIDI_MSG_PRESET_VERSION;
+  rec.reserved = 0u;
+  rec.pkg = pkg;
+  rec.pad = 0u;
+
+  FsFile f = SD.sdfs.open(path, O_WRONLY | O_CREAT | O_TRUNC);
+  if (!f.isOpen()) return false;
+  int wr = f.write(&rec, sizeof(rec));
+  f.close();
+  if (wr != (int)sizeof(rec)) return false;
+
+  if (origDiskNameToReplace && origDiskNameToReplace[0] != '\0') {
+    char origClean[MAX_SONG_NAME_LEN + 1] = {};
+    sanitizeSongName(origDiskNameToReplace, origClean, sizeof(origClean));
+    if (origClean[0] != '\0' && strcasecmp(origClean, clean) != 0) {
+      char oldPath[112];
+      snprintf(oldPath, sizeof(oldPath), "%s/%s.mmsg", dirPath, origClean);
+      if (SD.sdfs.exists(oldPath)) {
+        SD.sdfs.remove(oldPath);
+      }
+    }
+  }
+
+  syncSdCard();
+  saveSessionWhenIdle();
+  if (outCleanName && outSz > 0) {
+    snprintf(outCleanName, outSz, "%s", clean);
+  }
+  return true;
+}
+
+FLASHMEM bool deleteSongMidiMsgPreset(const char *name) {
+  char clean[MAX_SONG_NAME_LEN + 1] = {};
+  sanitizeSongName(name, clean, sizeof(clean));
+  if (clean[0] == '\0') return false;
+
+  char path[112];
+  songMidiMsgFileByName(clean, path, sizeof(path));
+  if (!SD.sdfs.exists(path)) return false;
+  bool ok = SD.sdfs.remove(path);
+  syncSdCard();
+  if (ok) {
+    saveSessionWhenIdle();
+  }
+  return ok;
+}
+
 FLASHMEM static void resetSongToDefaults() {
   SongSettings &ps = songSettings();
   ps.bpm = DEFAULT_BPM;
@@ -1476,6 +1710,7 @@ FLASHMEM static void resetSongToDefaults() {
   closeSongTuner();
   resetSongTunerUiState();
   closeSongInputFx();
+  closeSongMidiMsgSender();
   setTunerRefTenths(DEFAULT_TUNER_REF_TENTHS);
   setAudioParamMode(AUD_PMODE_MIX);
   audioRow = 0;
@@ -1588,6 +1823,7 @@ FLASHMEM static void copySongInstrumentsSubfolder(const char *srcFolder, const c
   copySongSubfolder(srcFolder, dstFolder, "AUDIO");
   copySongSubfolder(srcFolder, dstFolder, "INSTRUMENTS");
   copySongSubfolder(srcFolder, dstFolder, "MIDI");
+  copySongSubfolder(srcFolder, dstFolder, "MIDI_MSGS");
   copySongSubfolder(srcFolder, dstFolder, "SAMPLES");
 }
 

@@ -192,7 +192,7 @@ bool midiSeqDeleteNoteAt(int track, uint8_t note, uint32_t tick, float bpm);
 bool midiSeqDeleteExactNote(int track, uint8_t note, uint32_t startTick, uint32_t endTick, float bpm);
 
 // Piano Roll MIDI MSG Transmitter package load/save/clear (anchored to 1/32nd cell ticks)
-void midiMsgPackageInitDefault(MidiMsgPackage &pkg);
+void midiMsgPackageInitDefault(MidiMsgPackage &pkg, bool allowTrk = true);
 int midiSeqCountMidiMsgAtCell(int track, uint32_t cellTick);
 void midiSeqLoadMidiMsgCell(int track, uint32_t cellTick, MidiMsgPackage &outPkg);
 bool midiSeqSaveMidiMsgCell(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
@@ -200,6 +200,7 @@ bool midiSeqSaveMidiMsgCell(int track, uint32_t cellTick, const MidiMsgPackage &
 bool midiSeqClearMidiMsgCell(int track, uint32_t cellTick, float bpm);
 bool midiSeqTriggerMidiMsgRow(int track, uint32_t cellTick, const MidiMsgPackage &pkg,
                               int row, bool *outTrackOutOff = nullptr);
+int midiSeqTriggerMidiMsgPackage(int track, uint32_t cellTick, const MidiMsgPackage &pkg);
 
 // Standard MIDI File (.mid) export & import (/Capstan/SONGS/<SongName>/MIDI/)
 bool midiSeqExportAllTracksMid(float bpm);

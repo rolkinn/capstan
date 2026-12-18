@@ -104,6 +104,13 @@ FLASHMEM static void executeConfirmedSaveKeyboard() {
     swallowModalKeys = true;
     return;
   }
+  if (tgt == KeyboardTarget::MidiMsgPreset) {
+    commitMidiMsgPresetNameKeyboard(saveKeyboardBuf);
+    closeSaveKeyboard();
+    swallowModalKeys = true;
+    uiForceRedraw();
+    return;
+  }
   if (tgt == KeyboardTarget::SamplerRecord) {
     storageCommitPendingSamplerKeyRecord(saveKeyboardBuf);
     closeSaveKeyboard();
@@ -174,6 +181,8 @@ FLASHMEM static void handleOverwriteConfirmAccept() {
   closeOverwriteConfirmModal();
   if (src == OverwriteSource::SaveKeyboard) {
     executeConfirmedSaveKeyboard();
+  } else if (src == OverwriteSource::MidiMsgPreset) {
+    midiMsgPresetExecuteSave();
   } else {
     instSaveToModalExecuteSave();
   }
@@ -693,6 +702,7 @@ FLASHMEM static bool canOptScrubTimeline() {
       isSongTunerOpen() ||
       isSongInputFxOpen() ||
       isSongExportSpeedModalOpen() ||
+      isSongMidiMsgSenderListOpen() ||
       trackEditIsModalOpen() ||
       trackEditPhase() == TrackEditPhase::DuplReveal ||
       isMidiMsgModalOpen() ||
@@ -2197,7 +2207,113 @@ FLASHMEM void pollKeys() {
       shiftUsedAsModifier = true;
       playUsedAsModifier = true;
       appCycleShiftPlayPlayhead();
-      midiNoteEditorSyncToPlayhead();
+      if (isMidiNoteEditorOpen()) {
+        midiNoteEditorSyncToPlayhead();
+      }
+      uiForceRedraw();
+    } else if (released & BTN_PLAY) {
+      if (playUsedAsModifier) {
+        repeatDir = 0;
+      } else {
+        appToggleTransport();
+      }
+    }
+
+    prevKeys = now;
+    return;
+  }
+
+  // Modal Song Settings MIDI MSG SENDER Preset Manager list input handling
+  if (isSongMidiMsgSenderListOpen()) {
+    if (pressed & BTN_OPT) optUsedAsModifier = false;
+    if (pressed & BTN_EDIT) editUsedAsModifier = false;
+    if (pressed & BTN_SHIFT) shiftUsedAsModifier = false;
+    if (pressed & BTN_PLAY) playUsedAsModifier = false;
+
+    if ((now & BTN_SHIFT) && (pressed & ~BTN_SHIFT)) {
+      shiftUsedAsModifier = true;
+      lastShiftTapMs = 0;
+    }
+
+    // SHIFT + OPT: Close MIDI MSG SENDER list
+    if ((((pressed & BTN_OPT) && (now & BTN_SHIFT)) || ((pressed & BTN_SHIFT) && (now & BTN_OPT))) &&
+        !(now & (BTN_EDIT | BTN_PLAY | DIR_MASK))) {
+      optUsedAsModifier = true;
+      shiftUsedAsModifier = true;
+      closeSongMidiMsgSender();
+      swallowModalKeys = true;
+      repeatDir = 0;
+      lastOptTapMs = 0;
+      lastShiftTapMs = 0;
+      prevKeys = now;
+      return;
+    }
+
+    // SHIFT + LEFT/RIGHT/DOWN: Exit list (LEFT) or navigate Song Settings pages
+    if ((pressed & (BTN_LEFT | BTN_RIGHT | BTN_DOWN)) && (now & BTN_SHIFT) &&
+        !(now & (BTN_OPT | BTN_EDIT | BTN_PLAY)) && !midiEditHeld) {
+      shiftUsedAsModifier = true;
+      closeSongMidiMsgSender();
+      repeatDir = 0;
+      lastOptTapMs = 0;
+      lastShiftTapMs = 0;
+      if (pressed & BTN_RIGHT) {
+        setPage(Page::Main);
+      } else if (pressed & BTN_DOWN) {
+        setPage(lastRow2Page());
+      } else {
+        swallowModalKeys = true;
+      }
+      prevKeys = now;
+      return;
+    }
+
+    // OPT + EDIT: Arm/confirm delete on focused preset row
+    if ((((pressed & BTN_EDIT) && (now & BTN_OPT)) ||
+         ((pressed & BTN_OPT) && ((now & BTN_EDIT) || midiEditHeld))) &&
+        !(now & BTN_SHIFT)) {
+      optUsedAsModifier = true;
+      editUsedAsModifier = true;
+      midiEditUsedAsModifier = true;
+      lastOptTapMs = 0;
+      songMidiMsgSenderOptEditPress();
+      prevKeys = now;
+      return;
+    }
+
+    // Unmodified OPT tap release: Cancel armed SURE? first, otherwise close list
+    if ((released & BTN_OPT) && !optUsedAsModifier &&
+        !(now & (BTN_SHIFT | BTN_EDIT | BTN_PLAY | DIR_MASK))) {
+      if (!songMidiMsgSenderCancelConfirm()) {
+        closeSongMidiMsgSender();
+        swallowModalKeys = true;
+      }
+      repeatDir = 0;
+      lastOptTapMs = 0;
+      lastShiftTapMs = 0;
+      prevKeys = now;
+      return;
+    }
+
+    uint8_t activeDir = (now & (BTN_SHIFT | BTN_OPT | BTN_EDIT | BTN_PLAY))
+                            ? 0u
+                            : pollDirectionalRepeat(pressed, now, ms, 65);
+    if (activeDir) {
+      int dx = ((activeDir & BTN_RIGHT) ? 1 : 0) - ((activeDir & BTN_LEFT) ? 1 : 0);
+      int dy = ((activeDir & BTN_DOWN) ? 1 : 0) - ((activeDir & BTN_UP) ? 1 : 0);
+      if (dx != 0 || dy != 0) {
+        songMidiMsgSenderMove(dx, dy);
+      }
+    }
+
+    if ((released & BTN_EDIT) && !editUsedAsModifier && !(now & (BTN_OPT | BTN_SHIFT))) {
+      songMidiMsgSenderEditPress();
+    }
+
+    if ((pressed & BTN_PLAY) && (now & BTN_SHIFT)) {
+      shiftUsedAsModifier = true;
+      playUsedAsModifier = true;
+      appCycleShiftPlayPlayhead();
       uiForceRedraw();
     } else if (released & BTN_PLAY) {
       if (playUsedAsModifier) {
@@ -2852,7 +2968,7 @@ FLASHMEM uint32_t inputCurrentRepeatIntervalMs() {
   if (isSaveKeyboardOpen() || isSamplerBrowserOpen() || isSf2BrowserOpen() || isInstBrowserOpen() ||
       isSysPresetsModalOpen() || isSysPlaylistsModalOpen() || isSysMidiMapModalOpen() ||
       isTypePresetModalOpen() || isMidiClipBrowserOpen() || isMidiGenModalOpen() ||
-      isMidiMsgModalOpen() || isBounceSamplerModalOpen() || trackEditIsModalOpen() ||
+      isMidiMsgModalOpen() || isSongMidiMsgSenderListOpen() || isBounceSamplerModalOpen() || trackEditIsModalOpen() ||
       (isMidiPerfOverlayOpen() && isMidiPerfSetupMode())) {
     return 65u;
   }
@@ -3230,6 +3346,26 @@ FLASHMEM void inputTriggerNav(uint8_t dirBit, bool withShift) {
     return;
   }
 
+  if (isSongMidiMsgSenderListOpen()) {
+    if (effShift && (dirBit & (BTN_LEFT | BTN_RIGHT | BTN_DOWN)) &&
+        !(now & (BTN_OPT | BTN_EDIT | BTN_PLAY)) && !midiEditHeld) {
+      shiftUsedAsModifier = true;
+      repeatDir = 0;
+      closeSongMidiMsgSender();
+      if (dirBit & BTN_RIGHT) setPage(Page::Main);
+      else if (dirBit & BTN_DOWN) setPage(lastRow2Page());
+      return;
+    }
+    if (!effShift && !(now & (BTN_OPT | BTN_EDIT | BTN_PLAY)) && !midiEditHeld) {
+      int dx = ((dirBit & BTN_RIGHT) ? 1 : 0) - ((dirBit & BTN_LEFT) ? 1 : 0);
+      int dy = ((dirBit & BTN_DOWN) ? 1 : 0) - ((dirBit & BTN_UP) ? 1 : 0);
+      if (dx != 0 || dy != 0) {
+        songMidiMsgSenderMove(dx, dy);
+      }
+    }
+    return;
+  }
+
   if (isMidiNoteEditorOpen()) {
     if (isMidiNoteEditorToolBarOpen()) {
       if ((now & BTN_EDIT) || midiEditHeld) {
@@ -3415,7 +3551,8 @@ FLASHMEM bool inputStartMidiEditHoldAction() {
       !isSysPlaylistsModalOpen() && !isSysMidiMapModalOpen() && !isUsbSavePromptModalOpen() &&
       !isTypePresetModalOpen() && !isClearTrackModalOpen() &&
       !isMidiClipBrowserOpen() && !isMidiGenModalOpen() && !isBounceSamplerModalOpen() && !trackEditIsModalOpen() &&
-      trackEditPhase() != TrackEditPhase::DuplReveal && !isMidiNoteEditorOpen() &&
+      trackEditPhase() != TrackEditPhase::DuplReveal && !isMidiMsgModalOpen() &&
+      !isSongMidiMsgSenderListOpen() && !isMidiNoteEditorOpen() &&
       !isMidiPerfOverlayOpen()) {
     if (currentPage() == Page::InstrumentEdit &&
         !isInstMidiMapOpen() &&
@@ -3495,6 +3632,11 @@ FLASHMEM void inputTriggerMidiOptEdit() {
 
   if (isMidiMsgModalOpen()) {
     midiMsgModalResetPress();
+    return;
+  }
+
+  if (isSongMidiMsgSenderListOpen()) {
+    songMidiMsgSenderOptEditPress();
     return;
   }
 
@@ -3647,6 +3789,13 @@ FLASHMEM void inputTriggerMidiEditTap() {
       midiMsgModalSendCurrentRow();
     } else {
       midiMsgModalEditPress();
+    }
+    return;
+  }
+
+  if (isSongMidiMsgSenderListOpen()) {
+    if (!shiftHeld) {
+      songMidiMsgSenderEditPress();
     }
     return;
   }

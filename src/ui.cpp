@@ -1277,6 +1277,7 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
   const bool isPlaylist = (tgt == KeyboardTarget::PlaylistNew || tgt == KeyboardTarget::PlaylistRename);
   const bool isSampleRec = (tgt == KeyboardTarget::SamplerRecord);
   const bool isMidiMapPreset = (tgt == KeyboardTarget::MidiMapPreset);
+  const bool isMidiMsgPreset = (tgt == KeyboardTarget::MidiMsgPreset);
   const int maxLen = saveKeyboardMaxLen();
 
   // 1. Name Input Box
@@ -1291,6 +1292,7 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
                        : (tgt == KeyboardTarget::PlaylistRename) ? "RENAME: "
                        : isSampleRec ? "SAMPLE: "
                        : isMidiMapPreset ? "PRESET: "
+                       : isMidiMsgPreset ? "MSG NAME: "
                                          : "SAVE AS: ";
 
     uint64_t bk = hashStr(hashInit(), disp);
@@ -1347,7 +1349,7 @@ FLASHMEM void drawSaveKeyboardModal(bool full) {
   }
 
   // 3. Bottom Action Row: [ SAVE SONG / SAVE NAME / SAVE ] and [ CANCEL ]
-  const char *btn0 = isInst ? "SAVE NAME" : ((isPlaylist || isSampleRec || isMidiMapPreset) ? "SAVE" : "SAVE SONG");
+  const char *btn0 = (isInst || isMidiMsgPreset) ? "SAVE NAME" : ((isPlaylist || isSampleRec || isMidiMapPreset) ? "SAVE" : "SAVE SONG");
   for (int b = 0; b < 2; b++) {
     const char *btnTitle = (b == 0) ? btn0 : "CANCEL";
     int x = (b == 0) ? SX(6) : SX(164);
@@ -1811,11 +1813,11 @@ FLASHMEM void uiRefresh() {
   static uint8_t lastSongSubState = 0;
   bool kbOpen = isSaveKeyboardOpen() &&
                 (pg == Page::Main || pg == Page::Instruments || pg == Page::InstrumentEdit ||
-                 pg == Page::SystemSettings);
+                 pg == Page::SystemSettings || pg == Page::SongSettings);
   bool overwriteConfirmOpen = isOverwriteConfirmModalOpen();
   bool teModalOpen = trackEditIsModalOpen() && (pg == Page::Audio || pg == Page::Midi);
   bool clearModalOpen = isClearTrackModalOpen() && (pg == Page::Audio || pg == Page::Midi);
-  bool midiMsgOpen = isMidiMsgModalOpen() && (pg == Page::Midi);
+  bool midiMsgOpen = isMidiMsgModalOpen() && !kbOpen && (pg == Page::Midi || pg == Page::SongSettings);
   bool noteEdOpen = isMidiNoteEditorOpen() && (pg == Page::Midi);
   bool smpBrowserOpen = isSamplerBrowserOpen() && (pg == Page::InstrumentEdit);
   uint8_t sf2BrowserSt = (pg == Page::InstrumentEdit) ? (uint8_t)sf2BrowserMode() : 0;
@@ -1841,7 +1843,8 @@ FLASHMEM void uiRefresh() {
   uint8_t songSubSt = (pg == Page::SongSettings)
                           ? (uint8_t)((isSongTunerOpen() ? 1u : 0u) |
                                       (isSongInputFxOpen() ? 2u : 0u) |
-                                      (isSongExportSpeedModalOpen() ? 4u : 0u))
+                                      (isSongExportSpeedModalOpen() ? 4u : 0u) |
+                                      (isSongMidiMsgSenderListOpen() ? 8u : 0u))
                           : 0u;
   bool pageOrScreenChanged = (lastDrawnGen != uiGeneration) || (lastDrawnPage != pg);
   bool modalChanged = (!pageOrScreenChanged) &&
