@@ -107,6 +107,8 @@ Capstan stores all system settings, songs, playlists, and presets inside `/Capst
         ├── AUDIO/
         │   ├── TRACK1.WAV-TRACK4.WAV  # 44.1 kHz 16-bit Stereo track recordings
         │   └── TRACK5.WAV-TRACK8.WAV  # 44.1 kHz 16-bit Mono track recordings
+        ├── MIDI_MSGS/
+        │   └── *.mmsg                # MIDI Message Sender presets
         ├── MIDI/
         │   └── *.mid                 # Exported Standard MIDI Files
         ├── INSTRUMENTS/
